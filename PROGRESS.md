@@ -79,9 +79,9 @@
 
 ---
 
-### Этап 3 — Read API и проверка площадки `math_engine/`
-- [ ] `app/api/market.py`: `GET /api/v1/market/orderbook`, `GET /api/v1/market/history`, `GET /api/v1/market/stats`.
-- [ ] Тесты: `test_market_api.py`, `test_openapi_contracts.py`, `test_stage3_regressions.py` + `code-reviewer`.
+### Этап 3 — Read API и проверка площадки `math_engine/` — Готово ✅
+- [x] `app/schemas/market.py`, `app/services/market_service.py`, `app/api/market.py`: `GET /api/v1/market/orderbook` (сортировка + расчёт `best_sell`, `best_buy`, `spread`), `GET /api/v1/market/history` (фильтр `timescale` `0..32767` + UTC-нормализация `since`), `GET /api/v1/market/stats` (единый агрегирующий `SELECT` по `market_orders`).
+- [x] Тесты: `test_market_api.py`, `test_openapi_contracts.py`, `test_stage3_regressions.py` (`73 passed`, **88%** покрытие `app/`, с `freezegun`) + `Stage 3 Code Reviewer` (`VERDICT: APPROVE`).
 
 ---
 

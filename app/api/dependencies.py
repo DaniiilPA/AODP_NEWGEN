@@ -8,6 +8,7 @@ from app.infra.nats_bus import EventBus, NullEventBus
 from app.repositories.catalog_repo import CatalogRepository
 from app.repositories.market_repo import MarketRepository
 from app.services.ingest_service import IngestService
+from app.services.market_service import MarketService
 
 
 def get_event_bus(request: Request) -> EventBus:
@@ -28,3 +29,10 @@ def get_ingest_service(
         catalog_repo=CatalogRepository(session),
         event_bus=event_bus,
     )
+
+
+def get_market_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> MarketService:
+    """Construct a read-only ``MarketService`` scoped to the current request session."""
+    return MarketService(market_repo=MarketRepository(session))

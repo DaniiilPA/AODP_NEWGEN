@@ -1,6 +1,7 @@
 """PostgreSQL repository for market orders, histories, gold prices, and TTL cleanup."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import delete, func, select
@@ -8,9 +9,24 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.normalization import NormalizedGoldPrice, NormalizedMarketHistory, NormalizedMarketOrder
+from app.db.models.catalog import Item, Location
 from app.db.models.market import GoldPrice, MarketHistory, MarketOrder
 
 DEFAULT_UPSERT_CHUNK_SIZE = 500
+
+
+@dataclass(frozen=True, slots=True)
+class MarketStatsRow:
+    """Raw aggregate counters fetched from PostgreSQL for ``/api/v1/market/stats``."""
+
+    active_orders: int
+    total_orders: int
+    history_buckets: int
+    catalog_items: int
+    catalog_locations: int
+    latest_order_updated_at: datetime | None
+    latest_gold_price: int | None
+    latest_gold_recorded_at: datetime | None
 
 
 class MarketRepository:
@@ -150,3 +166,103 @@ class MarketRepository:
         result = await self._session.execute(stmt)
         await self._session.flush()
         return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+    async def get_orderbook(
+        self,
+        *,
+        item_id: str,
+        location_id: str,
+        now: datetime,
+        quality: int | None = None,
+        limit: int = 50,
+    ) -> tuple[list[MarketOrder], list[MarketOrder]]:
+        """Fetch non-expired sell orders (ASC) and buy orders (DESC) for an item/location."""
+        base_filters = [
+            MarketOrder.item_id == item_id,
+            MarketOrder.location_id == location_id,
+            MarketOrder.expires_at > now,
+        ]
+        if quality is not None:
+            base_filters.append(MarketOrder.quality == quality)
+
+        sell_stmt = (
+            select(MarketOrder)
+            .where(*base_filters, MarketOrder.auction_type == "offer")
+            .order_by(MarketOrder.unit_price.asc(), MarketOrder.order_id.asc())
+            .limit(limit)
+        )
+        buy_stmt = (
+            select(MarketOrder)
+            .where(*base_filters, MarketOrder.auction_type == "request")
+            .order_by(MarketOrder.unit_price.desc(), MarketOrder.order_id.asc())
+            .limit(limit)
+        )
+
+        sell_rows = list((await self._session.execute(sell_stmt)).scalars().all())
+        buy_rows = list((await self._session.execute(buy_stmt)).scalars().all())
+        return sell_rows, buy_rows
+
+    async def get_history(
+        self,
+        *,
+        item_id: str,
+        location_id: str,
+        quality: int | None = None,
+        timescale: int | None = None,
+        since: datetime | None = None,
+        limit: int = 100,
+    ) -> list[MarketHistory]:
+        """Fetch market history buckets ordered newest-first."""
+        filters = [
+            MarketHistory.item_id == item_id,
+            MarketHistory.location_id == location_id,
+        ]
+        if quality is not None:
+            filters.append(MarketHistory.quality == quality)
+        if timescale is not None:
+            filters.append(MarketHistory.timescale == timescale)
+        if since is not None:
+            filters.append(MarketHistory.bucket_timestamp >= since)
+
+        stmt = (
+            select(MarketHistory)
+            .where(*filters)
+            .order_by(MarketHistory.bucket_timestamp.desc(), MarketHistory.timescale.asc())
+            .limit(limit)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def get_stats(self, *, now: datetime) -> MarketStatsRow:
+        """Return aggregate row counts and latest market/gold timestamps."""
+        order_agg = (
+            await self._session.execute(
+                select(
+                    func.count().label("total_orders"),
+                    func.count().filter(MarketOrder.expires_at > now).label("active_orders"),
+                    func.max(MarketOrder.updated_at).label("latest_order_updated_at"),
+                ).select_from(MarketOrder)
+            )
+        ).one()
+        total_orders = int(order_agg.total_orders)
+        active_orders = int(order_agg.active_orders)
+        latest_order_updated_at = order_agg.latest_order_updated_at
+        history_buckets = int(
+            (await self._session.execute(select(func.count()).select_from(MarketHistory))).scalar_one()
+        )
+        catalog_items = int((await self._session.execute(select(func.count()).select_from(Item))).scalar_one())
+        catalog_locations = int((await self._session.execute(select(func.count()).select_from(Location))).scalar_one())
+
+        latest_gold = (
+            await self._session.execute(select(GoldPrice).order_by(GoldPrice.recorded_at.desc()).limit(1))
+        ).scalar_one_or_none()
+
+        return MarketStatsRow(
+            active_orders=active_orders,
+            total_orders=total_orders,
+            history_buckets=history_buckets,
+            catalog_items=catalog_items,
+            catalog_locations=catalog_locations,
+            latest_order_updated_at=latest_order_updated_at,
+            latest_gold_price=latest_gold.price if latest_gold is not None else None,
+            latest_gold_recorded_at=latest_gold.recorded_at if latest_gold is not None else None,
+        )

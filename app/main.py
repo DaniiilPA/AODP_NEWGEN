@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.health import router as health_router
 from app.api.ingest import router as ingest_router
+from app.api.market import router as market_router
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.db.session import dispose_engine
@@ -58,6 +59,7 @@ def create_app(*, event_bus: EventBus | None = None) -> FastAPI:
 
     app.include_router(health_router)
     app.include_router(ingest_router)
+    app.include_router(market_router)
     return app
 
 
