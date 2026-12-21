@@ -1,0 +1,53 @@
+{
+  "AlbionId": 3787,
+  "LocationId": "1002",
+  "QualityLevel": 4,
+  "Timescale": 0,
+  "MarketHistories": [
+    {
+      "ItemAmount": 14,
+      "SilverAmount": 123478920000,
+      "Timestamp": 639334764000000000
+    },
+    {
+      "ItemAmount": 4,
+      "SilverAmount": 36037680000,
+      "Timestamp": 639334728000000000
+    },
+    {
+      "ItemAmount": 17,
+      "SilverAmount": 151838280000,
+      "Timestamp": 639334692000000000
+    },
+    {
+      "ItemAmount": 4,
+      "SilverAmount": 36037660000,
+      "Timestamp": 639334620000000000
+    },
+    {
+      "ItemAmount": 4,
+      "SilverAmount": 36037670000,
+      "Timestamp": 639334584000000000
+    },
+    {
+      "ItemAmount": 3,
+      "SilverAmount": 27028210000,
+      "Timestamp": 639334548000000000
+    },
+    {
+      "ItemAmount": 5,
+      "SilverAmount": 45018780000,
+      "Timestamp": 639334512000000000
+    },
+    {
+      "ItemAmount": 3,
+      "SilverAmount": 24475350000,
+      "Timestamp": 639334476000000000
+    },
+    {
+      "ItemAmount": 4,
+      "SilverAmount": 36028280000,
+      "Timestamp": 639333936000000000
+    }
+  ]
+}

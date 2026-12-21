@@ -24,7 +24,8 @@
 | 2026-12-21 | `app/core/math_engine/` зарезервирован пустым чистым пакетом | Существующие скрипты и таблицы с математикой будут перенесены позже (Этап 6) |
 | 2026-12-21 | Референс `DaniiilPA/HShelper` недоступен публично (HTTP 404) | При желании дополнительные правила/тулзы оттуда можно дописать вручную в `GEMINI.md` и `.agents/skills/` |
 | 2026-12-21 | Git-воркфлоу: ветки `main` + `dev` на `https://github.com/DaniiilPA/AODP_NEWGEN.git` | Активная разработка ведётся в `dev`; `main` хранит стабильные вехи; коммит и пуш в `origin/dev` после прохождения Quality Gate |
-| 2026-12-21 | Live AODP NATS (Europe): `UnitPriceSilver` — **уже целое серебро** (не `×10000`), `LocationId` — **`int`** (напр., `2004`), `marketorders.deduped` — одиночный JSON-объект, `markethistories.deduped` — `.NET ticks` | Проверено живыми фикстурами Stage 0 (`tests/fixtures/nats_marketorders_deduped.json`, `nats_markethistories_deduped.json`). HTTP `-i` от `albiondata-client` ещё предстоит проверить после установки клиента |
+| 2026-12-21 | Live AODP NATS (Europe): `UnitPriceSilver` — **уже целое серебро** (не `×10000`), `LocationId` — **`int`** (напр., `2004`), `marketorders.deduped` — одиночный JSON-объект, `markethistories.deduped` — `.NET ticks` | Проверено живыми фикстурами Stage 0 (`tests/fixtures/nats_marketorders_deduped.json`, `nats_markethistories_deduped.json`) |
+| 2026-12-21 | Масштаб цен зависит от источника: `aodp_nats` = **целое серебро (`÷ 1`)**, `my_client` (HTTP `-i` / `myorders.ingest`) = **`÷ 10000`**; в HTTP `markethistories.ingest` приходит только `AlbionId` без `AlbionIdString` | Проверено живыми фикстурами `http_marketorders_ingest.json` и `http_markethistories_ingest.json` (`albiondata-client.exe -i`). В Этапе 1 нужно сохранять `albion_index` в таблице `items` для резолва `AlbionId -> unique_name` |
 
 ---
 
@@ -44,13 +45,13 @@
 
 ---
 
-### Этап 0 — Окружение и разведка реальных пакетов AODP *(NATS-часть готова ✅, ждём при желании HTTP `-i`)*
+### Этап 0 — Окружение и разведка реальных пакетов AODP — Готово ✅
 - [x] Создать `.venv`, установить `requirements.txt` и `requirements-dev.txt`.
 - [x] Прогнать базовый Quality Gate: `ruff check app tests scripts`, `ruff format --check app tests scripts`, `mypy app/core app/schemas scripts/probe_aodp.py`, `pytest tests/unit -q`, `pytest --cov=app` (`26 passed`, **100%** покрытие `app/`).
 - [x] Написать `scripts/probe_aodp.py` (NATS-пробер + локальный HTTP `-i` приёмник) с unit-тестами `tests/unit/test_probe_aodp.py`. Подключиться к `nats.albion-online-data.com:34222` (Europe) и сохранить реальные JSON из `marketorders.deduped` (3 шт.) и `markethistories.deduped` (3 шт.) в `tests/fixtures/`. *(`goldprices.deduped` за 45s + 90s дал 0 сообщений — фикстура не подделывалась.)*
-- [ ] Проверить реальный HTTP POST от `albiondata-client -i "http://127.0.0.1:8080/test-local-ingest-secret"` и сохранить образец в `tests/fixtures/` *(приёмник `scripts/probe_aodp.py http` готов; ждём установки `albiondata-client`)*.
-- [x] Зафиксировать точный коэффициент масштабирования `UnitPriceSilver` (целое серебро в NATS) и формат полей в `.agents/skills/aodp-contracts/SKILL.md`.
-- [x] Пройти `code-reviewer` (`VERDICT: APPROVE`) по NATS/окружению Этапа 0.
+- [x] Проверить реальный HTTP POST от `albiondata-client.exe -i "http://127.0.0.1:8080/test-local-ingest-secret"` и сохранить живые образцы `http_marketorders_ingest.json` и `http_markethistories_ingest.json` в `tests/fixtures/`.
+- [x] Зафиксировать точные коэффициенты масштабирования `UnitPriceSilver`/`SilverAmount` (`NATS = ÷ 1`, `HTTP -i = ÷ 10000`) и таблицу отличий в `.agents/skills/aodp-contracts/SKILL.md`.
+- [x] Пройти `code-reviewer` (`VERDICT: APPROVE`).
 
 ---
 
