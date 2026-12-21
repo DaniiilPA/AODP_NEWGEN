@@ -1,0 +1,103 @@
+# PROGRESS — Albion Market Platform
+
+## Как продолжить разработку в новом чате
+
+Скопируй и отправь в новом чате разработки:
+
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md` (pre-flight, тесты, `ruff check`, `ruff format --check`, `mypy`, `pytest --cov`, обязательный read-only субагент `code-reviewer` на каждом шаге). Начинаем **Этап 0**.
+
+---
+
+## Журнал принятых решений (Decision Log)
+
+| Дата | Решение | Обоснование |
+| :--- | :--- | :--- |
+| 2026-12-21 | Монорепозиторий в `c:\Users\daniil\Desktop\projects\albion` | Общие контракты, миграции, один `docker-compose.yml` на VPS; отдельный форк `albiondata-client` вынести позже в свой репо |
+| 2026-12-21 | Стек: **Python 3.11+ (`asyncio`)**, FastAPI, PostgreSQL 16 + SQLAlchemy 2.0 + Alembic, локальный NATS, `aiogram 3.x` | Быстрый старт и удобный перенос существующих скриптов/табличной математики |
+| 2026-12-21 | Один игровой сервер из `.env` (`ALBION_SERVER=europe` по умолчанию) | Проще схема БД, меньше нагрузка и расход диска на VPS |
+| 2026-12-21 | Строгий Quality Gate: `ruff check` + `ruff format --check` + `mypy --strict` + `pytest --cov` + AST-тесты слоёв + обратимость Alembic + read-only `code-reviewer` субагент | Адаптация лучших практик из `DaniiilPA/deadlock_backend` |
+| 2026-12-21 | `location_id` храним как `VARCHAR(32)` (не `INTEGER`) | Проверено в `ao-data/albiondata-client/lib/market.go`: `LocationId` — строка с ведущими нулями (напр., `"0007"`) |
+| 2026-12-21 | Без жёсткого FK `market_orders.item_id -> items` | Новые предметы после патчей Albion не должны ронять ингест |
+| 2026-12-21 | Перебитие: **любая** разница от `1` серебра; количество предметов у конкурента **не имеет значения** (`>= 1`) | Прямое требование для торговли рунами, душами, реликами, артефактами |
+| 2026-12-21 | Свои ордера: проектируем `POST /<INGEST_SECRET>/myorders.ingest` под будущий мини-форк `albiondata-client` (`opAuctionGetMyOpenRequests` / `Offers` / `Auctions`) + ручной/REST fallback | В стоковом `albiondata-client` «Мои ордера» не пересылаются, но опкоды в `client/operations.go` уже есть |
+| 2026-12-21 | Уведомления (`tg-notifier`) — **в последнюю очередь MVP** (Этап 5) | Сначала надёжное ядро сбора данных, Read API и движок перебитий |
+| 2026-12-21 | `app/core/math_engine/` зарезервирован пустым чистым пакетом | Существующие скрипты и таблицы с математикой будут перенесены позже (Этап 6) |
+| 2026-12-21 | Референс `DaniiilPA/HShelper` недоступен публично (HTTP 404) | При желании дополнительные правила/тулзы оттуда можно дописать вручную в `GEMINI.md` и `.agents/skills/` |
+| 2026-12-21 | Git-воркфлоу: ветки `main` + `dev` на `https://github.com/DaniiilPA/AODP_NEWGEN.git` | Активная разработка ведётся в `dev`; `main` хранит стабильные вехи; коммит и пуш в `origin/dev` после прохождения Quality Gate |
+
+---
+
+## Этапы реализации
+
+### Каркас и документация (Foundation) — Готово ✅
+- [x] `GEMINI.md` — правила проекта, матрица слоёв, обязательный Step Quality Gate.
+- [x] `.agents/skills/dev-step-gate/SKILL.md`
+- [x] `.agents/skills/code-reviewer/SKILL.md`
+- [x] `.agents/skills/db-migration/SKILL.md`
+- [x] `.agents/skills/aodp-contracts/SKILL.md`
+- [x] `ARCHITECTURE.md` и `PROGRESS.md`
+- [x] `pyproject.toml` (`pytest`, `ruff check/format`, `mypy --strict`), `requirements.txt`, `requirements-dev.txt`, `.env.example`, `.gitignore`, `.dockerignore`
+- [x] Скелет пакетов `app/*` (`config.py`, `exceptions.py`, `math_engine/__init__.py`)
+- [x] `tests/conftest.py` (`_test` guard + `SAVEPOINT` rollback), `tests/unit/test_architecture_layers.py`, `tests/unit/test_config_and_exceptions.py`
+- [x] Git-репозиторий инициализирован (ветки `main` и `dev`, remote `https://github.com/DaniiilPA/AODP_NEWGEN.git`), каркас запушен в обе ветки.
+
+---
+
+### Этап 0 — Окружение и разведка реальных пакетов AODP *(следующий шаг)*
+- [ ] Создать `.venv`, установить `requirements.txt` и `requirements-dev.txt`.
+- [ ] Прогнать базовый Quality Gate: `ruff check app tests`, `ruff format --check app tests`, `mypy app/core app/schemas`, `pytest tests/unit -q`.
+- [ ] Написать `scripts/probe_aodp.py`: подключиться к `nats.albion-online-data.com:34222` (Europe) и сохранить по 2–3 реальных JSON из `marketorders.deduped`, `markethistories.deduped`, `goldprices.deduped` в `tests/fixtures/`.
+- [ ] Проверить реальный HTTP POST от `albiondata-client -i "http://127.0.0.1:8080/test"` и сохранить образец в `tests/fixtures/`.
+- [ ] Зафиксировать точный коэффициент масштабирования `UnitPriceSilver` и формат полей в `.agents/skills/aodp-contracts/SKILL.md`.
+- [ ] Пройти `code-reviewer` и отметить Этап 0 готовым.
+
+---
+
+### Этап 1 — Docker Compose, PostgreSQL, Alembic и справочники (`ao-bin-dumps`)
+- [ ] `Dockerfile` и `docker-compose.yml` (`postgres:16-alpine`, `nats:2-alpine`, `api`, `ingestor`, профиль `prod` с `caddy`).
+- [ ] `alembic.ini`, `alembic/env.py`, `app/db/session.py`, ORM-модели (`items`, `locations`, `market_orders`, `market_histories`, `gold_prices`, `tracked_orders`).
+- [ ] Первая миграция `initial_schema` + проверка обратимости (`upgrade head -> downgrade -1 -> upgrade head`) на `albion_db_test`.
+- [ ] `app/infra/dumps_fetcher.py`, `app/repositories/catalog_repo.py`, `app/services/catalog_service.py`, `scripts/sync_catalog.py` — идемпотентный сид `items.json` и `world.txt`.
+- [ ] Тесты: `test_catalog_parsing.py`, `test_db_smoke.py`, `test_stage1_regressions.py` + `code-reviewer`.
+
+---
+
+### Этап 2 — Ядро сбора данных (`market-ingestor` + приватный HTTP `-i` + локальный NATS)
+- [ ] `app/schemas/aodp.py` и `app/schemas/events.py`.
+- [ ] `app/core/normalization.py` (цена, `location_id` как строка, отсев мусора) + unit-тесты на реальных фикстурах из Этапа 0.
+- [ ] `app/infra/nats_bus.py` (`EventBus` Protocol + `nats-py` реализация + `FakeEventBus` в `conftest.py`).
+- [ ] `app/infra/aodp_nats_client.py` (подписка на `.deduped`, авто-реконнект, изоляция битых JSON).
+- [ ] `app/repositories/market_repo.py` (батч-`UPSERT` с пометкой `source = 'my_client'`/`'aodp_nats'` + TTL-чистка).
+- [ ] `app/services/ingest_service.py` (общий пайплайн + публикация событий в локальный NATS).
+- [ ] `app/main.py`, `app/api/health.py`, `app/api/ingest.py` (`/<INGEST_SECRET>/marketorders.ingest`, `markethistories.ingest`, `goldprices.ingest`, `myorders.ingest` с `hmac.compare_digest` и лимитом размера тела).
+- [ ] `app/workers/nats_ingestor.py` (24/7 воркер + периодическая TTL-чистка).
+- [ ] Тесты: `test_normalization.py`, `test_ingest_api.py`, `test_stage2_regressions.py` + `code-reviewer`.
+
+---
+
+### Этап 3 — Read API и проверка площадки `math_engine/`
+- [ ] `app/api/market.py`: `GET /api/v1/market/orderbook`, `GET /api/v1/market/history`, `GET /api/v1/market/stats`.
+- [ ] Тесты: `test_market_api.py`, `test_openapi_contracts.py`, `test_stage3_regressions.py` + `code-reviewer`.
+
+---
+
+### Этап 4 — Движок отслеживания перебитий (`order-watcher`)
+- [ ] `app/core/outbid_rules.py` (перебитие на `>= 1` серебро, любой объём конкурента `>= 1`, правила качества Buy/Sell, исключение `my_order_id`, антиспам и `muted_until`).
+- [ ] `app/repositories/tracking_repo.py`, `app/services/order_watcher_service.py` (in-memory кэш + обновление по `albion.tracked.changed`).
+- [ ] `app/api/tracked_orders.py` (CRUD + подключение `POST /<INGEST_SECRET>/myorders.ingest` к `tracked_orders`).
+- [ ] `app/workers/order_watcher.py` (подписка на `albion.order.upserted` -> публикация `albion.alert.outbid`).
+- [ ] Тесты: `test_outbid_rules.py` (полная матрица + `freezegun`), `test_stage4_regressions.py` + `code-reviewer`.
+
+---
+
+### Этап 5 — Telegram-уведомитель (`tg-notifier`) и деплой на VPS *(последняя очередь MVP)*
+- [ ] `app/workers/tg_notifier.py` (`aiogram 3.x`: алерты по `albion.alert.outbid`, inline-кнопки `Обновить цену` / `Мьют` / `Завершить`, строгий фильтр `TELEGRAM_ALLOWED_CHAT_ID`).
+- [ ] `Caddyfile`, prod-профиль в `docker-compose.yml`, `README.md` с инструкцией деплоя на VPS.
+- [ ] Тесты: `test_tg_formatting.py`, `test_stage5_regressions.py` + `code-reviewer`.
+
+---
+
+### Этап 6 — Post-MVP (расширения)
+- [ ] Перенос существующих скриптов и табличной математики пользователя в `app/core/math_engine/`.
+- [ ] Отдельный мини-форк `albiondata-client` (~50 строк Go) для перехвата `opAuctionGetMyOpenRequests` / `Offers` / `Auctions` и отправки снапшотов в `POST /<INGEST_SECRET>/myorders.ingest`.
+- [ ] Дополнительные каналы уведомлений (Discord / Web Push) и/или Web UI для второго монитора.

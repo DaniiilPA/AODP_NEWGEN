@@ -1,0 +1,17 @@
+.venv
+__pycache__
+*.py[cod]
+.git
+.gitignore
+.env
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+tests
+docs
+.agents
+GEMINI.md
+ARCHITECTURE.md
+PROGRESS.md
