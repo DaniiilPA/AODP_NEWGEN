@@ -1,7 +1,14 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgrespassword}
@@ -19,6 +26,7 @@ services:
   nats:
     image: nats:2-alpine
     restart: unless-stopped
+    logging: *default-logging
     command: ["-m", "8222"]
     ports:
       - "127.0.0.1:4222:4222"
@@ -27,6 +35,7 @@ services:
   api:
     build: .
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - path: .env
         required: false
@@ -44,6 +53,7 @@ services:
   ingestor:
     build: .
     restart: unless-stopped
+    logging: *default-logging
     command: ["python", "-m", "app.workers.nats_ingestor"]
     env_file:
       - path: .env
@@ -60,7 +70,25 @@ services:
   watcher:
     build: .
     restart: unless-stopped
+    logging: *default-logging
     command: ["python", "-m", "app.workers.order_watcher"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgrespassword@postgres:5432/albion_db}
+      LOCAL_NATS_URL: ${LOCAL_NATS_URL:-nats://nats:4222}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+
+  notifier:
+    build: .
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["python", "-m", "app.workers.tg_notifier"]
     env_file:
       - path: .env
         required: false
@@ -77,10 +105,14 @@ services:
     image: caddy:2-alpine
     profiles: ["prod"]
     restart: unless-stopped
+    logging: *default-logging
+    environment:
+      ALBION_DOMAIN: ${ALBION_DOMAIN:-localhost}
     ports:
       - "80:80"
       - "443:443"
     volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

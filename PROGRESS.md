@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md` (pre-flight, тесты, `ruff check`, `ruff format --check`, `mypy`, `pytest --cov`, обратимость Alembic, обязательный read-only субагент `code-reviewer` на каждом шаге). Начинаем **Этап 5**.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. Этапы 0–5 завершены (MVP готов к деплою на VPS). Следующий шаг — **Этап 6** (отдельный мини-форк `albiondata-client` на Go под `POST /<token>/myorders.ingest`).
 
 ---
 
@@ -94,27 +94,24 @@
 
 ---
 
-### Этап 5 — Telegram-бот (`tg-notifier`) и деплой на VPS
-- [ ] **Чистое форматирование (`app/core/tg_formatting.py`):** карточки перебития (город, `BUY`/`SELL`, предмет RU/EN, персонаж `character_name`, качество, твоя цена, `Перебито уже N раз`, список конкурентов топ-5 + «и ещё K» и сумма штук, источник), экранирование HTML/Markdown, защита от лимита 4096 символов.
-- [ ] **Бот (`app/workers/tg/` + точка входа `app/workers/tg_notifier.py`, `aiogram 3.x`):**
-  - Расширить AST-тест `test_architecture_layers.py`, разрешив `aiogram` только в `app/workers/tg/` и `app/workers/tg_notifier.py`.
-  - Middleware: строгий пропуск только `TELEGRAM_ALLOWED_CHAT_IDS`.
-  - Очередь отправки с троттлингом (защита от `429 RetryAfter`).
-  - На `albion.alert.outbid`: 1-е перебитие -> `send_message` во все разрешённые чаты + запись `tracked_order_alerts`; повторные -> `edit_message_text` во всех чатах (graceful fallback при удалённом сообщении).
-  - На `albion.tracked.resolved`: синхронное `delete_message` во всех чатах (фоллбэк `edit -> ✅ Закрыто` если >48ч).
-  - **Inline-кнопки под карточкой (БЕЗ мьюта):** `[✅ Переставил +1 (...)]`, `[Своя цена]`, `[❌ Не отслеживать]`, `[🗑 Завершить]`.
-  - **Команды:**
-    - `/orders` — кнопка `[🔴 Перебитые (N)]` (по городам) + кнопки 5 королевских городов (+ Caerleon/BM), пагинация, персонаж, игнор ордера / игнор предмета / вернуть / завершить.
-    - `/status` — состояние NATS, ордеров за 5/60 мин, время последнего пакета по каждому клиенту из `INGEST_SECRETS`, счётчики отслеживаемых ордеров.
-    - `/book <предмет>` — быстрый срез стакана по городам из БД.
-    - `/watch` — резервное ручное добавление ордера.
-    - `/pause` / `/resume` — личный тихий режим на свой чат (не мешая другу).
-- [ ] **Prod-деплой и безопасность VPS:**
-  - `Caddyfile` (наружу только `/*.ingest` и `/health`; `/api/v1/*` и `/docs` -> `404`).
-  - Отключение Swagger в FastAPI при `ENV=prod`.
-  - Ротация логов Docker (`max-size: "10m"`, `max-file: "3"`) во всех сервисах `docker-compose.yml` + добавление сервиса `notifier`.
-  - `README.md` с пошаговой инструкцией деплоя на VPS и настройки 2 клиентов `-i`.
-- [ ] **Тесты:** `test_tg_formatting.py`, `test_stage5_regressions.py` + `code-reviewer`.
+### Этап 5 — Telegram-бот (`tg-notifier`) и деплой на VPS — Готово ✅
+- [x] **Чистое форматирование (`app/core/tg_formatting.py`):** карточки перебития (город, `BUY`/`SELL`, предмет RU/EN, персонаж `character_name`, качество, твоя цена, `Перебито уже N раз`, список конкурентов топ-5 + «и ещё K» и сумма штук, источник), экранирование HTML, защита от лимита 4096 символов (`97%` покрытие, `mypy --strict`).
+- [x] **Бот (`app/workers/tg/` + точка входа `app/workers/tg_notifier.py`, `aiogram 3.x`):**
+  - Расширен AST-тест `test_architecture_layers.py` (`aiogram` только в `app/workers/tg/` и `app/workers/tg_notifier.py`).
+  - `AllowedChatsMiddleware` (строгий пропуск только `TELEGRAM_ALLOWED_CHAT_IDS`, `100%` покрытие).
+  - `ThrottledTelegramSender` (очередь отправки с троттлингом, `RetryAfter`, `message is not modified`, re-send удалённого сообщения, фоллбэк `edit -> ✅ Закрыто` при отказе `delete_message` >48ч).
+  - Per-order `asyncio.Lock` и проверка статуса в `TgNotifierService` против гонок `outbid`/`resolved`.
+  - На `albion.alert.outbid`: 1-е перебитие -> `send_message` во все не-паузовые чаты + запись `tracked_order_alerts`; повторные -> `edit_message_text` во всех чатах.
+  - На `albion.tracked.resolved`: синхронное удаление карточки во всех чатах (с фоллбэком >48ч).
+  - **Inline-кнопки под карточкой (БЕЗ мьюта):** `[✅ Переставил +1 (...)]`, `[✏️ Своя цена]`, `[❌ Не отслеживать]`, `[🗑 Завершить]`.
+  - **Команды:** `/orders` (`[🔴 Перебитые (N)]` по городам + 5 королевских городов, пагинация, игнор ордера / игнор предмета / вернуть / завершить), `/status` (NATS/БД, 5/60 мин, `client_heartbeats`, счётчики), `/book <предмет>`, `/watch <предмет>` (FSM по индексу кандидатов), `/pause` / `/resume` (личный тихий режим).
+  - FSM `waiting_price` защищён `~F.text.startswith("/")`, `/cancel` и проверкой `<= 2^63-1`; inline-правки обёрнуты в `_safe_edit`.
+- [x] **Prod-деплой и безопасность VPS:**
+  - `Caddyfile` (наружу только `/health` и `/*/*.ingest`; `/api/v1/*` и `/docs` -> `404`).
+  - Отключение Swagger/OpenAPI в FastAPI при `ENV=prod` (покрыто `test_openapi_contracts.py`).
+  - Ротация логов Docker (`max-size: "10m"`, `max-file: "3"`) во всех сервисах `docker-compose.yml` + добавлен сервис `notifier` + монтирование `Caddyfile`.
+  - `README.md` с пошаговой инструкцией деплоя на VPS, настройки 2 клиентов `-i` и команд бота.
+- [x] **Тесты:** `test_tg_formatting.py`, `test_tg_sender_and_middleware.py`, `test_openapi_contracts.py`, `test_stage5_regressions.py` (`120 passed`, **78%** общее покрытие `app/`) + `Stage 5 Code Reviewer` (`VERDICT: APPROVE`).
 
 ---
 

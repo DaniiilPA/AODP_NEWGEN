@@ -21,3 +21,10 @@ def test_openapi_exposes_expected_stage3_routes() -> None:
 
     orderbook_params = {p["name"] for p in paths["/api/v1/market/orderbook"]["get"]["parameters"]}
     assert {"item_id", "location_id", "quality", "limit"}.issubset(orderbook_params)
+
+
+def test_prod_env_disables_swagger_and_openapi() -> None:
+    app = create_app(env="prod")
+    assert app.docs_url is None
+    assert app.redoc_url is None
+    assert app.openapi_url is None

@@ -1,0 +1,17 @@
+{$ALBION_DOMAIN} {
+    @allowed {
+        path /health
+        path /*/marketorders.ingest
+        path /*/markethistories.ingest
+        path /*/goldprices.ingest
+        path /*/myorders.ingest
+    }
+
+    handle @allowed {
+        reverse_proxy api:8000
+    }
+
+    handle {
+        respond 404
+    }
+}

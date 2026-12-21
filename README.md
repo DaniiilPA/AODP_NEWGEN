@@ -1,0 +1,105 @@
+# Albion Market Platform
+
+Модульная платформа на **Python 3.11+ (`asyncio`)** для 24/7 сбора рыночных данных **Albion Online** (публичный NATS AODP + приватные обновления с клиентов `albiondata-client -i`), отслеживания перебитий собственных ордеров с общих аккаунтов и мгновенных уведомлений в личные чаты Telegram.
+
+Подробная архитектура: [ARCHITECTURE.md](ARCHITECTURE.md). Текущий прогресс: [PROGRESS.md](PROGRESS.md).
+
+---
+
+## Сервисы (`docker-compose.yml`)
+
+| Сервис | Назначение |
+| :--- | :--- |
+| `postgres` | PostgreSQL 16 (хост-порт `127.0.0.1:5433`, внутри Docker `postgres:5432`) |
+| `nats` | Локальная шина событий (`nats:2-alpine`, ~15 MB RAM) |
+| `api` | FastAPI: `/health`, приватные `/{secret}/*.ingest`, внутренний `/api/v1/*` |
+| `ingestor` | 24/7 подписка на AODP NATS (`.deduped`) + TTL-чистка диска |
+| `watcher` | In-memory матчинг перебитий (`>= 1` серебро, учёт повторных `×N` и топ-5 конкурентов) |
+| `notifier` | Telegram-бот (`aiogram 3.x`) для личных чатов команды (`TELEGRAM_ALLOWED_CHAT_IDS`) |
+| `caddy` *(profile `prod`)* | HTTPS reverse proxy: наружу **только** `/health` и `/*.ingest` (`/api/v1/*` и `/docs` -> `404`) |
+
+---
+
+## Локальная разработка и тесты (Windows PowerShell)
+
+```powershell
+# 1. Виртуальное окружение и зависимости
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt -r requirements-dev.txt
+
+# 2. Поднять Postgres и создать тестовую БД (имя строго с суффиксом _test)
+docker compose up -d postgres
+docker compose exec postgres psql -U postgres -d albion_db -c "CREATE DATABASE albion_db_test;"
+
+# 3. Применить миграции на тестовой БД
+$env:ALEMBIC_DATABASE_URL = "postgresql+asyncpg://postgres:postgrespassword@localhost:5433/albion_db_test"
+.\.venv\Scripts\alembic.exe upgrade head
+
+# 4. Проверки качества (Quality Gate)
+.\.venv\Scripts\ruff.exe check app tests scripts
+.\.venv\Scripts\ruff.exe format --check app tests scripts
+.\.venv\Scripts\mypy.exe app/core app/schemas
+.\.venv\Scripts\pytest.exe tests/unit -q
+.\.venv\Scripts\pytest.exe --cov=app --cov-report=term-missing
+```
+
+---
+
+## Деплой на VPS (Ubuntu / Docker Compose)
+
+### 1. Подготовка `.env`
+```bash
+cp .env.example .env
+nano .env
+```
+Обязательные переменные для прода:
+- `ENV=prod` *(отключает `/docs`, `/redoc`, `/openapi.json`)*
+- `ALBION_DOMAIN=market.yourdomain.com` *(A-запись должна указывать на IP VPS)*
+- `ALBION_SERVER=europe` *(или `west` / `east`)*
+- `INGEST_SECRET=<случайная строка 32+ символа>`
+- `INGEST_SECRETS=daniil:<токен_1_32+>,friend:<токен_2_32+>` *(раздельные токены для 2 ПК; активность видна в `/status`)*
+- `TELEGRAM_BOT_TOKEN=<токен от @BotFather>`
+- `TELEGRAM_ALLOWED_CHAT_IDS=<chat_id_1>,<chat_id_2>` *(личные ID обоих игроков; узнать можно у `@userinfobot`)*
+
+### 2. Запуск стека, миграций и справочника предметов
+```bash
+docker compose --profile prod up -d --build
+docker compose exec api alembic upgrade head
+docker compose exec api python -m scripts.sync_catalog
+```
+Проверка:
+- `curl https://market.yourdomain.com/health` → `{"status":"ok"}`
+- `curl -i https://market.yourdomain.com/api/v1/market/stats` → **`404`** (закрыто снаружи)
+- `curl -i https://market.yourdomain.com/docs` → **`404`** (закрыто снаружи)
+
+### 3. Подключение 2 клиентов `albiondata-client`
+На каждом ПК запускать клиент с его личным токеном из `INGEST_SECRETS`:
+```powershell
+# ПК 1 (только на свой сервер)
+albiondata-client.exe -i "https://market.yourdomain.com/<токен_1>"
+
+# ПК 2 (или с дублированием в публичный AODP через запятую)
+albiondata-client.exe -i "https://market.yourdomain.com/<токен_2>,http+pow://pow.europe.albion-online-data.com"
+```
+
+---
+
+## Команды Telegram-бота
+
+- **`/orders`** — меню управления: `[🔴 Перебитые (N)]` (сгруппированы по городам) + 5 королевских городов (+ Caerleon/BM). Можно выкинуть ненужный ордер (`❌ Не отслеживать`), вернуть в отслежку или добавить предмет в общий чёрный список (`🚫 Игнорить предмет`).
+- **`/status`** — здоровье NATS/БД, ордеров за 5м/60м, последнее время пакета по каждому ПК из `INGEST_SECRETS`, счётчики отслеживаемых ордеров.
+- **`/book <предмет>`** — быстрый срез `best_buy / best_sell / spread` по королевским городам.
+- **`/watch <предмет>`** — резервное ручное добавление ордера.
+- **`/pause` / `/resume`** — личный тихий режим (действует только на твой чат, не мешая другу).
+
+Кнопки под алертом перебития (мьют отключён): `[✅ Переставил +1 (...)]`, `[✏️ Своя цена]`, `[❌ Не отслеживать]`, `[🗑 Завершить]`. При повторных перебитиях карточка **редактируется на месте** в обоих чатах (`Перебито уже N раз` + топ-5 ордеров конкурентов). При закрытии или переставлении карточка **удаляется в обоих чатах** (для сообщений старше 48 часов — фоллбэк `✅ Закрыто`).
+
+---
+
+## Хранение данных (TTL) и логи
+
+- `market_orders`: каждые 30 мин удаляются истёкшие и не обновлявшиеся > `ORDER_TTL_HOURS` (`48` ч).
+- `market_histories`: раз в сутки удаляются старше `14` д (`timescale` 1h/6h) и `60` д (24h).
+- `gold_prices`: раз в сутки удаляются старше `90` д.
+- `tracked_orders` (`status='done'`): раз в сутки удаляются старше `30` д (`ignored` хранятся бессрочно).
+- Docker-логи ограничены `max-size: 10m`, `max-file: 3` для каждого контейнера.

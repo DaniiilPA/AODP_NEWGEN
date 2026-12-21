@@ -469,7 +469,11 @@ class TrackingRepository:
 
     async def get_alerts_for_order(self, tracked_id: uuid.UUID) -> list[TrackedOrderAlert]:
         """Return active Telegram alert message references for a tracked order."""
-        stmt = select(TrackedOrderAlert).where(TrackedOrderAlert.tracked_order_id == tracked_id)
+        stmt = (
+            select(TrackedOrderAlert)
+            .where(TrackedOrderAlert.tracked_order_id == tracked_id)
+            .execution_options(populate_existing=True)
+        )
         return list((await self._session.execute(stmt)).scalars().all())
 
     async def upsert_alert(

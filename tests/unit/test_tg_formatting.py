@@ -1,0 +1,170 @@
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from app.core.tg_formatting import (
+    MAX_TG_MESSAGE_LEN,
+    FormattedBookRow,
+    FormattedCompetitor,
+    FormattedHeartbeat,
+    FormattedTrackedOrder,
+    clamp_message,
+    format_order_detail,
+    format_orderbook_card,
+    format_orders_page,
+    format_outbid_card,
+    format_resolved_fallback,
+    format_silver,
+    format_status_card,
+    resolve_city_name,
+    resolve_item_label,
+)
+from app.workers.tg.callbacks import AlertActionCB, OrderItemCB, OrdersNavCB
+from app.workers.tg.keyboards import build_outbid_keyboard
+
+
+def test_format_silver_and_resolvers() -> None:
+    assert format_silver(2465) == "2 465"
+    assert format_silver(1234567) == "1 234 567"
+    assert resolve_city_name("0007") == "Thetford"
+    assert resolve_city_name("3008") == "Martlock"
+    assert resolve_city_name("9999", "Custom Town") == "Custom Town"
+    assert resolve_city_name("9999", None) == "9999"
+    assert resolve_item_label("T5_SOUL", "Душа знатока", "Adept's Soul") == "Душа знатока (T5_SOUL)"
+    assert resolve_item_label("T5_SOUL", None, "Adept's Soul") == "Adept's Soul (T5_SOUL)"
+    assert resolve_item_label("T5_SOUL") == "T5_SOUL"
+
+
+def test_format_outbid_card_first_vs_repeat_and_html_escape() -> None:
+    comps = [FormattedCompetitor(unit_price=2465 - i, amount=100 + i, diff=15 - i, quality=1) for i in range(6)]
+    first = format_outbid_card(
+        item_id="T5_SOUL",
+        item_label="Душа <Тест> (T5_SOUL)",
+        location_name="Martlock",
+        auction_type="request",
+        quality=1,
+        character_name="Alt<1>",
+        my_price=2450,
+        outbid_count=1,
+        total_competitors_count=7,
+        total_competitors_amount=900,
+        competitors=comps,
+        source="aodp_nats",
+    )
+    assert "Martlock · BUY" in first
+    assert "Душа &lt;Тест&gt;" in first
+    assert "Alt&lt;1&gt;" in first
+    assert "Перебито уже" not in first
+    assert "…и ещё 2 ордеров" in first
+    assert "AODP NATS" in first
+    assert len(first) <= MAX_TG_MESSAGE_LEN
+
+    repeat = format_outbid_card(
+        item_id="T5_SOUL",
+        item_label="T5_SOUL",
+        location_name="Martlock",
+        auction_type="offer",
+        quality=3,
+        character_name=None,
+        my_price=2450,
+        outbid_count=3,
+        total_competitors_count=1,
+        total_competitors_amount=10,
+        competitors=[FormattedCompetitor(unit_price=2449, amount=10, diff=1, quality=3)],
+        source="my_client",
+    )
+    assert "Перебито уже <b>3</b> раз" in repeat
+    assert "Ордера ниже тебя" in repeat
+    assert "(-1)" in repeat
+    assert "Мой клиент" in repeat
+
+
+def test_clamp_message_avoids_broken_html_tags() -> None:
+    raw = "<b>hello</b> " + ("item <tag>data</tag> " * 300)
+    clamped = clamp_message(raw, max_len=200)
+    assert len(clamped) <= 200
+    assert "<i>…(обрезано)</i>" in clamped
+
+
+def test_resolved_fallback_and_auxiliary_cards() -> None:
+    assert "2 466" in format_resolved_fallback(reason="repriced", new_price=2466)
+    assert "Выкинут" in format_resolved_fallback(reason="ignored")
+    assert "Удалён" in format_resolved_fallback(reason="deleted")
+    assert "Закрыто" in format_resolved_fallback(reason="closed")
+
+    sample = FormattedTrackedOrder(
+        item_id="T6_RUNE",
+        item_label="Руна (T6_RUNE)",
+        location_name="Martlock",
+        auction_type="request",
+        quality=1,
+        my_price=2450,
+        my_amount=50,
+        character_name="CraftAlt",
+        status="outbid",
+        outbid_count=2,
+        last_notified_price=2455,
+    )
+    page = format_orders_page(
+        title="Перебитые",
+        orders=[sample],
+        page=0,
+        total_pages=2,
+        group_by_city=True,
+    )
+    assert "Martlock" in page and "×2" in page and "Стр. 1 / 2" in page
+    assert "Нет ордеров" in format_orders_page(title="Пусто", orders=[], page=0, total_pages=1)
+
+    detail = format_order_detail(sample)
+    assert "CraftAlt" in detail and "2 455" in detail
+
+    book = format_orderbook_card(
+        item_label="T6_RUNE",
+        rows=[
+            FormattedBookRow(
+                location_name="Martlock",
+                best_buy=2450,
+                best_sell=2600,
+                spread=150,
+                updated_at=None,
+            )
+        ],
+    )
+    assert "2 450" in book and "2 600" in book and "спред 150" in book
+
+    now = datetime(2026, 12, 22, 2, 0, tzinfo=UTC)
+    status_text = format_status_card(
+        active_orders=100,
+        total_orders=120,
+        orders_5m=10,
+        orders_60m=50,
+        latest_order_updated_at=now - timedelta(seconds=30),
+        latest_gold_price=6200,
+        tracked_counts={"active": 5, "outbid": 2, "ignored": 1},
+        heartbeats=[
+            FormattedHeartbeat(
+                client_label="daniil",
+                last_endpoint="marketorders.ingest",
+                last_seen_at=now - timedelta(minutes=3),
+                total_requests=42,
+            )
+        ],
+        is_paused=True,
+        now=now,
+    )
+    assert (
+        "НА ПАУЗЕ" in status_text and "daniil" in status_text and "3м назад" in status_text and "6 200" in status_text
+    )
+
+
+def test_outbid_keyboard_has_no_mute_button_and_compact_callbacks() -> None:
+    tid = uuid.uuid4()
+    kb = build_outbid_keyboard(tracked_id=tid, auction_type="request", suggested_reprice=2466)
+    all_buttons = [btn for row in kb.inline_keyboard for btn in row]
+    texts = [btn.text.lower() for btn in all_buttons]
+    assert not any("мьют" in t or "mute" in t for t in texts)
+    assert any("2 466" in btn.text for btn in all_buttons)
+    assert all(btn.callback_data is not None and len(btn.callback_data.encode("utf-8")) <= 64 for btn in all_buttons)
+
+    assert len(AlertActionCB(action="r1", tid=tid.hex, price=999_999_999).pack().encode("utf-8")) <= 64
+    assert len(OrdersNavCB(view="city", loc="3008", page=99).pack().encode("utf-8")) <= 64
+    assert len(OrderItemCB(action="igi", tid=tid.hex).pack().encode("utf-8")) <= 64

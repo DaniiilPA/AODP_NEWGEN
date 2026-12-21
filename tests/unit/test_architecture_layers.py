@@ -129,11 +129,14 @@ def test_api_and_workers_do_not_execute_direct_sql_queries() -> None:
 
 
 def test_aiogram_only_imported_in_tg_notifier() -> None:
+    tg_dir = APP_ROOT / "workers" / "tg"
     for py_file in _iter_python_files("workers"):
-        if py_file.name == "tg_notifier.py":
+        if py_file.name == "tg_notifier.py" or tg_dir in py_file.parents:
             continue
         hits = _has_prefix(_collect_imported_modules(py_file), ("aiogram",))
-        assert not hits, f"{py_file.relative_to(APP_ROOT)} must not import aiogram outside tg_notifier.py"
+        assert not hits, (
+            f"{py_file.relative_to(APP_ROOT)} must not import aiogram outside app/workers/tg/ and tg_notifier.py"
+        )
 
 
 def test_no_module_level_logging_basic_config_in_app() -> None:
