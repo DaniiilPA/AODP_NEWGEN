@@ -1,4 +1,4 @@
-"""Pydantic v2 DTOs for tracked orders CRUD and ``myorders.ingest`` sync."""
+"""Pydantic v2 DTOs for tracked orders CRUD, ignores, heartbeats, and ``myorders.ingest``."""
 
 import uuid
 from datetime import datetime
@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 AuctionType = Literal["request", "offer"]
 TrackedOrigin = Literal["manual", "auto_sync"]
-TrackedStatus = Literal["active", "outbid", "paused", "done"]
+TrackedStatus = Literal["active", "outbid", "ignored", "paused", "done"]
 
 
 class TrackedOrderCreate(BaseModel):
@@ -23,13 +23,14 @@ class TrackedOrderCreate(BaseModel):
     my_price: int = Field(..., gt=0)
     my_amount: int | None = Field(default=None, gt=0)
     my_order_id: int | None = Field(default=None, gt=0)
+    character_name: str | None = Field(default=None, max_length=64)
 
 
 class TrackedOrderUpdate(BaseModel):
     """Partial update payload for a tracked order.
 
-    Updating ``my_price`` automatically resets ``last_notified_price`` and
-    returns ``status`` to ``"active"`` (unless explicitly overridden).
+    Updating ``my_price`` automatically resets ``outbid_count``, ``last_notified_price``,
+    clears seen competitors, and returns ``status`` to ``"active"`` (unless overridden).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -37,6 +38,7 @@ class TrackedOrderUpdate(BaseModel):
     my_price: int | None = Field(default=None, gt=0)
     my_amount: int | None = Field(default=None, gt=0)
     my_order_id: int | None = Field(default=None, gt=0)
+    character_name: str | None = Field(default=None, max_length=64)
     status: TrackedStatus | None = None
     muted_until: datetime | None = None
     clear_mute: bool = False
@@ -55,8 +57,10 @@ class TrackedOrderResponse(BaseModel):
     my_price: int
     my_amount: int | None
     my_order_id: int | None
+    character_name: str | None
     origin: TrackedOrigin
     status: TrackedStatus
+    outbid_count: int
     last_notified_price: int | None
     last_notified_at: datetime | None
     muted_until: datetime | None
@@ -72,3 +76,33 @@ class MyOrdersSyncResponse(BaseModel):
     synced: int
     skipped: int
     closed: int
+
+
+class IgnoredItemCreate(BaseModel):
+    """Request payload for adding an item (or item+city) to the team blacklist."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: str = Field(..., min_length=1, max_length=128)
+    location_id: str = Field(default="", max_length=64)
+
+
+class IgnoredItemResponse(BaseModel):
+    """Response DTO representing a persisted blacklist entry."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    item_id: str
+    location_id: str
+    created_at: datetime
+
+
+class ClientHeartbeatResponse(BaseModel):
+    """Response DTO summarizing an ingest client's latest activity."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    client_label: str
+    last_endpoint: str
+    last_seen_at: datetime
+    total_requests: int

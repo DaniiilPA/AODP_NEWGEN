@@ -6,6 +6,7 @@ import asyncio
 import logging
 import signal
 from contextlib import suppress
+from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -15,6 +16,7 @@ from app.infra.aodp_nats_client import AodpNatsClient
 from app.infra.nats_bus import EventBus, NatsEventBus
 from app.repositories.catalog_repo import CatalogRepository
 from app.repositories.market_repo import MarketRepository
+from app.repositories.tracking_repo import TrackingRepository
 from app.schemas.aodp import RawGoldPricePayload, RawMarketHistoryPayload, RawMarketOrderPayload
 from app.services.ingest_service import IngestService
 
@@ -33,7 +35,12 @@ class NatsIngestorWorker:
         batch_size: int = 100,
         flush_interval_seconds: float = 2.0,
         cleanup_interval_seconds: float = 1800.0,
+        daily_cleanup_interval_seconds: float = 86400.0,
         order_ttl_hours: int = 48,
+        history_ttl_days_intraday: int = 14,
+        history_ttl_days_daily: int = 60,
+        gold_ttl_days: int = 90,
+        done_order_ttl_days: int = 30,
     ) -> None:
         self._session_factory = session_factory
         self._event_bus = event_bus
@@ -41,7 +48,12 @@ class NatsIngestorWorker:
         self._batch_size = batch_size
         self._flush_interval = flush_interval_seconds
         self._cleanup_interval = cleanup_interval_seconds
+        self._daily_cleanup_interval = daily_cleanup_interval_seconds
         self._order_ttl_hours = order_ttl_hours
+        self._history_ttl_days_intraday = history_ttl_days_intraday
+        self._history_ttl_days_daily = history_ttl_days_daily
+        self._gold_ttl_days = gold_ttl_days
+        self._done_order_ttl_days = done_order_ttl_days
         self._order_buffer: list[RawMarketOrderPayload] = []
         self._buffer_lock = asyncio.Lock()
 
@@ -104,6 +116,31 @@ class NatsIngestorWorker:
             logger.info("TTL cleanup removed %d stale/expired market orders.", deleted)
         return deleted
 
+    async def run_daily_cleanup(self, *, now: datetime | None = None) -> tuple[int, int, int]:
+        """Delete old histories, gold prices, and old ``done`` tracked orders."""
+        ts = now or datetime.now(UTC)
+        async with self._session_factory() as session:
+            service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
+            hist_deleted, gold_deleted = await service.cleanup_daily_retention(
+                intraday_ttl_days=self._history_ttl_days_intraday,
+                daily_ttl_days=self._history_ttl_days_daily,
+                gold_ttl_days=self._gold_ttl_days,
+                now=ts,
+            )
+            done_deleted = await TrackingRepository(session).cleanup_old_done_orders(
+                ttl_days=self._done_order_ttl_days,
+                now=ts,
+            )
+            await session.commit()
+        if hist_deleted or gold_deleted or done_deleted:
+            logger.info(
+                "Daily retention cleanup removed histories=%d gold=%d done_orders=%d.",
+                hist_deleted,
+                gold_deleted,
+                done_deleted,
+            )
+        return hist_deleted, gold_deleted, done_deleted
+
     async def _periodic_flush_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             with suppress(TimeoutError):
@@ -124,10 +161,22 @@ class NatsIngestorWorker:
             except Exception:
                 logger.exception("Error during periodic TTL cleanup.")
 
+    async def _periodic_daily_cleanup_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self._daily_cleanup_interval)
+            if stop_event.is_set():
+                break
+            try:
+                await self.run_daily_cleanup()
+            except Exception:
+                logger.exception("Error during daily retention cleanup.")
+
     async def run(self, stop_event: asyncio.Event) -> None:
         """Run subscriptions and background flush/cleanup loops until ``stop_event`` is set."""
         flush_task: asyncio.Task[None] | None = None
         cleanup_task: asyncio.Task[None] | None = None
+        daily_cleanup_task: asyncio.Task[None] | None = None
         try:
             await self._event_bus.connect()
             await self._aodp_client.connect_and_subscribe(
@@ -137,11 +186,12 @@ class NatsIngestorWorker:
             )
             flush_task = asyncio.create_task(self._periodic_flush_loop(stop_event))
             cleanup_task = asyncio.create_task(self._periodic_cleanup_loop(stop_event))
+            daily_cleanup_task = asyncio.create_task(self._periodic_daily_cleanup_loop(stop_event))
             await stop_event.wait()
         finally:
             # Drain upstream AODP first so no in-flight callbacks buffer orders after final flush.
             await self._aodp_client.close()
-            tasks = [t for t in (flush_task, cleanup_task) if t is not None]
+            tasks = [t for t in (flush_task, cleanup_task, daily_cleanup_task) if t is not None]
             for task in tasks:
                 task.cancel()
             if tasks:
@@ -162,6 +212,10 @@ async def _run_main() -> None:
         event_bus=NatsEventBus(settings.LOCAL_NATS_URL),
         aodp_client=AodpNatsClient(settings.resolved_aodp_nats_url()),
         order_ttl_hours=settings.ORDER_TTL_HOURS,
+        history_ttl_days_intraday=settings.HISTORY_TTL_DAYS_INTRADAY,
+        history_ttl_days_daily=settings.HISTORY_TTL_DAYS_DAILY,
+        gold_ttl_days=settings.GOLD_TTL_DAYS,
+        done_order_ttl_days=settings.DONE_ORDER_TTL_DAYS,
     )
     try:
         await worker.run(stop_event)

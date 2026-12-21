@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Sequence
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -161,6 +161,42 @@ class CatalogRepository:
             select(Item.albion_index, Item.unique_name).where(Item.albion_index.in_(unique_indices))
         )
         return {albion_idx: name for albion_idx, name in result.all() if albion_idx is not None}
+
+    async def get_items_by_unique_names(self, unique_names: Sequence[str]) -> dict[str, Item]:
+        """Fetch catalog items keyed by ``unique_name``."""
+        names = list(set(unique_names))
+        if not names:
+            return {}
+        rows = (await self._session.execute(select(Item).where(Item.unique_name.in_(names)))).scalars().all()
+        return {row.unique_name: row for row in rows}
+
+    async def get_locations_by_ids(self, location_ids: Sequence[str]) -> dict[str, Location]:
+        """Fetch catalog locations keyed by string ``location_id``."""
+        ids = list(set(location_ids))
+        if not ids:
+            return {}
+        rows = (await self._session.execute(select(Location).where(Location.location_id.in_(ids)))).scalars().all()
+        return {row.location_id: row for row in rows}
+
+    async def search_items(self, query: str, *, limit: int = 10) -> list[Item]:
+        """Case-insensitive substring search across ``unique_name``, ``name_ru``, and ``name_en``."""
+        needle = query.strip()
+        if not needle:
+            return []
+        pattern = f"%{needle}%"
+        stmt = (
+            select(Item)
+            .where(
+                or_(
+                    Item.unique_name.ilike(pattern),
+                    Item.name_ru.ilike(pattern),
+                    Item.name_en.ilike(pattern),
+                )
+            )
+            .order_by(Item.tier.asc().nulls_last(), Item.enchant.asc().nulls_last(), Item.unique_name.asc())
+            .limit(limit)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
 
     async def count_items(self) -> int:
         """Return total number of rows in ``items``."""

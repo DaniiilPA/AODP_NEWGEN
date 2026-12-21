@@ -9,10 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field
 SUBJECT_ORDER_UPSERTED = "albion.order.upserted"
 SUBJECT_HISTORY_UPSERTED = "albion.history.upserted"
 SUBJECT_TRACKED_CHANGED = "albion.tracked.changed"
+SUBJECT_TRACKED_RESOLVED = "albion.tracked.resolved"
 SUBJECT_ALERT_OUTBID = "albion.alert.outbid"
 
 MarketSource = Literal["aodp_nats", "my_client"]
 AuctionType = Literal["request", "offer"]
+ResolvedReason = Literal["repriced", "closed", "ignored", "deleted"]
 
 
 class OrderUpsertedEvent(BaseModel):
@@ -54,6 +56,18 @@ class TrackedChangedEvent(BaseModel):
     changed_at: datetime
 
 
+class CompetingOrderSummary(BaseModel):
+    """Compact snapshot of a competing order shown on Telegram outbid cards."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: int
+    unit_price: int = Field(gt=0)
+    amount: int = Field(gt=0)
+    quality: int = Field(ge=1, le=5)
+    diff: int = Field(ge=1)
+
+
 class OutbidAlertEvent(BaseModel):
     """Published by ``order-watcher`` when a competitor undercuts a tracked order."""
 
@@ -64,10 +78,26 @@ class OutbidAlertEvent(BaseModel):
     location_id: str
     quality: int = Field(ge=1, le=5)
     auction_type: AuctionType
+    character_name: str | None = None
     my_price: int = Field(gt=0)
     competitor_price: int = Field(gt=0)
     competitor_amount: int = Field(gt=0)
     competitor_order_id: int
     diff: int = Field(ge=1)
+    outbid_count: int = Field(default=1, ge=1)
+    total_competitors_count: int = Field(default=1, ge=1)
+    total_competitors_amount: int = Field(default=1, ge=1)
+    competitors: list[CompetingOrderSummary] = Field(default_factory=list)
     source: MarketSource
     detected_at: datetime
+
+
+class TrackedResolvedEvent(BaseModel):
+    """Published when a tracked order alert should be deleted/closed across all chats."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tracked_order_id: uuid.UUID
+    reason: ResolvedReason
+    new_price: int | None = None
+    resolved_at: datetime

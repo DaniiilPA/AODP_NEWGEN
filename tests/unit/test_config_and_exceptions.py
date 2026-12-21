@@ -38,8 +38,53 @@ def test_settings_defaults_and_secret_min_length() -> None:
     assert cfg.ORDER_TTL_HOURS == 48
     assert cfg.INGEST_MAX_BODY_BYTES == 5 * 1024 * 1024
 
+    assert cfg.ENV == "dev"
+    assert cfg.HISTORY_TTL_DAYS_INTRADAY == 14
+    assert cfg.HISTORY_TTL_DAYS_DAILY == 60
+    assert cfg.GOLD_TTL_DAYS == 90
+    assert cfg.DONE_ORDER_TTL_DAYS == 30
+
     with pytest.raises(PydanticValidationError):
         Settings(INGEST_SECRET="too-short")
+
+
+def test_ingest_secrets_and_telegram_chat_ids_parsing() -> None:
+    fallback = Settings(INGEST_SECRET="fallback-secret-at-least-16-chars", TELEGRAM_ALLOWED_CHAT_ID=111)
+    assert fallback.resolved_ingest_secrets() == {"default": "fallback-secret-at-least-16-chars"}
+    assert fallback.resolved_telegram_chat_ids() == [111]
+
+    multi = Settings(
+        INGEST_SECRET="fallback-secret-at-least-16-chars",
+        INGEST_SECRETS="pc1:secret-one-at-least-16-chars, pc2:secret-two-at-least-16-chars",
+        TELEGRAM_ALLOWED_CHAT_ID=111,
+        TELEGRAM_ALLOWED_CHAT_IDS="111, 222, -100333",
+    )
+    assert multi.resolved_ingest_secrets() == {
+        "pc1": "secret-one-at-least-16-chars",
+        "pc2": "secret-two-at-least-16-chars",
+    }
+    assert multi.resolved_telegram_chat_ids() == [111, 222, -100333]
+
+    bare = Settings(
+        INGEST_SECRET="fallback-secret-at-least-16-chars",
+        INGEST_SECRETS="bare-secret-one-16chars, bare-secret-two-16chars",
+    )
+    assert bare.resolved_ingest_secrets() == {
+        "client_1": "bare-secret-one-16chars",
+        "client_2": "bare-secret-two-16chars",
+    }
+
+    with pytest.raises(PydanticValidationError):
+        Settings(INGEST_SECRET="fallback-secret-at-least-16-chars", INGEST_SECRETS="pc1:short")
+    with pytest.raises(PydanticValidationError):
+        Settings(
+            INGEST_SECRET="fallback-secret-at-least-16-chars",
+            INGEST_SECRETS="pc1:secret-one-at-least-16-chars,pc1:secret-two-at-least-16-chars",
+        )
+    with pytest.raises(PydanticValidationError):
+        Settings(INGEST_SECRET="fallback-secret-at-least-16-chars", INGEST_SECRETS=":secret-one-at-least-16-chars")
+    with pytest.raises(PydanticValidationError):
+        Settings(INGEST_SECRET="fallback-secret-at-least-16-chars", TELEGRAM_ALLOWED_CHAT_IDS="123,notanint")
 
 
 def test_app_exception_overrides() -> None:

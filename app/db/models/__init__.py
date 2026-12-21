@@ -2,13 +2,25 @@
 
 from app.db.models.catalog import Item, Location
 from app.db.models.market import GoldPrice, MarketHistory, MarketOrder
-from app.db.models.tracking import TrackedOrder
+from app.db.models.tracking import (
+    ClientHeartbeat,
+    IgnoredItem,
+    TgChatSettings,
+    TrackedOrder,
+    TrackedOrderAlert,
+    TrackedOrderCompetitor,
+)
 
 __all__ = [
+    "ClientHeartbeat",
     "GoldPrice",
+    "IgnoredItem",
     "Item",
     "Location",
     "MarketHistory",
     "MarketOrder",
+    "TgChatSettings",
     "TrackedOrder",
+    "TrackedOrderAlert",
+    "TrackedOrderCompetitor",
 ]

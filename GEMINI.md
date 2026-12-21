@@ -53,18 +53,18 @@ Enforced automatically by `tests/unit/test_architecture_layers.py`. Never bypass
 | `app/repositories/` | `sqlalchemy`, `app.db`, `app.core`, `app.schemas` | `fastapi`, `starlette`, `aiogram`, `nats`, `app.api`, `app.services`, `app.workers`, `app.infra` |
 | `app/services/` | `app.core`, `app.schemas`, `app.repositories`, `app.infra` (via protocols/interfaces) | `fastapi`, `starlette`, `aiogram`, `app.api`, `app.workers` |
 | `app/api/` | `fastapi`, `app.services`, `app.schemas`, `app.core`, `app.db.session` | direct `sqlalchemy.select`, `insert`, `update`, `delete`, `text`, `desc`, `func` |
-| `app/workers/` | `app.services`, `app.infra`, `app.schemas`, `app.core`, `app.db.session` (`aiogram` only in `tg_notifier.py`) | direct `sqlalchemy.select`, `insert`, `update`, `delete`, `text`, `desc`, `func` |
+| `app/workers/` | `app.services`, `app.infra`, `app.schemas`, `app.core`, `app.db.session` (`aiogram` only in `app/workers/tg/` and `tg_notifier.py`) | direct `sqlalchemy.select`, `insert`, `update`, `delete`, `text`, `desc`, `func` |
 | All `app/` | — | top-level `logging.basicConfig()` (only inside `__main__` or lifespan) |
 
 ## Domain & Safety Invariants
 
 1. **Test DB Safety:** Never run `pytest` integration tests or Alembic commands against any database whose name does NOT end with `_test` (e.g., `albion_db_test`).
-2. **`location_id` is a STRING (`VARCHAR(32)`):** In `ao-data/albiondata-client`, `LocationId` preserves leading zeros (e.g., `"0007"` for Thetford, `"3005"` for Caerleon, `"3003"` for Black Market). Never cast or store it as an integer.
+2. **`location_id` is a STRING (`VARCHAR(64)`):** In `ao-data/albiondata-client` and `ao-bin-dumps/formatted/world.txt`, `LocationId` preserves leading zeros (e.g., `"0007"` for Thetford, `"3005"` for Caerleon, `"3003"` for Black Market) and can be up to 38+ chars. Never cast or store it as an integer.
 3. **Resilient Ingestion:** `market_orders.item_id` MUST NOT have a strict foreign key to `items`, so new items introduced by game patches never crash market ingestion. Malformed JSON payloads from NATS must be logged and skipped without crashing the consumer.
 4. **Price Normalization:** Verify `UnitPriceSilver` scaling against live Stage 0 fixtures before locking normalization logic in `app/core/normalization.py`. Store normalized whole-silver `BIGINT` values in `market_orders.unit_price`.
 5. **Undercut Sensitivity:** Alert on **ANY** price undercut (`>= 1` silver: `competitor.unit_price > my_price` for buy/`request`, `competitor.unit_price < my_price` for sell/`offer` with matching quality rules). Competitor item quantity does **NOT** matter (any `amount >= 1` triggers). Exclude the user's own order when `my_order_id` is known.
 6. **Own-Order Auto-Sync:** Design ingestion around private endpoint `POST /<INGEST_SECRET>/myorders.ingest` (future tiny fork of `albiondata-client` hooking `opAuctionGetMyOpenRequests` / `opAuctionGetMyOpenOffers` / `opAuctionGetMyOpenAuctions`), while keeping manual/REST CRUD fallback so `order-watcher` works before the Go fork exists.
-7. **Security:** Validate `<INGEST_SECRET>` using `hmac.compare_digest`. Never log tokens, secrets, or full secret ingest URLs. Enforce HTTP request body size limits on ingest endpoints. Restrict Telegram bot access strictly to `TELEGRAM_ALLOWED_CHAT_ID`.
+7. **Security:** Validate client ingest tokens (`INGEST_SECRETS` / fallback `INGEST_SECRET`) using `hmac.compare_digest`. Never log tokens, secrets, or full secret ingest URLs. Enforce HTTP request body size limits on ingest endpoints. Expose only `/*.ingest` (and `/health`) publicly in Caddy/prod (block `/api/v1/*` and `/docs`). Restrict Telegram bot access strictly to `TELEGRAM_ALLOWED_CHAT_IDS`.
 8. **Configuration & Shell:** Read all settings via `app/core/config.py`. On Windows PowerShell 5.1, never use `&&` or `||` — chain commands with `;` and check `$LASTEXITCODE`.
 
 ## Mandatory Step Quality Gate (Strict Mode)

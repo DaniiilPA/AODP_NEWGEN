@@ -193,3 +193,21 @@ class IngestService:
     async def cleanup_stale_orders(self, *, ttl_hours: int, now: datetime | None = None) -> int:
         """Delete expired or stale orders older than ``ttl_hours``."""
         return await self._market_repo.cleanup_stale_orders(ttl_hours=ttl_hours, now=now or datetime.now(UTC))
+
+    async def cleanup_daily_retention(
+        self,
+        *,
+        intraday_ttl_days: int,
+        daily_ttl_days: int,
+        gold_ttl_days: int,
+        now: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Delete old market histories and gold prices; returns ``(histories_deleted, gold_deleted)``."""
+        ts = now or datetime.now(UTC)
+        histories_deleted = await self._market_repo.cleanup_stale_histories(
+            intraday_ttl_days=intraday_ttl_days,
+            daily_ttl_days=daily_ttl_days,
+            now=ts,
+        )
+        gold_deleted = await self._market_repo.cleanup_stale_gold_prices(ttl_days=gold_ttl_days, now=ts)
+        return histories_deleted, gold_deleted

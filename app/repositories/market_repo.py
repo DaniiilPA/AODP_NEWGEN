@@ -167,6 +167,93 @@ class MarketRepository:
         await self._session.flush()
         return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
+    async def cleanup_stale_histories(
+        self,
+        *,
+        intraday_ttl_days: int,
+        daily_ttl_days: int,
+        now: datetime,
+    ) -> int:
+        """Delete old history buckets (1h/6h intraday vs 24h+ daily retention)."""
+        intraday_cutoff = now - timedelta(days=intraday_ttl_days)
+        daily_cutoff = now - timedelta(days=daily_ttl_days)
+        stmt = delete(MarketHistory).where(
+            (MarketHistory.timescale.in_((0, 2)) & (MarketHistory.bucket_timestamp < intraday_cutoff))
+            | (MarketHistory.timescale.notin_((0, 2)) & (MarketHistory.bucket_timestamp < daily_cutoff))
+        )
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+    async def cleanup_stale_gold_prices(self, *, ttl_days: int, now: datetime) -> int:
+        """Delete gold price observations older than ``ttl_days``."""
+        cutoff = now - timedelta(days=ttl_days)
+        stmt = delete(GoldPrice).where(GoldPrice.recorded_at < cutoff)
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+    async def get_competing_orders(
+        self,
+        *,
+        item_id: str,
+        location_id: str,
+        auction_type: str,
+        tracked_quality: int,
+        my_price: int,
+        exclude_order_ids: Sequence[int],
+        now: datetime,
+        limit: int = 5,
+    ) -> tuple[list[MarketOrder], int, int]:
+        """Return ``(top_orders, total_count, total_amount)`` beating ``my_price``."""
+        filters = [
+            MarketOrder.item_id == item_id,
+            MarketOrder.location_id == location_id,
+            MarketOrder.auction_type == auction_type,
+            MarketOrder.expires_at > now,
+        ]
+        if exclude_order_ids:
+            filters.append(MarketOrder.order_id.notin_(exclude_order_ids))
+
+        if auction_type == "request":
+            filters.append(MarketOrder.quality <= tracked_quality)
+            filters.append(MarketOrder.unit_price > my_price)
+            order_by = (MarketOrder.unit_price.desc(), MarketOrder.order_id.asc())
+        else:
+            filters.append(MarketOrder.quality >= tracked_quality)
+            filters.append(MarketOrder.unit_price < my_price)
+            order_by = (MarketOrder.unit_price.asc(), MarketOrder.order_id.asc())
+
+        agg = (
+            await self._session.execute(
+                select(
+                    func.count().label("cnt"),
+                    func.coalesce(func.sum(MarketOrder.amount), 0).label("total_amount"),
+                ).where(*filters)
+            )
+        ).one()
+        total_count = int(agg.cnt)
+        total_amount = int(agg.total_amount)
+        if total_count == 0:
+            return [], 0, 0
+
+        top_stmt = select(MarketOrder).where(*filters).order_by(*order_by).limit(limit)
+        top_rows = list((await self._session.execute(top_stmt)).scalars().all())
+        return top_rows, total_count, total_amount
+
+    async def count_recent_orders(self, *, since: datetime) -> int:
+        """Count orders updated at or after ``since``."""
+        stmt = select(func.count()).select_from(MarketOrder).where(MarketOrder.updated_at >= since)
+        return int((await self._session.execute(stmt)).scalar_one())
+
+    async def count_recent_orders_by_source(self, *, since: datetime) -> dict[str, int]:
+        """Count orders updated at or after ``since`` grouped by ``source``."""
+        stmt = (
+            select(MarketOrder.source, func.count()).where(MarketOrder.updated_at >= since).group_by(MarketOrder.source)
+        )
+        rows = (await self._session.execute(stmt)).all()
+        return {str(src): int(cnt) for src, cnt in rows}
+
     async def get_orderbook(
         self,
         *,

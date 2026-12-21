@@ -22,7 +22,7 @@ async def test_end_to_end_myorders_sync_watcher_antispam_escalation_and_reset(
     now = datetime(2026, 12, 21, 21, 0, tzinfo=UTC)
 
     # 1. Auto-sync own buy order at 2450 silver (my_client scale x10000), plus 1 mismatched offer counted as skipped.
-    sync_res = await tracked_service.sync_my_orders(
+    sync_res, _ = await tracked_service.sync_my_orders(
         auction_type="request",
         raw_orders=[
             RawMarketOrderPayload(
@@ -49,6 +49,8 @@ async def test_end_to_end_myorders_sync_watcher_antispam_escalation_and_reset(
             ),
         ],
         is_full_snapshot=True,
+        character_name="MainChar",
+        location_id="0007",
         now=now,
     )
     assert sync_res.received == 2

@@ -53,6 +53,7 @@ class MarketHistory(Base):
         CheckConstraint("item_count >= 0", name="ck_market_histories_item_count"),
         CheckConstraint("avg_price >= 0", name="ck_market_histories_avg_price"),
         CheckConstraint("source IN ('aodp_nats', 'my_client')", name="ck_market_histories_source"),
+        Index("ix_market_histories_ttl", "timescale", "bucket_timestamp"),
     )
 
     item_id: Mapped[str] = mapped_column(String(128), primary_key=True)

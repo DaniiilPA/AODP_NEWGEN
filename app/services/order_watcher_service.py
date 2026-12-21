@@ -13,16 +13,24 @@ from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.core.normalization import NormalizedMarketOrder, normalize_location_id, normalize_market_order
 from app.core.outbid_rules import CompetitorOrderSnapshot, TrackedOrderSnapshot, evaluate_outbid
 from app.infra.nats_bus import EventBus
+from app.repositories.market_repo import MarketRepository
 from app.repositories.tracking_repo import TrackingRepository
 from app.schemas.aodp import RawMarketOrderPayload
 from app.schemas.events import (
     SUBJECT_ALERT_OUTBID,
     SUBJECT_TRACKED_CHANGED,
+    SUBJECT_TRACKED_RESOLVED,
+    CompetingOrderSummary,
     OrderUpsertedEvent,
     OutbidAlertEvent,
+    ResolvedReason,
     TrackedChangedEvent,
+    TrackedResolvedEvent,
 )
 from app.schemas.tracking import (
+    ClientHeartbeatResponse,
+    IgnoredItemCreate,
+    IgnoredItemResponse,
     MyOrdersSyncResponse,
     TrackedOrderCreate,
     TrackedOrderResponse,
@@ -43,7 +51,7 @@ class PendingCacheUpdate:
 
 
 class TrackedOrderService:
-    """CRUD and ``myorders.ingest`` sync use-cases for user tracked orders."""
+    """CRUD, blacklist, heartbeats, and ``myorders.ingest`` sync use-cases."""
 
     def __init__(self, repo: TrackingRepository, event_bus: EventBus) -> None:
         self._repo = repo
@@ -55,6 +63,7 @@ class TrackedOrderService:
         status: str | None = None,
         auction_type: str | None = None,
         location_id: str | None = None,
+        character_name: str | None = None,
     ) -> list[TrackedOrderResponse]:
         """List tracked orders matching optional filters."""
         norm_location: str | None = None
@@ -62,7 +71,12 @@ class TrackedOrderService:
             norm_location = normalize_location_id(location_id)
             if norm_location is None:
                 raise ValidationError("Invalid location_id")
-        rows = await self._repo.list_orders(status=status, auction_type=auction_type, location_id=norm_location)
+        rows = await self._repo.list_orders(
+            status=status,
+            auction_type=auction_type,
+            location_id=norm_location,
+            character_name=character_name,
+        )
         return [TrackedOrderResponse.model_validate(row) for row in rows]
 
     async def get_order(self, tracked_id: uuid.UUID) -> TrackedOrderResponse:
@@ -90,8 +104,8 @@ class TrackedOrderService:
         payload: TrackedOrderUpdate,
         *,
         now: datetime | None = None,
-    ) -> TrackedOrderResponse:
-        """Partially update a tracked order."""
+    ) -> tuple[TrackedOrderResponse, TrackedResolvedEvent | None]:
+        """Partially update a tracked order and return an optional resolved event."""
         row = await self._repo.get_by_id(tracked_id)
         if row is None:
             raise NotFoundError(f"Tracked order '{tracked_id}' not found")
@@ -106,14 +120,42 @@ class TrackedOrderService:
                 else payload.muted_until.astimezone(UTC)
             )
             payload = payload.model_copy(update={"muted_until": muted_utc})
-        updated = await self._repo.update_order(row, payload, now=now or datetime.now(UTC))
-        return TrackedOrderResponse.model_validate(updated)
 
-    async def delete_order(self, tracked_id: uuid.UUID) -> None:
+        ts = now or datetime.now(UTC)
+        updated, price_changed, resolved = await self._repo.update_order(row, payload, now=ts)
+        resolved_event: TrackedResolvedEvent | None = None
+        if resolved:
+            reason: ResolvedReason
+            if updated.status == "ignored":
+                reason = "ignored"
+            elif updated.status == "done":
+                reason = "closed"
+            else:
+                reason = "repriced"
+            resolved_event = TrackedResolvedEvent(
+                tracked_order_id=updated.id,
+                reason=reason,
+                new_price=updated.my_price if price_changed else None,
+                resolved_at=ts,
+            )
+        return TrackedOrderResponse.model_validate(updated), resolved_event
+
+    async def delete_order(
+        self,
+        tracked_id: uuid.UUID,
+        *,
+        now: datetime | None = None,
+    ) -> TrackedResolvedEvent:
         """Delete a tracked order or raise ``NotFoundError``."""
         deleted = await self._repo.delete_order(tracked_id)
         if not deleted:
             raise NotFoundError(f"Tracked order '{tracked_id}' not found")
+        return TrackedResolvedEvent(
+            tracked_order_id=tracked_id,
+            reason="deleted",
+            new_price=None,
+            resolved_at=now or datetime.now(UTC),
+        )
 
     async def sync_my_orders(
         self,
@@ -121,11 +163,19 @@ class TrackedOrderService:
         auction_type: str,
         raw_orders: Sequence[RawMarketOrderPayload],
         is_full_snapshot: bool,
+        character_name: str | None = None,
+        location_id: str | int | None = None,
         now: datetime | None = None,
-    ) -> MyOrdersSyncResponse:
+    ) -> tuple[MyOrdersSyncResponse, list[TrackedResolvedEvent]]:
         """Normalize ``my_client`` own-order snapshot (``÷ 10_000``) and sync ``tracked_orders``."""
         if auction_type not in ("request", "offer"):
             raise ValidationError("auction_type must be 'request' or 'offer'")
+
+        scope_location_id: str | None = None
+        if location_id is not None:
+            scope_location_id = normalize_location_id(location_id)
+            if scope_location_id is None:
+                raise ValidationError("Invalid LocationId in myorders snapshot")
 
         normalized: list[NormalizedMarketOrder] = []
         skipped = 0
@@ -156,28 +206,91 @@ class TrackedOrderService:
             normalized.append(order)
 
         ts = now or datetime.now(UTC)
-        synced, closed = await self._repo.sync_my_orders(
+        synced, closed, resolved_events = await self._repo.sync_my_orders(
             auction_type=auction_type,  # type: ignore[arg-type]
             orders=normalized,
             is_full_snapshot=is_full_snapshot,
             now=ts,
+            character_name=character_name,
+            scope_location_id=scope_location_id,
         )
-        return MyOrdersSyncResponse(
-            status="ok",
-            received=len(raw_orders),
-            synced=synced,
-            skipped=skipped,
-            closed=closed,
+        return (
+            MyOrdersSyncResponse(
+                status="ok",
+                received=len(raw_orders),
+                synced=synced,
+                skipped=skipped,
+                closed=closed,
+            ),
+            resolved_events,
         )
+
+    # --- Ignored items ---
+
+    async def list_ignored_items(self) -> list[IgnoredItemResponse]:
+        """List all blacklisted items/locations."""
+        rows = await self._repo.list_ignored_items()
+        return [IgnoredItemResponse.model_validate(row) for row in rows]
+
+    async def add_ignored_item(
+        self,
+        payload: IgnoredItemCreate,
+        *,
+        now: datetime | None = None,
+    ) -> IgnoredItemResponse:
+        """Add an item (or item+location) to ``ignored_items``."""
+        item_id = payload.item_id.strip()
+        loc = ""
+        if payload.location_id.strip():
+            norm_loc = normalize_location_id(payload.location_id)
+            if norm_loc is None:
+                raise ValidationError("Invalid location_id")
+            loc = norm_loc
+        row = await self._repo.add_ignored_item(item_id=item_id, location_id=loc, now=now or datetime.now(UTC))
+        return IgnoredItemResponse.model_validate(row)
+
+    async def remove_ignored_item(self, *, item_id: str, location_id: str = "") -> None:
+        """Remove an item (or item+location) from ``ignored_items``."""
+        loc = ""
+        if location_id.strip():
+            norm_loc = normalize_location_id(location_id)
+            if norm_loc is None:
+                raise ValidationError("Invalid location_id")
+            loc = norm_loc
+        removed = await self._repo.remove_ignored_item(item_id=item_id.strip(), location_id=loc)
+        if not removed:
+            raise NotFoundError(f"Ignored item '{item_id}' (location='{loc}') not found")
+
+    # --- Heartbeats & bus publishing ---
+
+    async def record_client_heartbeat(
+        self,
+        *,
+        client_label: str,
+        endpoint: str,
+        now: datetime | None = None,
+    ) -> None:
+        """Record client ingest activity timestamp for ``/status``."""
+        await self._repo.record_heartbeat(client_label=client_label, endpoint=endpoint, now=now or datetime.now(UTC))
+
+    async def list_client_heartbeats(self) -> list[ClientHeartbeatResponse]:
+        """Return latest heartbeat entries for all configured ingest clients."""
+        rows = await self._repo.list_heartbeats()
+        return [ClientHeartbeatResponse.model_validate(row) for row in rows]
 
     async def notify_changed(self, reason: str, *, now: datetime | None = None) -> None:
         """Publish ``albion.tracked.changed`` so ``order-watcher`` refreshes its cache."""
         event = TrackedChangedEvent(reason=reason, changed_at=now or datetime.now(UTC))
         await self._event_bus.publish(SUBJECT_TRACKED_CHANGED, event)
 
+    async def notify_resolved(self, events: Sequence[TrackedResolvedEvent]) -> None:
+        """Publish ``albion.tracked.resolved`` events so ``tg-notifier`` closes alert cards."""
+        for event in events:
+            await self._event_bus.publish(SUBJECT_TRACKED_RESOLVED, event)
+
 
 class OrderWatcherService:
-    """In-memory matcher evaluating incoming market orders against tracked orders.
+    """In-memory matcher evaluating incoming market orders against team tracked orders.
 
     All DB-mutating operations accept a session-scoped ``TrackingRepository`` so
     long-lived workers never retain closed sessions. Cache mutations are returned
@@ -187,6 +300,7 @@ class OrderWatcherService:
     def __init__(self, event_bus: EventBus) -> None:
         self._event_bus = event_bus
         self._cache: dict[CacheKey, list[TrackedOrderSnapshot]] = defaultdict(list)
+        self._own_order_ids: frozenset[int] = frozenset()
 
     @property
     def cached_count(self) -> int:
@@ -194,10 +308,14 @@ class OrderWatcherService:
         return sum(len(items) for items in self._cache.values())
 
     async def reload_cache(self, repo: TrackingRepository) -> int:
-        """Reload all ``active`` and ``outbid`` tracked orders from PostgreSQL."""
+        """Reload all ``active``/``outbid`` orders, their competitors, and team ``own_order_ids``."""
         rows = await repo.list_active_for_cache()
+        own_ids = await repo.list_all_own_order_ids()
+        competitors_by_id = await repo.list_competitors_for_tracked_ids([row.id for row in rows])
+
         rebuilt: dict[CacheKey, list[TrackedOrderSnapshot]] = defaultdict(list)
         for row in rows:
+            seen_pairs = tuple(sorted((c.competitor_order_id, c.unit_price) for c in competitors_by_id.get(row.id, [])))
             snapshot = TrackedOrderSnapshot(
                 id=row.id,
                 item_id=row.item_id,
@@ -209,11 +327,19 @@ class OrderWatcherService:
                 status=row.status,  # type: ignore[arg-type]
                 last_notified_price=row.last_notified_price,
                 muted_until=row.muted_until,
+                character_name=row.character_name,
+                outbid_count=row.outbid_count,
+                seen_competitors=seen_pairs,
             )
             rebuilt[(row.item_id, row.location_id, row.auction_type)].append(snapshot)
         self._cache = rebuilt
+        self._own_order_ids = frozenset(own_ids)
         count = self.cached_count
-        logger.debug("Reloaded order-watcher cache: %d active/outbid tracked orders.", count)
+        logger.debug(
+            "Reloaded order-watcher cache: %d tracked orders, %d own order IDs.",
+            count,
+            len(self._own_order_ids),
+        )
         return count
 
     def apply_cache_update(self, update: PendingCacheUpdate | None) -> None:
@@ -226,9 +352,10 @@ class OrderWatcherService:
         event: OrderUpsertedEvent,
         *,
         repo: TrackingRepository,
+        market_repo: MarketRepository | None = None,
         now: datetime | None = None,
     ) -> tuple[list[OutbidAlertEvent], PendingCacheUpdate | None]:
-        """Evaluate an incoming ``OrderUpsertedEvent`` and persist outbid state.
+        """Evaluate an incoming ``OrderUpsertedEvent`` and persist repeat-outbid state.
 
         Callers MUST commit the DB transaction before calling ``apply_cache_update``
         and ``publish_alerts`` so rolled-back writes never poison in-memory antispam state.
@@ -253,16 +380,31 @@ class OrderWatcherService:
         alerts: list[OutbidAlertEvent] = []
         updated_candidates: list[TrackedOrderSnapshot] = []
         for tracked in candidates:
-            decision = evaluate_outbid(tracked, competitor, now=check_time)
+            decision = evaluate_outbid(
+                tracked,
+                competitor,
+                now=check_time,
+                own_order_ids=self._own_order_ids,
+            )
             if not decision.should_alert:
                 updated_candidates.append(tracked)
                 continue
 
-            await repo.mark_outbid_notified(
+            new_outbid_count = await repo.mark_outbid_notified(
                 tracked_id=tracked.id,
+                competitor_order_id=competitor.order_id,
                 competitor_price=competitor.unit_price,
+                competitor_amount=competitor.amount,
                 notified_at=check_time,
             )
+            if new_outbid_count is None:
+                # Order was concurrently deleted or transitioned out of active/outbid; skip alert.
+                continue
+
+            seen_map = dict(tracked.seen_competitors)
+            seen_map[competitor.order_id] = competitor.unit_price
+            new_seen = tuple(sorted(seen_map.items()))
+
             updated_candidates.append(
                 TrackedOrderSnapshot(
                     id=tracked.id,
@@ -275,20 +417,83 @@ class OrderWatcherService:
                     status="outbid",
                     last_notified_price=competitor.unit_price,
                     muted_until=tracked.muted_until,
+                    character_name=tracked.character_name,
+                    outbid_count=new_outbid_count,
+                    seen_competitors=new_seen,
                 )
             )
+
+            top_summaries: list[CompetingOrderSummary] = []
+            total_count = 1
+            total_amount = competitor.amount
+            best_competitor_price = competitor.unit_price
+            best_competitor_amount = competitor.amount
+            best_competitor_order_id = competitor.order_id
+            best_diff = decision.diff
+
+            if market_repo is not None:
+                exclude_ids = list(self._own_order_ids | ({tracked.my_order_id} if tracked.my_order_id else set()))
+                top_rows, db_count, db_amount = await market_repo.get_competing_orders(
+                    item_id=tracked.item_id,
+                    location_id=tracked.location_id,
+                    auction_type=tracked.auction_type,
+                    tracked_quality=tracked.quality,
+                    my_price=tracked.my_price,
+                    exclude_order_ids=exclude_ids,
+                    now=check_time,
+                    limit=5,
+                )
+                if db_count > 0 and top_rows:
+                    total_count = db_count
+                    total_amount = db_amount
+                    for row in top_rows:
+                        row_diff = (
+                            (row.unit_price - tracked.my_price)
+                            if tracked.auction_type == "request"
+                            else (tracked.my_price - row.unit_price)
+                        )
+                        top_summaries.append(
+                            CompetingOrderSummary(
+                                order_id=row.order_id,
+                                unit_price=row.unit_price,
+                                amount=row.amount,
+                                quality=row.quality,
+                                diff=max(row_diff, 1),
+                            )
+                        )
+                    best_competitor_price = top_summaries[0].unit_price
+                    best_competitor_amount = top_summaries[0].amount
+                    best_competitor_order_id = top_summaries[0].order_id
+                    best_diff = top_summaries[0].diff
+
+            if not top_summaries:
+                top_summaries = [
+                    CompetingOrderSummary(
+                        order_id=competitor.order_id,
+                        unit_price=competitor.unit_price,
+                        amount=competitor.amount,
+                        quality=competitor.quality,
+                        diff=decision.diff,
+                    )
+                ]
+
             alerts.append(
                 OutbidAlertEvent(
                     tracked_order_id=tracked.id,
                     item_id=tracked.item_id,
                     location_id=tracked.location_id,
-                    quality=competitor.quality,
-                    auction_type=competitor.auction_type,
+                    quality=tracked.quality,
+                    auction_type=tracked.auction_type,
+                    character_name=tracked.character_name,
                     my_price=tracked.my_price,
-                    competitor_price=competitor.unit_price,
-                    competitor_amount=competitor.amount,
-                    competitor_order_id=competitor.order_id,
-                    diff=decision.diff,
+                    competitor_price=best_competitor_price,
+                    competitor_amount=best_competitor_amount,
+                    competitor_order_id=best_competitor_order_id,
+                    diff=best_diff,
+                    outbid_count=new_outbid_count,
+                    total_competitors_count=total_count,
+                    total_competitors_amount=total_amount,
+                    competitors=top_summaries,
                     source=competitor.source,
                     detected_at=check_time,
                 )

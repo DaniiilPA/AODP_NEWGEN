@@ -28,11 +28,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["ingest"])
 
 
-def _verify_secret(secret_prefix: str) -> None:
-    """Validate URL secret prefix using constant-time UTF-8 byte comparison."""
-    if not hmac.compare_digest(secret_prefix.encode("utf-8"), settings.INGEST_SECRET.encode("utf-8")):
+def _verify_secret(secret_prefix: str) -> str:
+    """Validate URL secret prefix against all configured tokens using constant-time comparison."""
+    candidate = secret_prefix.encode("utf-8")
+    matched_label: str | None = None
+    for label, expected in settings.resolved_ingest_secrets().items():
+        if hmac.compare_digest(candidate, expected.encode("utf-8")):
+            matched_label = label
+    if matched_label is None:
         logger.warning("Rejected private ingest request with invalid secret prefix.")
         raise UnauthorizedIngestError("Invalid ingest secret")
+    return matched_label
 
 
 async def _read_bounded_json(request: Request, max_bytes: int) -> Any:
@@ -68,9 +74,10 @@ async def ingest_market_orders(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
     service: IngestService = Depends(get_ingest_service),
+    tracked_service: TrackedOrderService = Depends(get_tracked_order_service),
 ) -> dict[str, int | str]:
     """Receive live market order batches from ``albiondata-client -i``."""
-    _verify_secret(secret_prefix)
+    client_label = _verify_secret(secret_prefix)
     raw = await _read_bounded_json(request, settings.INGEST_MAX_BODY_BYTES)
     try:
         payload = HttpMarketOrdersUpload.model_validate(raw)
@@ -78,6 +85,7 @@ async def ingest_market_orders(
         raise HTTPException(status_code=422, detail="Invalid market orders payload") from exc
 
     stats, persisted = await service.ingest_orders(payload.Orders, source="my_client")
+    await tracked_service.record_client_heartbeat(client_label=client_label, endpoint="marketorders.ingest")
     await session.commit()
     await service.publish_orders(persisted)
 
@@ -95,9 +103,10 @@ async def ingest_market_histories(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
     service: IngestService = Depends(get_ingest_service),
+    tracked_service: TrackedOrderService = Depends(get_tracked_order_service),
 ) -> dict[str, int | str]:
     """Receive market history payloads from ``albiondata-client -i``."""
-    _verify_secret(secret_prefix)
+    client_label = _verify_secret(secret_prefix)
     raw = await _read_bounded_json(request, settings.INGEST_MAX_BODY_BYTES)
     try:
         payload = RawMarketHistoryPayload.model_validate(raw)
@@ -105,6 +114,7 @@ async def ingest_market_histories(
         raise HTTPException(status_code=422, detail="Invalid market history payload") from exc
 
     stats, persisted = await service.ingest_histories([payload], source="my_client")
+    await tracked_service.record_client_heartbeat(client_label=client_label, endpoint="markethistories.ingest")
     await session.commit()
     await service.publish_histories(persisted)
 
@@ -122,9 +132,10 @@ async def ingest_gold_prices(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
     service: IngestService = Depends(get_ingest_service),
+    tracked_service: TrackedOrderService = Depends(get_tracked_order_service),
 ) -> dict[str, int | str]:
     """Receive gold price payloads from ``albiondata-client -i``."""
-    _verify_secret(secret_prefix)
+    client_label = _verify_secret(secret_prefix)
     raw = await _read_bounded_json(request, settings.INGEST_MAX_BODY_BYTES)
     try:
         payload = RawGoldPricePayload.model_validate(raw)
@@ -132,6 +143,7 @@ async def ingest_gold_prices(
         raise HTTPException(status_code=422, detail="Invalid gold prices payload") from exc
 
     stats = await service.ingest_gold_prices(payload)
+    await tracked_service.record_client_heartbeat(client_label=client_label, endpoint="goldprices.ingest")
     await session.commit()
 
     return {
@@ -150,18 +162,23 @@ async def ingest_my_orders(
     tracked_service: TrackedOrderService = Depends(get_tracked_order_service),
 ) -> MyOrdersSyncResponse:
     """Sync own-order snapshots (from future ``albiondata-client`` fork) into ``tracked_orders``."""
-    _verify_secret(secret_prefix)
+    client_label = _verify_secret(secret_prefix)
     raw = await _read_bounded_json(request, settings.INGEST_MAX_BODY_BYTES)
     try:
         payload = MyOrdersIngestPayload.model_validate(raw)
     except PydanticValidationError as exc:
         raise HTTPException(status_code=422, detail="Invalid my orders payload") from exc
 
-    result = await tracked_service.sync_my_orders(
+    result, resolved_events = await tracked_service.sync_my_orders(
         auction_type=payload.AuctionType,
         raw_orders=payload.Orders,
         is_full_snapshot=payload.IsFullSnapshot,
+        character_name=payload.CharacterName,
+        location_id=payload.LocationId,
     )
+    await tracked_service.record_client_heartbeat(client_label=client_label, endpoint="myorders.ingest")
     await session.commit()
     await tracked_service.notify_changed("myorders_synced")
+    if resolved_events:
+        await tracked_service.notify_resolved(resolved_events)
     return result

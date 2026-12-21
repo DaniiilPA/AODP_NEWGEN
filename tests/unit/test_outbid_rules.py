@@ -133,6 +133,42 @@ def test_antispam_escalation_and_inactive_statuses() -> None:
 
     assert evaluate_outbid(_tracked(status="paused"), _competitor(), now=now).reason == "inactive_status"
     assert evaluate_outbid(_tracked(status="done"), _competitor(), now=now).reason == "inactive_status"
+    assert evaluate_outbid(_tracked(status="ignored"), _competitor(), now=now).reason == "inactive_status"
+
+
+def test_repeat_outbid_unique_competitors_and_team_own_orders() -> None:
+    now = datetime(2026, 12, 21, 20, 0, tzinfo=UTC)
+
+    # First competitor 222 at 1001 already seen.
+    tracked = _tracked(
+        auction_type="request",
+        my_price=1000,
+        status="outbid",
+        outbid_count=1,
+        last_notified_price=1001,
+        seen_competitors=((222, 1001),),
+    )
+
+    # Identical repeat of same competitor_order_id + same price -> suppressed.
+    dup = evaluate_outbid(tracked, _competitor(order_id=222, unit_price=1001), now=now)
+    assert dup.should_alert is False and dup.reason == "already_notified"
+
+    # Second distinct competitor at the SAME price (1001) -> MUST trigger repeat alert!
+    second = evaluate_outbid(tracked, _competitor(order_id=333, unit_price=1001), now=now)
+    assert second.should_alert is True and second.is_repeat is True and second.diff == 1
+
+    # Existing competitor 222 changes price to 1002 -> MUST trigger repeat alert!
+    repriced = evaluate_outbid(tracked, _competitor(order_id=222, unit_price=1002), now=now)
+    assert repriced.should_alert is True and repriced.is_repeat is True and repriced.diff == 2
+
+    # Team shared account order belonging to another tracked order -> ignored!
+    team = evaluate_outbid(
+        tracked,
+        _competitor(order_id=444, unit_price=1050),
+        now=now,
+        own_order_ids=frozenset({444, 555}),
+    )
+    assert team.should_alert is False and team.reason == "own_order"
 
 
 def test_muted_until_window_with_freezegun() -> None:

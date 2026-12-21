@@ -110,6 +110,8 @@ async def test_myorders_ingest_full_snapshot_preserves_manual_orders(
             json={
                 "AuctionType": "request",
                 "IsFullSnapshot": True,
+                "CharacterName": "MainChar",
+                "LocationId": "3005",
                 "Orders": [
                     {
                         "Id": 7001,
@@ -146,6 +148,8 @@ async def test_myorders_ingest_full_snapshot_preserves_manual_orders(
             json={
                 "AuctionType": "request",
                 "IsFullSnapshot": True,
+                "CharacterName": "MainChar",
+                "LocationId": "3005",
                 "Orders": [
                     {
                         "Id": 7001,

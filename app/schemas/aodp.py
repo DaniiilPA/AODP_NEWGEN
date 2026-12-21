@@ -78,4 +78,6 @@ class MyOrdersIngestPayload(BaseModel):
 
     AuctionType: Literal["request", "offer"]
     IsFullSnapshot: bool = True
+    CharacterName: str | None = Field(default=None, max_length=64)
+    LocationId: str | int | None = None
     Orders: list[RawMarketOrderPayload] = Field(default_factory=list)

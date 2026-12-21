@@ -19,8 +19,10 @@ from app.infra.nats_bus import EventBus, NatsEventBus, NullEventBus
 logger = logging.getLogger(__name__)
 
 
-def create_app(*, event_bus: EventBus | None = None) -> FastAPI:
+def create_app(*, event_bus: EventBus | None = None, env: str | None = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
+    runtime_env = env if env is not None else settings.ENV
+    is_prod = runtime_env == "prod"
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -49,6 +51,9 @@ def create_app(*, event_bus: EventBus | None = None) -> FastAPI:
         title="Albion Market Platform API",
         version="0.1.0",
         lifespan=lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
 
     @app.exception_handler(AppException)

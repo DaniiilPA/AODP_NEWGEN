@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import settings
 from app.db.session import dispose_engine, get_session_factory
 from app.infra.nats_bus import EventBus, NatsEventBus
+from app.repositories.market_repo import MarketRepository
 from app.repositories.tracking_repo import TrackingRepository
 from app.schemas.events import (
     SUBJECT_ORDER_UPSERTED,
@@ -58,6 +59,7 @@ class OrderWatcherWorker:
                 alerts, pending_update = await self._watcher.handle_order_upserted(
                     event,
                     repo=TrackingRepository(session),
+                    market_repo=MarketRepository(session),
                 )
                 if alerts:
                     await session.commit()
