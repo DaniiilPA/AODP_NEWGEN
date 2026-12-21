@@ -53,4 +53,4 @@ class Settings(BaseSettings):
         return f"nats://public:thenewalbiondata@nats.albion-online-data.com:{port}"
 
 
-settings = Settings()  # type: ignore[call-arg]
+settings = Settings()

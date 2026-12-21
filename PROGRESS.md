@@ -24,6 +24,7 @@
 | 2026-12-21 | `app/core/math_engine/` зарезервирован пустым чистым пакетом | Существующие скрипты и таблицы с математикой будут перенесены позже (Этап 6) |
 | 2026-12-21 | Референс `DaniiilPA/HShelper` недоступен публично (HTTP 404) | При желании дополнительные правила/тулзы оттуда можно дописать вручную в `GEMINI.md` и `.agents/skills/` |
 | 2026-12-21 | Git-воркфлоу: ветки `main` + `dev` на `https://github.com/DaniiilPA/AODP_NEWGEN.git` | Активная разработка ведётся в `dev`; `main` хранит стабильные вехи; коммит и пуш в `origin/dev` после прохождения Quality Gate |
+| 2026-12-21 | Live AODP NATS (Europe): `UnitPriceSilver` — **уже целое серебро** (не `×10000`), `LocationId` — **`int`** (напр., `2004`), `marketorders.deduped` — одиночный JSON-объект, `markethistories.deduped` — `.NET ticks` | Проверено живыми фикстурами Stage 0 (`tests/fixtures/nats_marketorders_deduped.json`, `nats_markethistories_deduped.json`). HTTP `-i` от `albiondata-client` ещё предстоит проверить после установки клиента |
 
 ---
 
@@ -43,13 +44,13 @@
 
 ---
 
-### Этап 0 — Окружение и разведка реальных пакетов AODP *(следующий шаг)*
-- [ ] Создать `.venv`, установить `requirements.txt` и `requirements-dev.txt`.
-- [ ] Прогнать базовый Quality Gate: `ruff check app tests`, `ruff format --check app tests`, `mypy app/core app/schemas`, `pytest tests/unit -q`.
-- [ ] Написать `scripts/probe_aodp.py`: подключиться к `nats.albion-online-data.com:34222` (Europe) и сохранить по 2–3 реальных JSON из `marketorders.deduped`, `markethistories.deduped`, `goldprices.deduped` в `tests/fixtures/`.
-- [ ] Проверить реальный HTTP POST от `albiondata-client -i "http://127.0.0.1:8080/test"` и сохранить образец в `tests/fixtures/`.
-- [ ] Зафиксировать точный коэффициент масштабирования `UnitPriceSilver` и формат полей в `.agents/skills/aodp-contracts/SKILL.md`.
-- [ ] Пройти `code-reviewer` и отметить Этап 0 готовым.
+### Этап 0 — Окружение и разведка реальных пакетов AODP *(NATS-часть готова ✅, ждём при желании HTTP `-i`)*
+- [x] Создать `.venv`, установить `requirements.txt` и `requirements-dev.txt`.
+- [x] Прогнать базовый Quality Gate: `ruff check app tests scripts`, `ruff format --check app tests scripts`, `mypy app/core app/schemas scripts/probe_aodp.py`, `pytest tests/unit -q`, `pytest --cov=app` (`26 passed`, **100%** покрытие `app/`).
+- [x] Написать `scripts/probe_aodp.py` (NATS-пробер + локальный HTTP `-i` приёмник) с unit-тестами `tests/unit/test_probe_aodp.py`. Подключиться к `nats.albion-online-data.com:34222` (Europe) и сохранить реальные JSON из `marketorders.deduped` (3 шт.) и `markethistories.deduped` (3 шт.) в `tests/fixtures/`. *(`goldprices.deduped` за 45s + 90s дал 0 сообщений — фикстура не подделывалась.)*
+- [ ] Проверить реальный HTTP POST от `albiondata-client -i "http://127.0.0.1:8080/test-local-ingest-secret"` и сохранить образец в `tests/fixtures/` *(приёмник `scripts/probe_aodp.py http` готов; ждём установки `albiondata-client`)*.
+- [x] Зафиксировать точный коэффициент масштабирования `UnitPriceSilver` (целое серебро в NATS) и формат полей в `.agents/skills/aodp-contracts/SKILL.md`.
+- [x] Пройти `code-reviewer` (`VERDICT: APPROVE`) по NATS/окружению Этапа 0.
 
 ---
 

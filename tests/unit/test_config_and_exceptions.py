@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 
 from app.core.config import Settings
 from app.core.exceptions import AppException, ConflictError, NotFoundError, UnauthorizedIngestError, ValidationError
@@ -37,7 +38,7 @@ def test_settings_defaults_and_secret_min_length() -> None:
     assert cfg.ORDER_TTL_HOURS == 48
     assert cfg.INGEST_MAX_BODY_BYTES == 5 * 1024 * 1024
 
-    with pytest.raises(Exception):
+    with pytest.raises(PydanticValidationError):
         Settings(INGEST_SECRET="too-short")
 
 

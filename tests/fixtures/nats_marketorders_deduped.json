@@ -1,0 +1,38 @@
+[
+  {
+    "Id": 3762119578,
+    "ItemTypeId": "T4_BUTTER",
+    "ItemGroupTypeId": "T4_BUTTER",
+    "LocationId": 2004,
+    "QualityLevel": 1,
+    "EnchantmentLevel": 0,
+    "UnitPriceSilver": 111,
+    "Amount": 311,
+    "AuctionType": "request",
+    "Expires": "2027-01-20T13:20:46.049312"
+  },
+  {
+    "Id": 3761235738,
+    "ItemTypeId": "T4_BUTTER",
+    "ItemGroupTypeId": "T4_BUTTER",
+    "LocationId": 2004,
+    "QualityLevel": 1,
+    "EnchantmentLevel": 0,
+    "UnitPriceSilver": 100,
+    "Amount": 999,
+    "AuctionType": "request",
+    "Expires": "2027-01-20T01:41:32.084744"
+  },
+  {
+    "Id": 3760602601,
+    "ItemTypeId": "T4_BUTTER",
+    "ItemGroupTypeId": "T4_BUTTER",
+    "LocationId": 2004,
+    "QualityLevel": 1,
+    "EnchantmentLevel": 0,
+    "UnitPriceSilver": 68,
+    "Amount": 1566,
+    "AuctionType": "request",
+    "Expires": "2027-01-19T20:28:28.495925"
+  }
+]

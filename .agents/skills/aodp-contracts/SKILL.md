@@ -60,7 +60,7 @@ Important notes:
 - **`LocationId` is a string** with leading zeros (e.g., `"0007"` Thetford, `"1002"` Lymhurst, `"2004"` Bridgewatch, `"3003"` Black Market, `"3005"` Caerleon, `"4002"` Fort Sterling, `"5003"` Brecilien — verify full list from `world.txt`). **Store as `VARCHAR(32)`!**
 - **`AuctionType`:** `"request"` = Buy order, `"offer"` = Sell order.
 - **`QualityLevel`:** `1` Normal, `2` Good, `3` Outstanding, `4` Excellent, `5` Masterpiece.
-- **`UnitPriceSilver`:** Historically scaled by `10000` in raw game/NATS payloads (`11300000` -> `1130` silver). **Verify the exact live payload during Stage 0** (`scripts/probe_aodp.py`) and save real samples into `tests/fixtures/`.
+- **`UnitPriceSilver`:** Historically scaled by `10000` in older raw game payloads (`11300000` -> `1130` silver), **but verified live on 2026-12-21 in Europe NATS `marketorders.deduped` to be already whole silver** — see Section 5 below before writing any scaling logic! (HTTP `-i` raw payload scaling remains to be verified once `albiondata-client` is captured via `scripts/probe_aodp.py http`.)
 
 ## 3. Private Own-Order Sync (`myorders.ingest`)
 
@@ -101,3 +101,20 @@ This lets `order-watcher` know exact `my_order_id` values automatically once a t
 - World / Locations:
   `https://raw.githubusercontent.com/ao-data/ao-bin-dumps/master/formatted/world.txt`
 - Repo: `https://github.com/ao-data/ao-bin-dumps`
+
+## 5. Verified Live Stage 0 Observations (2026-12-21, Europe NATS)
+
+Captured directly from `nats.albion-online-data.com:34222` using `scripts/probe_aodp.py`:
+
+### `marketorders.deduped` (`tests/fixtures/nats_marketorders_deduped.json`, 3 samples)
+- **Top-level shape:** single order JSON object per NATS message (NOT wrapped in `{"Orders": [...]}` like HTTP `-i`).
+- **Exact fields:** `Id` (`int`), `ItemTypeId` (`str`), `ItemGroupTypeId` (`str`), `LocationId` (`int`), `QualityLevel` (`int`), `EnchantmentLevel` (`int`), `UnitPriceSilver` (`int`), `Amount` (`int`), `AuctionType` (`"request" | "offer"`), `Expires` (`str`, naive ISO-8601 UTC timestamp such as `"2027-01-20T13:20:46.049312"`).
+- **`UnitPriceSilver` scaling:** **Already whole silver** in live AODP NATS (`T4_BUTTER` buy orders observed at `111`, `100`, `68`, matching `markethistories.deduped` `SilverAmount / ItemAmount`: `390850 / 1232 ≈ 317`, `544 / 8 = 68`). Do **NOT** divide NATS `marketorders.deduped` `UnitPriceSilver` by `10000`! (HTTP `-i` raw payload scaling must still be verified once `albiondata-client` is captured via `scripts/probe_aodp.py http`.)
+- **`LocationId` type:** arrives as **`int`** (e.g., `2004`) on NATS, even though HTTP upload JSON and `albiondata-client` use strings with leading zeros (e.g., `"0007"`). Stage 2 normalization must accept `int | str` and normalize to zero-padded `VARCHAR(32)` strings (e.g., `7` -> `"0007"`).
+
+### `markethistories.deduped` (`tests/fixtures/nats_markethistories_deduped.json`, 3 samples)
+- **Top-level shape:** object with `AlbionId` (`int`), `AlbionIdString` (`str`, e.g., `"T4_BUTTER"`, `"T8_2H_TOOL_SICKLE_AVALON"`, `"T8_BUTTER"`), `LocationId` (`int`, e.g., `2004`), `QualityLevel` (`int`), `Timescale` (`int`, observed `2` = 6-hour buckets), and `MarketHistories` (`list[dict]`).
+- **Entry shape:** `ItemAmount` (`int`), `SilverAmount` (`int`, total **whole silver** for the bucket — e.g., `1` x `T8_2H_TOOL_SICKLE_AVALON` = `2876086` silver), `Timestamp` (`int`, **.NET ticks** = 100ns intervals since `0001-01-01T00:00:00Z`; verified `639334728000000000` -> `2026-12-21T18:00:00+00:00`).
+
+### `goldprices.deduped`
+- Zero messages arrived within 45s and 90s listening windows on `2026-12-21` (expected on infrequent 5-minute deduped stream). No fixture was fabricated; re-capture later with `scripts/probe_aodp.py nats --subjects goldprices.deduped --samples 2 --timeout 600` or alongside HTTP `-i` probing.

@@ -1,0 +1,1154 @@
+[
+  {
+    "AlbionId": 939,
+    "LocationId": 2004,
+    "QualityLevel": 1,
+    "Timescale": 2,
+    "MarketHistories": [
+      {
+        "ItemAmount": 1232,
+        "SilverAmount": 390850,
+        "Timestamp": 639334512000000000
+      },
+      {
+        "ItemAmount": 8,
+        "SilverAmount": 544,
+        "Timestamp": 639333864000000000
+      },
+      {
+        "ItemAmount": 8029,
+        "SilverAmount": 1050593,
+        "Timestamp": 639333648000000000
+      },
+      {
+        "ItemAmount": 391,
+        "SilverAmount": 125110,
+        "Timestamp": 639333432000000000
+      },
+      {
+        "ItemAmount": 3320,
+        "SilverAmount": 1060753,
+        "Timestamp": 639333216000000000
+      },
+      {
+        "ItemAmount": 151,
+        "SilverAmount": 47867,
+        "Timestamp": 639333000000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 320,
+        "Timestamp": 639332784000000000
+      },
+      {
+        "ItemAmount": 4017,
+        "SilverAmount": 1013567,
+        "Timestamp": 639332568000000000
+      },
+      {
+        "ItemAmount": 557,
+        "SilverAmount": 139807,
+        "Timestamp": 639332136000000000
+      },
+      {
+        "ItemAmount": 2069,
+        "SilverAmount": 520615,
+        "Timestamp": 639331488000000000
+      },
+      {
+        "ItemAmount": 3200,
+        "SilverAmount": 789603,
+        "Timestamp": 639331272000000000
+      },
+      {
+        "ItemAmount": 1054,
+        "SilverAmount": 263853,
+        "Timestamp": 639331056000000000
+      },
+      {
+        "ItemAmount": 162,
+        "SilverAmount": 32400,
+        "Timestamp": 639330840000000000
+      },
+      {
+        "ItemAmount": 2119,
+        "SilverAmount": 532055,
+        "Timestamp": 639330408000000000
+      },
+      {
+        "ItemAmount": 2116,
+        "SilverAmount": 536301,
+        "Timestamp": 639330192000000000
+      },
+      {
+        "ItemAmount": 320,
+        "SilverAmount": 81280,
+        "Timestamp": 639329976000000000
+      },
+      {
+        "ItemAmount": 190,
+        "SilverAmount": 47929,
+        "Timestamp": 639329544000000000
+      },
+      {
+        "ItemAmount": 444,
+        "SilverAmount": 111852,
+        "Timestamp": 639329328000000000
+      },
+      {
+        "ItemAmount": 395,
+        "SilverAmount": 99935,
+        "Timestamp": 639328896000000000
+      },
+      {
+        "ItemAmount": 8,
+        "SilverAmount": 2024,
+        "Timestamp": 639328680000000000
+      },
+      {
+        "ItemAmount": 2017,
+        "SilverAmount": 284265,
+        "Timestamp": 639328464000000000
+      },
+      {
+        "ItemAmount": 821,
+        "SilverAmount": 189782,
+        "Timestamp": 639327816000000000
+      },
+      {
+        "ItemAmount": 424,
+        "SilverAmount": 85008,
+        "Timestamp": 639327600000000000
+      },
+      {
+        "ItemAmount": 678,
+        "SilverAmount": 164649,
+        "Timestamp": 639327168000000000
+      },
+      {
+        "ItemAmount": 574,
+        "SilverAmount": 146606,
+        "Timestamp": 639326952000000000
+      },
+      {
+        "ItemAmount": 380,
+        "SilverAmount": 97280,
+        "Timestamp": 639326736000000000
+      },
+      {
+        "ItemAmount": 3422,
+        "SilverAmount": 852782,
+        "Timestamp": 639326088000000000
+      },
+      {
+        "ItemAmount": 299,
+        "SilverAmount": 73452,
+        "Timestamp": 639325872000000000
+      },
+      {
+        "ItemAmount": 3202,
+        "SilverAmount": 787582,
+        "Timestamp": 639325656000000000
+      },
+      {
+        "ItemAmount": 121,
+        "SilverAmount": 30008,
+        "Timestamp": 639325440000000000
+      },
+      {
+        "ItemAmount": 197,
+        "SilverAmount": 27016,
+        "Timestamp": 639325224000000000
+      },
+      {
+        "ItemAmount": 4,
+        "SilverAmount": 1004,
+        "Timestamp": 639324792000000000
+      },
+      {
+        "ItemAmount": 2197,
+        "SilverAmount": 553214,
+        "Timestamp": 639324360000000000
+      },
+      {
+        "ItemAmount": 6890,
+        "SilverAmount": 1545856,
+        "Timestamp": 639324144000000000
+      },
+      {
+        "ItemAmount": 121,
+        "SilverAmount": 23716,
+        "Timestamp": 639323928000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 502,
+        "Timestamp": 639323496000000000
+      },
+      {
+        "ItemAmount": 185,
+        "SilverAmount": 35134,
+        "Timestamp": 639323280000000000
+      },
+      {
+        "ItemAmount": 174,
+        "SilverAmount": 23316,
+        "Timestamp": 639323064000000000
+      },
+      {
+        "ItemAmount": 318,
+        "SilverAmount": 53832,
+        "Timestamp": 639322848000000000
+      },
+      {
+        "ItemAmount": 224,
+        "SilverAmount": 56000,
+        "Timestamp": 639322632000000000
+      },
+      {
+        "ItemAmount": 1225,
+        "SilverAmount": 281706,
+        "Timestamp": 639322416000000000
+      },
+      {
+        "ItemAmount": 180,
+        "SilverAmount": 23760,
+        "Timestamp": 639322200000000000
+      },
+      {
+        "ItemAmount": 80,
+        "SilverAmount": 20320,
+        "Timestamp": 639321552000000000
+      },
+      {
+        "ItemAmount": 3185,
+        "SilverAmount": 791765,
+        "Timestamp": 639321120000000000
+      },
+      {
+        "ItemAmount": 360,
+        "SilverAmount": 50767,
+        "Timestamp": 639320688000000000
+      },
+      {
+        "ItemAmount": 9,
+        "SilverAmount": 1278,
+        "Timestamp": 639320472000000000
+      },
+      {
+        "ItemAmount": 694,
+        "SilverAmount": 169982,
+        "Timestamp": 639320256000000000
+      },
+      {
+        "ItemAmount": 1255,
+        "SilverAmount": 299406,
+        "Timestamp": 639320040000000000
+      },
+      {
+        "ItemAmount": 390,
+        "SilverAmount": 95499,
+        "Timestamp": 639319824000000000
+      },
+      {
+        "ItemAmount": 646,
+        "SilverAmount": 91086,
+        "Timestamp": 639319392000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 423,
+        "Timestamp": 639319176000000000
+      },
+      {
+        "ItemAmount": 308,
+        "SilverAmount": 60388,
+        "Timestamp": 639318528000000000
+      },
+      {
+        "ItemAmount": 129,
+        "SilverAmount": 18082,
+        "Timestamp": 639318312000000000
+      },
+      {
+        "ItemAmount": 2757,
+        "SilverAmount": 702590,
+        "Timestamp": 639318096000000000
+      },
+      {
+        "ItemAmount": 76,
+        "SilverAmount": 10488,
+        "Timestamp": 639317448000000000
+      },
+      {
+        "ItemAmount": 320,
+        "SilverAmount": 80640,
+        "Timestamp": 639317232000000000
+      },
+      {
+        "ItemAmount": 224,
+        "SilverAmount": 54970,
+        "Timestamp": 639317016000000000
+      },
+      {
+        "ItemAmount": 235,
+        "SilverAmount": 50640,
+        "Timestamp": 639316584000000000
+      },
+      {
+        "ItemAmount": 599,
+        "SilverAmount": 152745,
+        "Timestamp": 639316368000000000
+      },
+      {
+        "ItemAmount": 1436,
+        "SilverAmount": 357132,
+        "Timestamp": 639316152000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 270,
+        "Timestamp": 639315936000000000
+      },
+      {
+        "ItemAmount": 64,
+        "SilverAmount": 8576,
+        "Timestamp": 639315720000000000
+      },
+      {
+        "ItemAmount": 644,
+        "SilverAmount": 162889,
+        "Timestamp": 639315288000000000
+      },
+      {
+        "ItemAmount": 72,
+        "SilverAmount": 18248,
+        "Timestamp": 639315072000000000
+      },
+      {
+        "ItemAmount": 734,
+        "SilverAmount": 176154,
+        "Timestamp": 639314856000000000
+      },
+      {
+        "ItemAmount": 1009,
+        "SilverAmount": 245012,
+        "Timestamp": 639314640000000000
+      },
+      {
+        "ItemAmount": 184,
+        "SilverAmount": 46800,
+        "Timestamp": 639314424000000000
+      },
+      {
+        "ItemAmount": 589,
+        "SilverAmount": 87089,
+        "Timestamp": 639314208000000000
+      },
+      {
+        "ItemAmount": 213,
+        "SilverAmount": 44496,
+        "Timestamp": 639313992000000000
+      },
+      {
+        "ItemAmount": 1411,
+        "SilverAmount": 331139,
+        "Timestamp": 639313776000000000
+      },
+      {
+        "ItemAmount": 331,
+        "SilverAmount": 75137,
+        "Timestamp": 639313560000000000
+      },
+      {
+        "ItemAmount": 183,
+        "SilverAmount": 42770,
+        "Timestamp": 639313128000000000
+      },
+      {
+        "ItemAmount": 16,
+        "SilverAmount": 2000,
+        "Timestamp": 639312912000000000
+      },
+      {
+        "ItemAmount": 3883,
+        "SilverAmount": 880544,
+        "Timestamp": 639312264000000000
+      },
+      {
+        "ItemAmount": 24,
+        "SilverAmount": 5236,
+        "Timestamp": 639312048000000000
+      },
+      {
+        "ItemAmount": 1677,
+        "SilverAmount": 354387,
+        "Timestamp": 639311832000000000
+      },
+      {
+        "ItemAmount": 999,
+        "SilverAmount": 197802,
+        "Timestamp": 639311616000000000
+      },
+      {
+        "ItemAmount": 220,
+        "SilverAmount": 34623,
+        "Timestamp": 639311400000000000
+      },
+      {
+        "ItemAmount": 740,
+        "SilverAmount": 161878,
+        "Timestamp": 639311184000000000
+      },
+      {
+        "ItemAmount": 10,
+        "SilverAmount": 1250,
+        "Timestamp": 639310968000000000
+      },
+      {
+        "ItemAmount": 729,
+        "SilverAmount": 161838,
+        "Timestamp": 639310536000000000
+      }
+    ],
+    "AlbionIdString": "T4_BUTTER"
+  },
+  {
+    "AlbionId": 2989,
+    "LocationId": 2004,
+    "QualityLevel": 1,
+    "Timescale": 2,
+    "MarketHistories": [
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 4479601,
+        "Timestamp": 639325440000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5759809,
+        "Timestamp": 639320688000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5829906,
+        "Timestamp": 639311400000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2237556,
+        "Timestamp": 639321336000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5959811,
+        "Timestamp": 639311616000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5210158,
+        "Timestamp": 639311832000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2979899,
+        "Timestamp": 639312048000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2979894,
+        "Timestamp": 639312696000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5212147,
+        "Timestamp": 639312264000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2779894,
+        "Timestamp": 639312912000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5000997,
+        "Timestamp": 639313128000000000
+      },
+      {
+        "ItemAmount": 5,
+        "SilverAmount": 13899418,
+        "Timestamp": 639316584000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 8739680,
+        "Timestamp": 639317232000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879872,
+        "Timestamp": 639325656000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2232272,
+        "Timestamp": 639326520000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879870,
+        "Timestamp": 639326088000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 8359729,
+        "Timestamp": 639326736000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879867,
+        "Timestamp": 639326952000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5112150,
+        "Timestamp": 639327384000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2876119,
+        "Timestamp": 639330624000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2233000,
+        "Timestamp": 639330840000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5752231,
+        "Timestamp": 639331488000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5755992,
+        "Timestamp": 639331920000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5752210,
+        "Timestamp": 639332784000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5626107,
+        "Timestamp": 639332568000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5108379,
+        "Timestamp": 639333000000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 8099909,
+        "Timestamp": 639313776000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2979910,
+        "Timestamp": 639310536000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 7739679,
+        "Timestamp": 639313992000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2979909,
+        "Timestamp": 639310968000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2900000,
+        "Timestamp": 639311184000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5012158,
+        "Timestamp": 639314640000000000
+      },
+      {
+        "ItemAmount": 4,
+        "SilverAmount": 10571932,
+        "Timestamp": 639314856000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2779878,
+        "Timestamp": 639315288000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2979898,
+        "Timestamp": 639317448000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2549999,
+        "Timestamp": 639315504000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 4969999,
+        "Timestamp": 639315720000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2484878,
+        "Timestamp": 639315936000000000
+      },
+      {
+        "ItemAmount": 4,
+        "SilverAmount": 10234875,
+        "Timestamp": 639316368000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2979902,
+        "Timestamp": 639317880000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2234564,
+        "Timestamp": 639318744000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 8935900,
+        "Timestamp": 639318960000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5959805,
+        "Timestamp": 639319176000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5959817,
+        "Timestamp": 639319392000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 8939720,
+        "Timestamp": 639320040000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2979909,
+        "Timestamp": 639320472000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879874,
+        "Timestamp": 639321552000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879872,
+        "Timestamp": 639321768000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879871,
+        "Timestamp": 639322200000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 8359732,
+        "Timestamp": 639322632000000000
+      },
+      {
+        "ItemAmount": 4,
+        "SilverAmount": 11519471,
+        "Timestamp": 639323280000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879874,
+        "Timestamp": 639323496000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879873,
+        "Timestamp": 639323712000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 8639617,
+        "Timestamp": 639323928000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5729873,
+        "Timestamp": 639324144000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879871,
+        "Timestamp": 639325224000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879850,
+        "Timestamp": 639327816000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879851,
+        "Timestamp": 639328032000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879851,
+        "Timestamp": 639328248000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5112227,
+        "Timestamp": 639328464000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2232274,
+        "Timestamp": 639328680000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2232272,
+        "Timestamp": 639328896000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5759665,
+        "Timestamp": 639329112000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 7991924,
+        "Timestamp": 639329328000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879821,
+        "Timestamp": 639329760000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2879824,
+        "Timestamp": 639329976000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5759640,
+        "Timestamp": 639330192000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5752210,
+        "Timestamp": 639333432000000000
+      },
+      {
+        "ItemAmount": 2,
+        "SilverAmount": 5108363,
+        "Timestamp": 639333864000000000
+      },
+      {
+        "ItemAmount": 3,
+        "SilverAmount": 7984461,
+        "Timestamp": 639334080000000000
+      },
+      {
+        "ItemAmount": 1,
+        "SilverAmount": 2876086,
+        "Timestamp": 639334728000000000
+      }
+    ],
+    "AlbionIdString": "T8_2H_TOOL_SICKLE_AVALON"
+  },
+  {
+    "AlbionId": 941,
+    "LocationId": 2004,
+    "QualityLevel": 1,
+    "Timescale": 2,
+    "MarketHistories": [
+      {
+        "ItemAmount": 204,
+        "SilverAmount": 76092,
+        "Timestamp": 639334728000000000
+      },
+      {
+        "ItemAmount": 1573,
+        "SilverAmount": 591023,
+        "Timestamp": 639334512000000000
+      },
+      {
+        "ItemAmount": 3079,
+        "SilverAmount": 1146941,
+        "Timestamp": 639334296000000000
+      },
+      {
+        "ItemAmount": 454,
+        "SilverAmount": 168290,
+        "Timestamp": 639333864000000000
+      },
+      {
+        "ItemAmount": 153,
+        "SilverAmount": 56763,
+        "Timestamp": 639333648000000000
+      },
+      {
+        "ItemAmount": 362,
+        "SilverAmount": 135965,
+        "Timestamp": 639333432000000000
+      },
+      {
+        "ItemAmount": 442,
+        "SilverAmount": 166192,
+        "Timestamp": 639333000000000000
+      },
+      {
+        "ItemAmount": 1000,
+        "SilverAmount": 383998,
+        "Timestamp": 639331704000000000
+      },
+      {
+        "ItemAmount": 3184,
+        "SilverAmount": 761507,
+        "Timestamp": 639331272000000000
+      },
+      {
+        "ItemAmount": 416,
+        "SilverAmount": 159744,
+        "Timestamp": 639331056000000000
+      },
+      {
+        "ItemAmount": 630,
+        "SilverAmount": 241791,
+        "Timestamp": 639330840000000000
+      },
+      {
+        "ItemAmount": 1684,
+        "SilverAmount": 637760,
+        "Timestamp": 639330624000000000
+      },
+      {
+        "ItemAmount": 101,
+        "SilverAmount": 38203,
+        "Timestamp": 639330408000000000
+      },
+      {
+        "ItemAmount": 200,
+        "SilverAmount": 76800,
+        "Timestamp": 639330192000000000
+      },
+      {
+        "ItemAmount": 209,
+        "SilverAmount": 44139,
+        "Timestamp": 639329976000000000
+      },
+      {
+        "ItemAmount": 882,
+        "SilverAmount": 338046,
+        "Timestamp": 639329544000000000
+      },
+      {
+        "ItemAmount": 21,
+        "SilverAmount": 7820,
+        "Timestamp": 639329328000000000
+      },
+      {
+        "ItemAmount": 263,
+        "SilverAmount": 100992,
+        "Timestamp": 639329112000000000
+      },
+      {
+        "ItemAmount": 178,
+        "SilverAmount": 67996,
+        "Timestamp": 639328680000000000
+      },
+      {
+        "ItemAmount": 2070,
+        "SilverAmount": 787248,
+        "Timestamp": 639328464000000000
+      },
+      {
+        "ItemAmount": 375,
+        "SilverAmount": 130062,
+        "Timestamp": 639327816000000000
+      },
+      {
+        "ItemAmount": 662,
+        "SilverAmount": 257878,
+        "Timestamp": 639327600000000000
+      },
+      {
+        "ItemAmount": 52,
+        "SilverAmount": 20176,
+        "Timestamp": 639327384000000000
+      },
+      {
+        "ItemAmount": 319,
+        "SilverAmount": 124091,
+        "Timestamp": 639327168000000000
+      },
+      {
+        "ItemAmount": 228,
+        "SilverAmount": 82002,
+        "Timestamp": 639326952000000000
+      },
+      {
+        "ItemAmount": 180,
+        "SilverAmount": 70020,
+        "Timestamp": 639326736000000000
+      },
+      {
+        "ItemAmount": 2207,
+        "SilverAmount": 851655,
+        "Timestamp": 639326520000000000
+      },
+      {
+        "ItemAmount": 154,
+        "SilverAmount": 59136,
+        "Timestamp": 639326088000000000
+      },
+      {
+        "ItemAmount": 82,
+        "SilverAmount": 31405,
+        "Timestamp": 639325872000000000
+      },
+      {
+        "ItemAmount": 350,
+        "SilverAmount": 134250,
+        "Timestamp": 639325656000000000
+      },
+      {
+        "ItemAmount": 18,
+        "SilverAmount": 6966,
+        "Timestamp": 639325224000000000
+      },
+      {
+        "ItemAmount": 55,
+        "SilverAmount": 21450,
+        "Timestamp": 639325008000000000
+      },
+      {
+        "ItemAmount": 16290,
+        "SilverAmount": 6171651,
+        "Timestamp": 639324144000000000
+      },
+      {
+        "ItemAmount": 447,
+        "SilverAmount": 134100,
+        "Timestamp": 639323928000000000
+      },
+      {
+        "ItemAmount": 18,
+        "SilverAmount": 5400,
+        "Timestamp": 639323496000000000
+      },
+      {
+        "ItemAmount": 618,
+        "SilverAmount": 185400,
+        "Timestamp": 639323280000000000
+      },
+      {
+        "ItemAmount": 195,
+        "SilverAmount": 70857,
+        "Timestamp": 639322416000000000
+      },
+      {
+        "ItemAmount": 640,
+        "SilverAmount": 240000,
+        "Timestamp": 639322200000000000
+      },
+      {
+        "ItemAmount": 256,
+        "SilverAmount": 93110,
+        "Timestamp": 639321768000000000
+      },
+      {
+        "ItemAmount": 5155,
+        "SilverAmount": 1951557,
+        "Timestamp": 639321552000000000
+      },
+      {
+        "ItemAmount": 493,
+        "SilverAmount": 178579,
+        "Timestamp": 639321120000000000
+      },
+      {
+        "ItemAmount": 370,
+        "SilverAmount": 98600,
+        "Timestamp": 639320472000000000
+      },
+      {
+        "ItemAmount": 1998,
+        "SilverAmount": 708291,
+        "Timestamp": 639320040000000000
+      },
+      {
+        "ItemAmount": 999,
+        "SilverAmount": 375624,
+        "Timestamp": 639319824000000000
+      },
+      {
+        "ItemAmount": 176,
+        "SilverAmount": 63504,
+        "Timestamp": 639319608000000000
+      },
+      {
+        "ItemAmount": 312,
+        "SilverAmount": 118560,
+        "Timestamp": 639318960000000000
+      },
+      {
+        "ItemAmount": 110,
+        "SilverAmount": 39072,
+        "Timestamp": 639318744000000000
+      },
+      {
+        "ItemAmount": 313,
+        "SilverAmount": 119253,
+        "Timestamp": 639318528000000000
+      },
+      {
+        "ItemAmount": 720,
+        "SilverAmount": 274152,
+        "Timestamp": 639318312000000000
+      },
+      {
+        "ItemAmount": 757,
+        "SilverAmount": 288251,
+        "Timestamp": 639318096000000000
+      },
+      {
+        "ItemAmount": 517,
+        "SilverAmount": 133263,
+        "Timestamp": 639317880000000000
+      },
+      {
+        "ItemAmount": 241,
+        "SilverAmount": 91821,
+        "Timestamp": 639317664000000000
+      },
+      {
+        "ItemAmount": 324,
+        "SilverAmount": 123768,
+        "Timestamp": 639317448000000000
+      },
+      {
+        "ItemAmount": 575,
+        "SilverAmount": 209920,
+        "Timestamp": 639317232000000000
+      },
+      {
+        "ItemAmount": 77,
+        "SilverAmount": 29260,
+        "Timestamp": 639316584000000000
+      },
+      {
+        "ItemAmount": 174,
+        "SilverAmount": 66120,
+        "Timestamp": 639316368000000000
+      },
+      {
+        "ItemAmount": 117,
+        "SilverAmount": 23400,
+        "Timestamp": 639315720000000000
+      },
+      {
+        "ItemAmount": 2269,
+        "SilverAmount": 640833,
+        "Timestamp": 639315504000000000
+      },
+      {
+        "ItemAmount": 1964,
+        "SilverAmount": 755535,
+        "Timestamp": 639315288000000000
+      },
+      {
+        "ItemAmount": 792,
+        "SilverAmount": 303641,
+        "Timestamp": 639314640000000000
+      },
+      {
+        "ItemAmount": 407,
+        "SilverAmount": 154944,
+        "Timestamp": 639314424000000000
+      },
+      {
+        "ItemAmount": 4617,
+        "SilverAmount": 1775661,
+        "Timestamp": 639313992000000000
+      },
+      {
+        "ItemAmount": 1578,
+        "SilverAmount": 566016,
+        "Timestamp": 639313560000000000
+      },
+      {
+        "ItemAmount": 100,
+        "SilverAmount": 39091,
+        "Timestamp": 639313128000000000
+      },
+      {
+        "ItemAmount": 18,
+        "SilverAmount": 7056,
+        "Timestamp": 639312912000000000
+      },
+      {
+        "ItemAmount": 177,
+        "SilverAmount": 70269,
+        "Timestamp": 639312696000000000
+      },
+      {
+        "ItemAmount": 76,
+        "SilverAmount": 30172,
+        "Timestamp": 639312264000000000
+      },
+      {
+        "ItemAmount": 6049,
+        "SilverAmount": 766739,
+        "Timestamp": 639312048000000000
+      },
+      {
+        "ItemAmount": 2158,
+        "SilverAmount": 808023,
+        "Timestamp": 639311832000000000
+      },
+      {
+        "ItemAmount": 1701,
+        "SilverAmount": 682359,
+        "Timestamp": 639311400000000000
+      },
+      {
+        "ItemAmount": 1269,
+        "SilverAmount": 508869,
+        "Timestamp": 639311184000000000
+      },
+      {
+        "ItemAmount": 45,
+        "SilverAmount": 15325,
+        "Timestamp": 639310968000000000
+      },
+      {
+        "ItemAmount": 367,
+        "SilverAmount": 133818,
+        "Timestamp": 639310536000000000
+      }
+    ],
+    "AlbionIdString": "T8_BUTTER"
+  }
+]
