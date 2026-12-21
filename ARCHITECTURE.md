@@ -99,19 +99,20 @@ flowchart LR
 
 ### `items` *(справочник из `ao-bin-dumps/formatted/items.json`)*
 - `unique_name VARCHAR(128) PK` (напр., `T5_RELIC`, `T6_2H_BOW@2`)
-- `name_en TEXT`, `name_ru TEXT`
-- `tier SMALLINT`, `enchant SMALLINT`, `category VARCHAR(64)`
+- `albion_index INTEGER UNIQUE NULL` (индексирован) — числовой `Index` из `items.json`, нужен для резолва `AlbionId -> unique_name` в HTTP `markethistories.ingest`
+- `name_en TEXT NULL`, `name_ru TEXT NULL`
+- `tier SMALLINT NULL`, `enchant SMALLINT NULL`, `category VARCHAR(64) NULL`
 - `updated_at TIMESTAMPTZ NOT NULL`
 
 ### `locations` *(справочник рынков/городов из `ao-bin-dumps/formatted/world.txt`)*
-- `location_id VARCHAR(32) PK` — **строка**, чтобы не терять ведущие нули (напр., `"0007"` Thetford, `"3005"` Caerleon, `"3003"` Black Market)
-- `name VARCHAR(128) UNIQUE NOT NULL`
+- `location_id VARCHAR(64) PK` — **строка**, чтобы не терять ведущие нули (напр., `"0007"` Thetford, `"3005"` Caerleon, `"3003"` Black Market) и вмещать длинные ID (макс. длина в `world.txt` — 38 символов, напр. `CrystalRealm-CrystalLeague-NonLethal`)
+- `name VARCHAR(128) NOT NULL` *(индексирован, без `UNIQUE` — в `world.txt` встречаются дубликаты имён)*
 - `is_black_market BOOLEAN NOT NULL DEFAULT FALSE`
 
 ### `market_orders` *(актуальный срез стакана)*
 - `order_id BIGINT PK`
 - `item_id VARCHAR(128) NOT NULL` — **без жёсткого FK** на `items`, чтобы новые предметы после патчей Albion не роняли ингест
-- `location_id VARCHAR(32) NOT NULL`
+- `location_id VARCHAR(64) NOT NULL`
 - `quality SMALLINT NOT NULL CHECK (quality BETWEEN 1 AND 5)`
 - `auction_type VARCHAR(16) NOT NULL CHECK (auction_type IN ('request', 'offer'))`
 - `unit_price BIGINT NOT NULL CHECK (unit_price > 0)` — нормализованная цена в целом серебре
@@ -138,7 +139,7 @@ flowchart LR
 ### `tracked_orders` *(Этап 4 — отслеживаемые собственные ордера)*
 - `id UUID PK`
 - `item_id VARCHAR(128) NOT NULL`
-- `location_id VARCHAR(32) NOT NULL`
+- `location_id VARCHAR(64) NOT NULL`
 - `quality SMALLINT NOT NULL DEFAULT 1 CHECK (quality BETWEEN 1 AND 5)`
 - `auction_type VARCHAR(16) NOT NULL CHECK (auction_type IN ('request', 'offer'))`
 - `my_price BIGINT NOT NULL CHECK (my_price > 0)`

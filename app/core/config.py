@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     LOCAL_NATS_URL: str = "nats://nats:4222"
 
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgrespassword@postgres:5432/albion_db"
-    TEST_DATABASE_URL: str = "postgresql+asyncpg://postgres:postgrespassword@localhost:5432/albion_db_test"
+    TEST_DATABASE_URL: str = "postgresql+asyncpg://postgres:postgrespassword@localhost:5433/albion_db_test"
 
     INGEST_SECRET: str = Field(..., min_length=16)
     INGEST_MAX_BODY_BYTES: int = Field(default=5 * 1024 * 1024, gt=0)

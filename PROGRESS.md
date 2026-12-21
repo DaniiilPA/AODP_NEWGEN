@@ -26,6 +26,7 @@
 | 2026-12-21 | Git-воркфлоу: ветки `main` + `dev` на `https://github.com/DaniiilPA/AODP_NEWGEN.git` | Активная разработка ведётся в `dev`; `main` хранит стабильные вехи; коммит и пуш в `origin/dev` после прохождения Quality Gate |
 | 2026-12-21 | Live AODP NATS (Europe): `UnitPriceSilver` — **уже целое серебро** (не `×10000`), `LocationId` — **`int`** (напр., `2004`), `marketorders.deduped` — одиночный JSON-объект, `markethistories.deduped` — `.NET ticks` | Проверено живыми фикстурами Stage 0 (`tests/fixtures/nats_marketorders_deduped.json`, `nats_markethistories_deduped.json`) |
 | 2026-12-21 | Масштаб цен зависит от источника: `aodp_nats` = **целое серебро (`÷ 1`)**, `my_client` (HTTP `-i` / `myorders.ingest`) = **`÷ 10000`**; в HTTP `markethistories.ingest` приходит только `AlbionId` без `AlbionIdString` | Проверено живыми фикстурами `http_marketorders_ingest.json` и `http_markethistories_ingest.json` (`albiondata-client.exe -i`). В Этапе 1 нужно сохранять `albion_index` в таблице `items` для резолва `AlbionId -> unique_name` |
+| 2026-12-21 | Схема каталога по живым `ao-bin-dumps`: `location_id VARCHAR(64)` (строка, макс. длина в `world.txt` = 38), `locations.name` **не** `UNIQUE` (1104 уникальных из 1427), `items.albion_index INTEGER UNIQUE NULL` с освобождением конфликтов при свопах; порт хоста Postgres `127.0.0.1:5433` | Проверено на живых `world.txt` / `items.json`; порт `5432` на хосте занят сторонним контейнером `auth_postgres` (внутри Compose остаётся `postgres:5432`) |
 
 ---
 
@@ -55,12 +56,12 @@
 
 ---
 
-### Этап 1 — Docker Compose, PostgreSQL, Alembic и справочники (`ao-bin-dumps`)
-- [ ] `Dockerfile` и `docker-compose.yml` (`postgres:16-alpine`, `nats:2-alpine`, `api`, `ingestor`, профиль `prod` с `caddy`).
-- [ ] `alembic.ini`, `alembic/env.py`, `app/db/session.py`, ORM-модели (`items`, `locations`, `market_orders`, `market_histories`, `gold_prices`, `tracked_orders`).
-- [ ] Первая миграция `initial_schema` + проверка обратимости (`upgrade head -> downgrade -1 -> upgrade head`) на `albion_db_test`.
-- [ ] `app/infra/dumps_fetcher.py`, `app/repositories/catalog_repo.py`, `app/services/catalog_service.py`, `scripts/sync_catalog.py` — идемпотентный сид `items.json` и `world.txt`.
-- [ ] Тесты: `test_catalog_parsing.py`, `test_db_smoke.py`, `test_stage1_regressions.py` + `code-reviewer`.
+### Этап 1 — Docker Compose, PostgreSQL, Alembic и справочники (`ao-bin-dumps`) — Готово ✅
+- [x] `Dockerfile` и `docker-compose.yml` (`postgres:16-alpine` на `127.0.0.1:5433`, `nats:2-alpine` на `127.0.0.1:4222/8222`, `api`, `ingestor`, `watcher`, профиль `prod` с `caddy`, параметризованный `.env`).
+- [x] `alembic.ini`, `alembic/env.py`, `app/db/base.py`, `app/db/session.py`, ORM-модели (`items` с `albion_index`, `locations` с `VARCHAR(64)` и неуникальным `name`, `market_orders` без FK на `items`, `market_histories`, `gold_prices`, `tracked_orders` с partial unique index `uq_tracked_orders_my_order_id`).
+- [x] Первая миграция `45c677a7e843_initial_schema.py` + проверка обратимости (`upgrade head -> downgrade -1 -> upgrade head`) на `albion_db_test`.
+- [x] `app/core/catalog_parser.py`, `app/infra/dumps_fetcher.py`, `app/repositories/catalog_repo.py` (с защитой от свопов `albion_index`), `app/services/catalog_service.py`, `scripts/sync_catalog.py`.
+- [x] Тесты: `test_catalog_parsing.py`, `test_db_smoke.py`, `test_stage1_regressions.py` (`41 passed`, **86%** покрытие `app/`) + `Stage 1 Code Reviewer` (`VERDICT: APPROVE`).
 
 ---
 
