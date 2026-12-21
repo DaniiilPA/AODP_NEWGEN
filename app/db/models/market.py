@@ -49,6 +49,7 @@ class MarketHistory(Base):
     __tablename__ = "market_histories"
     __table_args__ = (
         CheckConstraint("quality BETWEEN 1 AND 5", name="ck_market_histories_quality"),
+        CheckConstraint("timescale >= 0", name="ck_market_histories_timescale"),
         CheckConstraint("item_count >= 0", name="ck_market_histories_item_count"),
         CheckConstraint("avg_price >= 0", name="ck_market_histories_avg_price"),
         CheckConstraint("source IN ('aodp_nats', 'my_client')", name="ck_market_histories_source"),
@@ -57,6 +58,7 @@ class MarketHistory(Base):
     item_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     location_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     quality: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    timescale: Mapped[int] = mapped_column(SmallInteger, primary_key=True, server_default="0")
     bucket_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     item_count: Mapped[int] = mapped_column(Integer, nullable=False)
     avg_price: Mapped[int] = mapped_column(BigInteger, nullable=False)

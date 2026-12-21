@@ -1,0 +1,195 @@
+"""Ingestion use-cases orchestrating normalization, persistence, and event publishing."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from app.core.normalization import (
+    MarketSource,
+    NormalizedMarketHistory,
+    NormalizedMarketOrder,
+    normalize_gold_prices,
+    normalize_market_histories,
+    normalize_market_order,
+)
+from app.infra.nats_bus import EventBus
+from app.repositories.catalog_repo import CatalogRepository
+from app.repositories.market_repo import MarketRepository
+from app.schemas.aodp import RawGoldPricePayload, RawMarketHistoryPayload, RawMarketOrderPayload
+from app.schemas.events import (
+    SUBJECT_HISTORY_UPSERTED,
+    SUBJECT_ORDER_UPSERTED,
+    HistoryUpsertedEvent,
+    OrderUpsertedEvent,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class IngestStats:
+    """Result counters returned by ingestion operations."""
+
+    received: int
+    accepted: int
+    skipped: int
+
+
+class IngestService:
+    """Shared ingestion pipeline for both AODP NATS and private HTTP ``-i`` uploads."""
+
+    def __init__(
+        self,
+        market_repo: MarketRepository,
+        catalog_repo: CatalogRepository,
+        event_bus: EventBus,
+    ) -> None:
+        self._market_repo = market_repo
+        self._catalog_repo = catalog_repo
+        self._event_bus = event_bus
+
+    async def ping_db(self) -> None:
+        """Check database connectivity without exposing SQL to API routers."""
+        await self._market_repo.ping()
+
+    async def ingest_orders(
+        self,
+        raw_orders: Sequence[RawMarketOrderPayload],
+        *,
+        source: MarketSource,
+    ) -> tuple[IngestStats, list[NormalizedMarketOrder]]:
+        """Normalize and upsert a batch of market orders.
+
+        Note: callers managing explicit transactions should call ``publish_orders``
+        after ``commit()`` so downstream consumers never observe rolled-back writes.
+        """
+        normalized: list[NormalizedMarketOrder] = []
+        for raw in raw_orders:
+            order = normalize_market_order(
+                order_id=raw.Id,
+                item_type_id=raw.ItemTypeId,
+                location_id=raw.LocationId,
+                quality_level=raw.QualityLevel,
+                unit_price_silver=raw.UnitPriceSilver,
+                amount=raw.Amount,
+                auction_type=raw.AuctionType,
+                expires=raw.Expires,
+                source=source,
+            )
+            if order is not None:
+                normalized.append(order)
+
+        persisted = await self._market_repo.upsert_orders(normalized)
+        stats = IngestStats(
+            received=len(raw_orders),
+            accepted=len(persisted),
+            skipped=len(raw_orders) - len(normalized),
+        )
+        return stats, persisted
+
+    async def publish_orders(
+        self,
+        orders: Sequence[NormalizedMarketOrder],
+        *,
+        observed_at: datetime | None = None,
+    ) -> None:
+        """Publish ``albion.order.upserted`` events for persisted orders."""
+        ts = observed_at or datetime.now(UTC)
+        for order in orders:
+            event = OrderUpsertedEvent(
+                order_id=order.order_id,
+                item_id=order.item_id,
+                location_id=order.location_id,
+                quality=order.quality,
+                auction_type=order.auction_type,
+                unit_price=order.unit_price,
+                amount=order.amount,
+                source=order.source,
+                observed_at=ts,
+            )
+            await self._event_bus.publish(SUBJECT_ORDER_UPSERTED, event)
+
+    async def ingest_histories(
+        self,
+        raw_histories: Sequence[RawMarketHistoryPayload],
+        *,
+        source: MarketSource,
+    ) -> tuple[IngestStats, list[NormalizedMarketHistory]]:
+        """Normalize (resolving ``AlbionId`` via catalog when needed) and upsert histories."""
+        missing_indices = [h.AlbionId for h in raw_histories if not (h.AlbionIdString and h.AlbionIdString.strip())]
+        index_map = (
+            await self._catalog_repo.get_unique_names_by_albion_indices(missing_indices) if missing_indices else {}
+        )
+
+        normalized: list[NormalizedMarketHistory] = []
+        skipped_payloads = 0
+        for raw in raw_histories:
+            entries = [(e.ItemAmount, e.SilverAmount, e.Timestamp) for e in raw.MarketHistories]
+            buckets = normalize_market_histories(
+                albion_id=raw.AlbionId,
+                albion_id_string=raw.AlbionIdString,
+                location_id=raw.LocationId,
+                quality_level=raw.QualityLevel,
+                entries=entries,
+                source=source,
+                timescale=raw.Timescale,
+                item_id_resolver=index_map.get,
+            )
+            if not buckets and raw.MarketHistories:
+                skipped_payloads += 1
+                logger.warning(
+                    "Skipped history payload AlbionId=%d (location=%s, quality=%d, timescale=%d, source=%s).",
+                    raw.AlbionId,
+                    raw.LocationId,
+                    raw.QualityLevel,
+                    raw.Timescale,
+                    source,
+                )
+            normalized.extend(buckets)
+
+        persisted = await self._market_repo.upsert_histories(normalized)
+        stats = IngestStats(
+            received=len(raw_histories),
+            accepted=len(persisted),
+            skipped=skipped_payloads,
+        )
+        return stats, persisted
+
+    async def publish_histories(self, histories: Sequence[NormalizedMarketHistory]) -> None:
+        """Publish ``albion.history.upserted`` events for persisted history buckets."""
+        for bucket in histories:
+            event = HistoryUpsertedEvent(
+                item_id=bucket.item_id,
+                location_id=bucket.location_id,
+                quality=bucket.quality,
+                timescale=bucket.timescale,
+                bucket_timestamp=bucket.bucket_timestamp,
+                item_count=bucket.item_count,
+                avg_price=bucket.avg_price,
+            )
+            await self._event_bus.publish(SUBJECT_HISTORY_UPSERTED, event)
+
+    async def ingest_gold_prices(self, raw_payload: RawGoldPricePayload) -> IngestStats:
+        """Normalize and upsert gold price observations."""
+        normalized = normalize_gold_prices(
+            price=raw_payload.Price,
+            timestamp=raw_payload.Timestamp,
+            prices=raw_payload.Prices,
+            timestamps=raw_payload.Timestamps,
+        )
+        accepted = await self._market_repo.upsert_gold_prices(normalized)
+        total_raw = (1 if raw_payload.Price is not None and raw_payload.Timestamp is not None else 0) + min(
+            len(raw_payload.Prices), len(raw_payload.Timestamps)
+        )
+        return IngestStats(
+            received=total_raw,
+            accepted=accepted,
+            skipped=max(total_raw - len(normalized), 0),
+        )
+
+    async def cleanup_stale_orders(self, *, ttl_hours: int, now: datetime | None = None) -> int:
+        """Delete expired or stale orders older than ``ttl_hours``."""
+        return await self._market_repo.cleanup_stale_orders(ttl_hours=ttl_hours, now=now or datetime.now(UTC))

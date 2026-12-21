@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
@@ -15,9 +17,41 @@ import pytest
 import pytest_asyncio
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from pydantic import BaseModel
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class FakeEventBus:
+    """In-memory test double recording published events and dispatching subscribers."""
+
+    def __init__(self) -> None:
+        self.published: list[tuple[str, BaseModel]] = []
+        self._handlers: dict[str, list[Callable[[bytes], Awaitable[None]]]] = {}
+
+    async def connect(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    async def publish(self, subject: str, event: BaseModel) -> None:
+        self.published.append((subject, event))
+        raw = event.model_dump_json().encode("utf-8")
+        for handler in self._handlers.get(subject, []):
+            await handler(raw)
+
+    async def subscribe(self, subject: str, handler: Callable[[bytes], Awaitable[None]]) -> None:
+        self._handlers.setdefault(subject, []).append(handler)
+
+
+@pytest.fixture
+def fake_event_bus() -> FakeEventBus:
+    """Provide an isolated in-memory ``FakeEventBus`` per test."""
+    return FakeEventBus()
 
 
 def _assert_safe_test_db_url(url: str) -> None:
@@ -66,7 +100,7 @@ def migrated_test_db() -> str:
 
 
 @pytest_asyncio.fixture(scope="session")
-async def test_engine(migrated_test_db: str) -> AsyncGenerator["AsyncEngine", None]:
+async def test_engine(migrated_test_db: str) -> AsyncGenerator[AsyncEngine, None]:
     from sqlalchemy.ext.asyncio import create_async_engine
     from sqlalchemy.pool import NullPool
 
@@ -78,7 +112,7 @@ async def test_engine(migrated_test_db: str) -> AsyncGenerator["AsyncEngine", No
 
 
 @pytest_asyncio.fixture
-async def db_session(test_engine: "AsyncEngine") -> AsyncGenerator["AsyncSession", None]:
+async def db_session(test_engine: AsyncEngine) -> AsyncGenerator[AsyncSession, None]:
     """Per-test AsyncSession isolated via outer transaction + SAVEPOINT rollback."""
     from sqlalchemy.ext.asyncio import AsyncSession
 

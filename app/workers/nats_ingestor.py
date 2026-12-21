@@ -1,0 +1,180 @@
+"""24/7 background worker consuming public AODP NATS streams and running TTL cleanup."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+from contextlib import suppress
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import settings
+from app.db.session import dispose_engine, get_session_factory
+from app.infra.aodp_nats_client import AodpNatsClient
+from app.infra.nats_bus import EventBus, NatsEventBus
+from app.repositories.catalog_repo import CatalogRepository
+from app.repositories.market_repo import MarketRepository
+from app.schemas.aodp import RawGoldPricePayload, RawMarketHistoryPayload, RawMarketOrderPayload
+from app.services.ingest_service import IngestService
+
+logger = logging.getLogger("nats_ingestor")
+
+
+class NatsIngestorWorker:
+    """Buffers AODP NATS orders into bounded batches and persists to PostgreSQL."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        event_bus: EventBus,
+        aodp_client: AodpNatsClient,
+        batch_size: int = 100,
+        flush_interval_seconds: float = 2.0,
+        cleanup_interval_seconds: float = 1800.0,
+        order_ttl_hours: int = 48,
+    ) -> None:
+        self._session_factory = session_factory
+        self._event_bus = event_bus
+        self._aodp_client = aodp_client
+        self._batch_size = batch_size
+        self._flush_interval = flush_interval_seconds
+        self._cleanup_interval = cleanup_interval_seconds
+        self._order_ttl_hours = order_ttl_hours
+        self._order_buffer: list[RawMarketOrderPayload] = []
+        self._buffer_lock = asyncio.Lock()
+
+    async def handle_order(self, payload: RawMarketOrderPayload) -> None:
+        """Buffer an incoming order and flush immediately once ``batch_size`` is reached."""
+        to_flush: list[RawMarketOrderPayload] = []
+        async with self._buffer_lock:
+            self._order_buffer.append(payload)
+            if len(self._order_buffer) >= self._batch_size:
+                to_flush = self._order_buffer
+                self._order_buffer = []
+        if to_flush:
+            await self._persist_order_batch(to_flush)
+
+    async def flush_pending_orders(self) -> int:
+        """Flush all currently buffered orders to PostgreSQL and local NATS."""
+        async with self._buffer_lock:
+            if not self._order_buffer:
+                return 0
+            batch = self._order_buffer
+            self._order_buffer = []
+        return await self._persist_order_batch(batch)
+
+    async def _persist_order_batch(self, batch: list[RawMarketOrderPayload]) -> int:
+        async with self._session_factory() as session:
+            service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
+            stats, persisted = await service.ingest_orders(batch, source="aodp_nats")
+            await session.commit()
+        await service.publish_orders(persisted)
+        logger.debug(
+            "Flushed AODP order batch: received=%d accepted=%d skipped=%d",
+            stats.received,
+            stats.accepted,
+            stats.skipped,
+        )
+        return stats.accepted
+
+    async def handle_history(self, payload: RawMarketHistoryPayload) -> None:
+        """Persist a single market history payload and publish bucket events."""
+        async with self._session_factory() as session:
+            service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
+            _, persisted = await service.ingest_histories([payload], source="aodp_nats")
+            await session.commit()
+        await service.publish_histories(persisted)
+
+    async def handle_gold(self, payload: RawGoldPricePayload) -> None:
+        """Persist a gold price update."""
+        async with self._session_factory() as session:
+            service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
+            await service.ingest_gold_prices(payload)
+            await session.commit()
+
+    async def run_cleanup(self) -> int:
+        """Delete stale/expired market orders according to ``order_ttl_hours``."""
+        async with self._session_factory() as session:
+            service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
+            deleted = await service.cleanup_stale_orders(ttl_hours=self._order_ttl_hours)
+            await session.commit()
+        if deleted:
+            logger.info("TTL cleanup removed %d stale/expired market orders.", deleted)
+        return deleted
+
+    async def _periodic_flush_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self._flush_interval)
+            try:
+                await self.flush_pending_orders()
+            except Exception:
+                logger.exception("Error during periodic order batch flush.")
+
+    async def _periodic_cleanup_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self._cleanup_interval)
+            if stop_event.is_set():
+                break
+            try:
+                await self.run_cleanup()
+            except Exception:
+                logger.exception("Error during periodic TTL cleanup.")
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        """Run subscriptions and background flush/cleanup loops until ``stop_event`` is set."""
+        flush_task: asyncio.Task[None] | None = None
+        cleanup_task: asyncio.Task[None] | None = None
+        try:
+            await self._event_bus.connect()
+            await self._aodp_client.connect_and_subscribe(
+                on_order=self.handle_order,
+                on_history=self.handle_history,
+                on_gold=self.handle_gold,
+            )
+            flush_task = asyncio.create_task(self._periodic_flush_loop(stop_event))
+            cleanup_task = asyncio.create_task(self._periodic_cleanup_loop(stop_event))
+            await stop_event.wait()
+        finally:
+            # Drain upstream AODP first so no in-flight callbacks buffer orders after final flush.
+            await self._aodp_client.close()
+            tasks = [t for t in (flush_task, cleanup_task) if t is not None]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await self.flush_pending_orders()
+            await self._event_bus.close()
+
+
+async def _run_main() -> None:
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_event.set)
+
+    worker = NatsIngestorWorker(
+        session_factory=get_session_factory(),
+        event_bus=NatsEventBus(settings.LOCAL_NATS_URL),
+        aodp_client=AodpNatsClient(settings.resolved_aodp_nats_url()),
+        order_ttl_hours=settings.ORDER_TTL_HOURS,
+    )
+    try:
+        await worker.run(stop_event)
+    finally:
+        await dispose_engine()
+
+
+def main() -> int:
+    """Process entrypoint for ``python -m app.workers.nats_ingestor``."""
+    logging.basicConfig(level=settings.LOG_LEVEL, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    asyncio.run(_run_main())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -27,6 +27,7 @@
 | 2026-12-21 | Live AODP NATS (Europe): `UnitPriceSilver` — **уже целое серебро** (не `×10000`), `LocationId` — **`int`** (напр., `2004`), `marketorders.deduped` — одиночный JSON-объект, `markethistories.deduped` — `.NET ticks` | Проверено живыми фикстурами Stage 0 (`tests/fixtures/nats_marketorders_deduped.json`, `nats_markethistories_deduped.json`) |
 | 2026-12-21 | Масштаб цен зависит от источника: `aodp_nats` = **целое серебро (`÷ 1`)**, `my_client` (HTTP `-i` / `myorders.ingest`) = **`÷ 10000`**; в HTTP `markethistories.ingest` приходит только `AlbionId` без `AlbionIdString` | Проверено живыми фикстурами `http_marketorders_ingest.json` и `http_markethistories_ingest.json` (`albiondata-client.exe -i`). В Этапе 1 нужно сохранять `albion_index` в таблице `items` для резолва `AlbionId -> unique_name` |
 | 2026-12-21 | Схема каталога по живым `ao-bin-dumps`: `location_id VARCHAR(64)` (строка, макс. длина в `world.txt` = 38), `locations.name` **не** `UNIQUE` (1104 уникальных из 1427), `items.albion_index INTEGER UNIQUE NULL` с освобождением конфликтов при свопах; порт хоста Postgres `127.0.0.1:5433` | Проверено на живых `world.txt` / `items.json`; порт `5432` на хосте занят сторонним контейнером `auth_postgres` (внутри Compose остаётся `postgres:5432`) |
+| 2026-12-21 | В PK `market_histories` добавлен `timescale SMALLINT NOT NULL DEFAULT 0` (миграция `a7e2b91c4d30`) | Живые фикстуры Stage 0 показали одинаковый `bucket_timestamp` `2026-12-21T18:00:00Z` при разных гранулярностях (`Timescale=2` 6h в NATS и `Timescale=0` 1h в HTTP `-i`); храним все бакеты без взаимной перезаписи |
 
 ---
 
@@ -65,16 +66,16 @@
 
 ---
 
-### Этап 2 — Ядро сбора данных (`market-ingestor` + приватный HTTP `-i` + локальный NATS)
-- [ ] `app/schemas/aodp.py` и `app/schemas/events.py`.
-- [ ] `app/core/normalization.py` (цена, `location_id` как строка, отсев мусора) + unit-тесты на реальных фикстурах из Этапа 0.
-- [ ] `app/infra/nats_bus.py` (`EventBus` Protocol + `nats-py` реализация + `FakeEventBus` в `conftest.py`).
-- [ ] `app/infra/aodp_nats_client.py` (подписка на `.deduped`, авто-реконнект, изоляция битых JSON).
-- [ ] `app/repositories/market_repo.py` (батч-`UPSERT` с пометкой `source = 'my_client'`/`'aodp_nats'` + TTL-чистка).
-- [ ] `app/services/ingest_service.py` (общий пайплайн + публикация событий в локальный NATS).
-- [ ] `app/main.py`, `app/api/health.py`, `app/api/ingest.py` (`/<INGEST_SECRET>/marketorders.ingest`, `markethistories.ingest`, `goldprices.ingest`, `myorders.ingest` с `hmac.compare_digest` и лимитом размера тела).
-- [ ] `app/workers/nats_ingestor.py` (24/7 воркер + периодическая TTL-чистка).
-- [ ] Тесты: `test_normalization.py`, `test_ingest_api.py`, `test_stage2_regressions.py` + `code-reviewer`.
+### Этап 2 — Ядро сбора данных (`market-ingestor` + приватный HTTP `-i` + локальный NATS) — Готово ✅
+- [x] `app/schemas/aodp.py` и `app/schemas/events.py` (включая `timescale` в `HistoryUpsertedEvent`).
+- [x] `app/core/normalization.py` (масштаб `aodp_nats` `÷ 1` vs `my_client` `÷ 10000`, `location_id` как `VARCHAR(64)` с ведущими нулями, `.NET ticks` -> UTC, `AlbionId` резолвер, отсев мусора) + unit-тесты на всех 4 реальных фикстурах Этапа 0.
+- [x] `app/infra/nats_bus.py` (`EventBus` Protocol + `NatsEventBus` с защитой `publish` + `NullEventBus` + `FakeEventBus` в `conftest.py`).
+- [x] `app/infra/aodp_nats_client.py` (подписка на `.deduped`, авто-реконнект, изоляция битых JSON и ошибок коллбэков).
+- [x] `app/repositories/market_repo.py` (батч-`UPSERT`, отсортированный по PK против deadlock `40P01`, `timescale` в PK `market_histories`, TTL-чистка) + обратимая миграция `a7e2b91c4d30`.
+- [x] `app/services/ingest_service.py` (общий пайплайн + публикация событий после commit).
+- [x] `app/main.py`, `app/api/dependencies.py`, `app/api/health.py`, `app/api/ingest.py` (`/<INGEST_SECRET>/marketorders.ingest`, `markethistories.ingest`, `goldprices.ingest`, `myorders.ingest` с байтовым `hmac.compare_digest` и лимитом размера тела; `--no-access-log` в `Dockerfile`).
+- [x] `app/workers/nats_ingestor.py` (24/7 воркер + безопасный порядок shutdown + периодическая TTL-чистка).
+- [x] Тесты: `test_normalization.py`, `test_nats_ingestor_and_client.py`, `test_ingest_api.py`, `test_stage2_regressions.py` (`69 passed`, **88%** покрытие `app/`) + `Stage 2 Code Reviewer` (`VERDICT: APPROVE`).
 
 ---
 

@@ -1,0 +1,64 @@
+"""FastAPI application factory and lifespan management."""
+
+import logging
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from app.api.health import router as health_router
+from app.api.ingest import router as ingest_router
+from app.core.config import settings
+from app.core.exceptions import AppException
+from app.db.session import dispose_engine
+from app.infra.nats_bus import EventBus, NatsEventBus, NullEventBus
+
+logger = logging.getLogger(__name__)
+
+
+def create_app(*, event_bus: EventBus | None = None) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+        logging.basicConfig(level=settings.LOG_LEVEL, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        owns_bus = event_bus is None
+        bus: EventBus
+        if event_bus is not None:
+            bus = event_bus
+        else:
+            candidate = NatsEventBus(settings.LOCAL_NATS_URL)
+            try:
+                await candidate.connect()
+                bus = candidate
+            except Exception as exc:
+                logger.warning("Failed to connect to local NATS at startup (%s); falling back to NullEventBus.", exc)
+                bus = NullEventBus()
+        app.state.event_bus = bus
+        try:
+            yield
+        finally:
+            if owns_bus:
+                await bus.close()
+            await dispose_engine()
+
+    app = FastAPI(
+        title="Albion Market Platform API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    @app.exception_handler(AppException)
+    async def handle_app_exception(_request: Request, exc: AppException) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"code": exc.code, "message": exc.message},
+        )
+
+    app.include_router(health_router)
+    app.include_router(ingest_router)
+    return app
+
+
+app = create_app()

@@ -1,0 +1,159 @@
+"""Private HTTP ingest endpoints compatible with ``albiondata-client -i``."""
+
+import hmac
+import json
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.dependencies import get_ingest_service
+from app.core.config import settings
+from app.core.exceptions import UnauthorizedIngestError
+from app.db.session import get_db_session
+from app.schemas.aodp import (
+    HttpMarketOrdersUpload,
+    MyOrdersIngestPayload,
+    RawGoldPricePayload,
+    RawMarketHistoryPayload,
+)
+from app.services.ingest_service import IngestService
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["ingest"])
+
+
+def _verify_secret(secret_prefix: str) -> None:
+    """Validate URL secret prefix using constant-time UTF-8 byte comparison."""
+    if not hmac.compare_digest(secret_prefix.encode("utf-8"), settings.INGEST_SECRET.encode("utf-8")):
+        logger.warning("Rejected private ingest request with invalid secret prefix.")
+        raise UnauthorizedIngestError("Invalid ingest secret")
+
+
+async def _read_bounded_json(request: Request, max_bytes: int) -> Any:
+    """Read and decode a JSON request body while strictly enforcing ``max_bytes``."""
+    content_length_raw = request.headers.get("content-length")
+    if content_length_raw is not None:
+        try:
+            content_length = int(content_length_raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header") from exc
+        if content_length < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header")
+        if content_length > max_bytes:
+            raise HTTPException(status_code=413, detail="Request body too large")
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise HTTPException(status_code=413, detail="Request body too large")
+        chunks.append(chunk)
+
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+
+@router.post("/{secret_prefix}/marketorders.ingest")
+async def ingest_market_orders(
+    secret_prefix: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    service: IngestService = Depends(get_ingest_service),
+) -> dict[str, int | str]:
+    """Receive live market order batches from ``albiondata-client -i``."""
+    _verify_secret(secret_prefix)
+    raw = await _read_bounded_json(request, settings.INGEST_MAX_BODY_BYTES)
+    try:
+        payload = HttpMarketOrdersUpload.model_validate(raw)
+    except PydanticValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid market orders payload") from exc
+
+    stats, persisted = await service.ingest_orders(payload.Orders, source="my_client")
+    await session.commit()
+    await service.publish_orders(persisted)
+
+    return {
+        "status": "ok",
+        "received": stats.received,
+        "accepted": stats.accepted,
+        "skipped": stats.skipped,
+    }
+
+
+@router.post("/{secret_prefix}/markethistories.ingest")
+async def ingest_market_histories(
+    secret_prefix: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    service: IngestService = Depends(get_ingest_service),
+) -> dict[str, int | str]:
+    """Receive market history payloads from ``albiondata-client -i``."""
+    _verify_secret(secret_prefix)
+    raw = await _read_bounded_json(request, settings.INGEST_MAX_BODY_BYTES)
+    try:
+        payload = RawMarketHistoryPayload.model_validate(raw)
+    except PydanticValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid market history payload") from exc
+
+    stats, persisted = await service.ingest_histories([payload], source="my_client")
+    await session.commit()
+    await service.publish_histories(persisted)
+
+    return {
+        "status": "ok",
+        "received": stats.received,
+        "accepted": stats.accepted,
+        "skipped": stats.skipped,
+    }
+
+
+@router.post("/{secret_prefix}/goldprices.ingest")
+async def ingest_gold_prices(
+    secret_prefix: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+    service: IngestService = Depends(get_ingest_service),
+) -> dict[str, int | str]:
+    """Receive gold price payloads from ``albiondata-client -i``."""
+    _verify_secret(secret_prefix)
+    raw = await _read_bounded_json(request, settings.INGEST_MAX_BODY_BYTES)
+    try:
+        payload = RawGoldPricePayload.model_validate(raw)
+    except PydanticValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid gold prices payload") from exc
+
+    stats = await service.ingest_gold_prices(payload)
+    await session.commit()
+
+    return {
+        "status": "ok",
+        "received": stats.received,
+        "accepted": stats.accepted,
+        "skipped": stats.skipped,
+    }
+
+
+@router.post("/{secret_prefix}/myorders.ingest")
+async def ingest_my_orders(
+    secret_prefix: str,
+    request: Request,
+) -> dict[str, int | str]:
+    """Accept own-order snapshots (full sync wired in Stage 4)."""
+    _verify_secret(secret_prefix)
+    raw = await _read_bounded_json(request, settings.INGEST_MAX_BODY_BYTES)
+    try:
+        payload = MyOrdersIngestPayload.model_validate(raw)
+    except PydanticValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid my orders payload") from exc
+
+    return {
+        "status": "accepted",
+        "received": len(payload.Orders),
+    }

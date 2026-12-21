@@ -126,7 +126,7 @@ flowchart LR
   - `ix_market_orders_expires_at` на `(expires_at)` (для чистки истёкших ордеров)
 
 ### `market_histories` *(дневные/часовые объёмы и средние цены продаж)*
-- PK: `(item_id, location_id, quality, bucket_timestamp)`
+- PK: `(item_id, location_id, quality, timescale, bucket_timestamp)` — `timescale` (`0`=1h, `1`=24h, `2`=6h) предотвращает перезапись 1h и 6h бакетов из HTTP `-i` и AODP NATS
 - `item_count INTEGER NOT NULL CHECK (item_count >= 0)`
 - `avg_price BIGINT NOT NULL CHECK (avg_price >= 0)`
 - `source VARCHAR(16) NOT NULL`
