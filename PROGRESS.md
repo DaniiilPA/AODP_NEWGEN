@@ -85,12 +85,12 @@
 
 ---
 
-### Этап 4 — Движок отслеживания перебитий (`order-watcher`)
-- [ ] `app/core/outbid_rules.py` (перебитие на `>= 1` серебро, любой объём конкурента `>= 1`, правила качества Buy/Sell, исключение `my_order_id`, антиспам и `muted_until`).
-- [ ] `app/repositories/tracking_repo.py`, `app/services/order_watcher_service.py` (in-memory кэш + обновление по `albion.tracked.changed`).
-- [ ] `app/api/tracked_orders.py` (CRUD + подключение `POST /<INGEST_SECRET>/myorders.ingest` к `tracked_orders`).
-- [ ] `app/workers/order_watcher.py` (подписка на `albion.order.upserted` -> публикация `albion.alert.outbid`).
-- [ ] Тесты: `test_outbid_rules.py` (полная матрица + `freezegun`), `test_stage4_regressions.py` + `code-reviewer`.
+### Этап 4 — Движок отслеживания перебитий (`order-watcher`) — Готово ✅
+- [x] `app/core/outbid_rules.py` (перебитие на `>= 1` серебро, любой объём конкурента `>= 1`, правила качества Buy/Sell, исключение `my_order_id`, антиспам, эскалация и `muted_until`).
+- [x] `app/schemas/tracking.py`, `app/repositories/tracking_repo.py`, `app/services/order_watcher_service.py` (commit-safe `PendingCacheUpdate`, in-memory кэш, обновление по `albion.tracked.changed`, учёт `skipped` при несовпадении `auction_type`).
+- [x] `app/api/tracked_orders.py` (CRUD `/api/v1/tracked-orders` со строгой типизацией фильтров + подключение `POST /<INGEST_SECRET>/myorders.ingest` к `tracked_orders` с сохранением `manual`-ордеров при `IsFullSnapshot=True`).
+- [x] `app/workers/order_watcher.py` (подписка до прогрева кэша -> `albion.order.upserted` -> `albion.alert.outbid`, без удержания закрытых сессий).
+- [x] Тесты: `test_outbid_rules.py` (24 теста + `freezegun`), `test_order_watcher_worker.py` (включая сбой `commit()`), `test_tracked_orders_api.py`, `test_stage4_regressions.py` (`102 passed`, **87%** покрытие `app/`, `outbid_rules.py` **100%**) + `Stage 4 Code Reviewer` (`VERDICT: APPROVE`).
 
 ---
 

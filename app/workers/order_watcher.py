@@ -1,0 +1,123 @@
+"""Background worker monitoring ``albion.order.upserted`` for undercut alerts."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+from contextlib import suppress
+
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import settings
+from app.db.session import dispose_engine, get_session_factory
+from app.infra.nats_bus import EventBus, NatsEventBus
+from app.repositories.tracking_repo import TrackingRepository
+from app.schemas.events import (
+    SUBJECT_ORDER_UPSERTED,
+    SUBJECT_TRACKED_CHANGED,
+    OrderUpsertedEvent,
+    TrackedChangedEvent,
+)
+from app.services.order_watcher_service import OrderWatcherService
+
+logger = logging.getLogger("order_watcher")
+
+
+class OrderWatcherWorker:
+    """Subscribes to internal NATS events and emits ``albion.alert.outbid`` alerts."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        event_bus: EventBus,
+    ) -> None:
+        self._session_factory = session_factory
+        self._event_bus = event_bus
+        self._lock = asyncio.Lock()
+        self._watcher = OrderWatcherService(event_bus)
+
+    async def reload_cache(self) -> int:
+        """Reload tracked orders cache from PostgreSQL under lock."""
+        async with self._lock:
+            async with self._session_factory() as session:
+                return await self._watcher.reload_cache(TrackingRepository(session))
+
+    async def handle_order_event_bytes(self, raw: bytes) -> int:
+        """Decode ``OrderUpsertedEvent``, evaluate undercuts, commit, update cache, and publish."""
+        try:
+            event = OrderUpsertedEvent.model_validate_json(raw)
+        except ValidationError as exc:
+            logger.warning("Skipping malformed OrderUpsertedEvent (%d error(s)).", exc.error_count())
+            return 0
+
+        async with self._lock:
+            async with self._session_factory() as session:
+                alerts, pending_update = await self._watcher.handle_order_upserted(
+                    event,
+                    repo=TrackingRepository(session),
+                )
+                if alerts:
+                    await session.commit()
+                    # Mutate in-memory antispam cache strictly after commit succeeds.
+                    self._watcher.apply_cache_update(pending_update)
+        if alerts:
+            await self._watcher.publish_alerts(alerts)
+        return len(alerts)
+
+    async def handle_tracked_changed_bytes(self, raw: bytes) -> int:
+        """Validate ``TrackedChangedEvent`` and reload tracked orders cache."""
+        try:
+            TrackedChangedEvent.model_validate_json(raw)
+        except ValidationError as exc:
+            logger.warning("Malformed TrackedChangedEvent (%d error(s)); reloading anyway.", exc.error_count())
+        return await self.reload_cache()
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        """Connect to local NATS, subscribe first (no missed events), warm cache, and wait."""
+
+        async def _on_order(raw: bytes) -> None:
+            await self.handle_order_event_bytes(raw)
+
+        async def _on_changed(raw: bytes) -> None:
+            await self.handle_tracked_changed_bytes(raw)
+
+        try:
+            await self._event_bus.connect()
+            # Subscribe BEFORE warming cache so changes occurring during load are not missed.
+            await self._event_bus.subscribe(SUBJECT_ORDER_UPSERTED, _on_order)
+            await self._event_bus.subscribe(SUBJECT_TRACKED_CHANGED, _on_changed)
+            await self.reload_cache()
+            await stop_event.wait()
+        finally:
+            await self._event_bus.close()
+
+
+async def _run_main() -> None:
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_event.set)
+
+    worker = OrderWatcherWorker(
+        session_factory=get_session_factory(),
+        event_bus=NatsEventBus(settings.LOCAL_NATS_URL),
+    )
+    try:
+        await worker.run(stop_event)
+    finally:
+        await dispose_engine()
+
+
+def main() -> int:
+    """Process entrypoint for ``python -m app.workers.order_watcher``."""
+    logging.basicConfig(level=settings.LOG_LEVEL, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    asyncio.run(_run_main())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

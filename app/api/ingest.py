@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_ingest_service
+from app.api.dependencies import get_ingest_service, get_tracked_order_service
 from app.core.config import settings
 from app.core.exceptions import UnauthorizedIngestError
 from app.db.session import get_db_session
@@ -19,7 +19,9 @@ from app.schemas.aodp import (
     RawGoldPricePayload,
     RawMarketHistoryPayload,
 )
+from app.schemas.tracking import MyOrdersSyncResponse
 from app.services.ingest_service import IngestService
+from app.services.order_watcher_service import TrackedOrderService
 
 logger = logging.getLogger(__name__)
 
@@ -140,12 +142,14 @@ async def ingest_gold_prices(
     }
 
 
-@router.post("/{secret_prefix}/myorders.ingest")
+@router.post("/{secret_prefix}/myorders.ingest", response_model=MyOrdersSyncResponse)
 async def ingest_my_orders(
     secret_prefix: str,
     request: Request,
-) -> dict[str, int | str]:
-    """Accept own-order snapshots (full sync wired in Stage 4)."""
+    session: AsyncSession = Depends(get_db_session),
+    tracked_service: TrackedOrderService = Depends(get_tracked_order_service),
+) -> MyOrdersSyncResponse:
+    """Sync own-order snapshots (from future ``albiondata-client`` fork) into ``tracked_orders``."""
     _verify_secret(secret_prefix)
     raw = await _read_bounded_json(request, settings.INGEST_MAX_BODY_BYTES)
     try:
@@ -153,7 +157,11 @@ async def ingest_my_orders(
     except PydanticValidationError as exc:
         raise HTTPException(status_code=422, detail="Invalid my orders payload") from exc
 
-    return {
-        "status": "accepted",
-        "received": len(payload.Orders),
-    }
+    result = await tracked_service.sync_my_orders(
+        auction_type=payload.AuctionType,
+        raw_orders=payload.Orders,
+        is_full_snapshot=payload.IsFullSnapshot,
+    )
+    await session.commit()
+    await tracked_service.notify_changed("myorders_synced")
+    return result

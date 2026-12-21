@@ -7,8 +7,10 @@ from app.db.session import get_db_session
 from app.infra.nats_bus import EventBus, NullEventBus
 from app.repositories.catalog_repo import CatalogRepository
 from app.repositories.market_repo import MarketRepository
+from app.repositories.tracking_repo import TrackingRepository
 from app.services.ingest_service import IngestService
 from app.services.market_service import MarketService
+from app.services.order_watcher_service import TrackedOrderService
 
 
 def get_event_bus(request: Request) -> EventBus:
@@ -36,3 +38,11 @@ def get_market_service(
 ) -> MarketService:
     """Construct a read-only ``MarketService`` scoped to the current request session."""
     return MarketService(market_repo=MarketRepository(session))
+
+
+def get_tracked_order_service(
+    session: AsyncSession = Depends(get_db_session),
+    event_bus: EventBus = Depends(get_event_bus),
+) -> TrackedOrderService:
+    """Construct a ``TrackedOrderService`` scoped to the current request session."""
+    return TrackedOrderService(repo=TrackingRepository(session), event_bus=event_bus)
