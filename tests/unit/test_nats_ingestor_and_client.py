@@ -185,6 +185,8 @@ async def test_nats_ingestor_worker_batch_flush_and_shutdown_order(monkeypatch: 
     fake_bus = FakeEventBus()
 
     class FakeAodpClient:
+        is_connected = True
+
         async def connect_and_subscribe(self, **_kwargs: Any) -> None:
             events.append("aodp_connect")
 
@@ -236,6 +238,8 @@ async def test_nats_ingestor_worker_batch_flush_and_shutdown_order(monkeypatch: 
     await worker.handle_history(
         RawMarketHistoryPayload(AlbionId=939, AlbionIdString="T4_BUTTER", LocationId=2004, QualityLevel=1)
     )
+    assert mock_service.ingest_histories.await_count == 0  # buffered until batch threshold or flush
+    await worker.flush_pending_histories()
     assert mock_service.ingest_histories.await_count == 1
 
     await worker.handle_gold(RawGoldPricePayload(Price=7500, Timestamp="2026-12-21T18:00:00Z"))

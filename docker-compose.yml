@@ -4,11 +4,39 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
+x-worker-healthcheck: &worker-healthcheck
+  test:
+    [
+      "CMD",
+      "python",
+      "-c",
+      "import os,sys,time; p='/tmp/healthy'; sys.exit(0 if os.path.exists(p) and (time.time()-os.path.getmtime(p))<120 else 1)",
+    ]
+  interval: 30s
+  timeout: 5s
+  retries: 3
+  start_period: 30s
+
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: 768m
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=768MB"
+      - "-c"
+      - "work_mem=8MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "max_connections=50"
+      - "-c"
+      - "checkpoint_completion_target=0.9"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgrespassword}
@@ -27,85 +55,146 @@ services:
     image: nats:2-alpine
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: 128m
     command: ["-m", "8222"]
     ports:
       - "127.0.0.1:4222:4222"
       - "127.0.0.1:8222:8222"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  api:
+  migrate:
+    image: albion-market:latest
     build: .
-    restart: unless-stopped
+    restart: "no"
     logging: *default-logging
+    command: ["alembic", "upgrade", "head"]
     env_file:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgrespassword@postgres:5432/albion_db}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgrespassword}@postgres:5432/${POSTGRES_DB:-albion_db}}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    image: albion-market:latest
+    build: .
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 256m
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgrespassword}@postgres:5432/${POSTGRES_DB:-albion_db}}
       LOCAL_NATS_URL: ${LOCAL_NATS_URL:-nats://nats:4222}
+      DB_POOL_SIZE: "4"
+      DB_MAX_OVERFLOW: "4"
     ports:
       - "127.0.0.1:8000:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).status==200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       postgres:
         condition: service_healthy
       nats:
-        condition: service_started
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   ingestor:
+    image: albion-market:latest
     build: .
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: 256m
     command: ["python", "-m", "app.workers.nats_ingestor"]
     env_file:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgrespassword@postgres:5432/albion_db}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgrespassword}@postgres:5432/${POSTGRES_DB:-albion_db}}
       LOCAL_NATS_URL: ${LOCAL_NATS_URL:-nats://nats:4222}
+      DB_POOL_SIZE: "2"
+      DB_MAX_OVERFLOW: "2"
+    healthcheck: *worker-healthcheck
     depends_on:
       postgres:
         condition: service_healthy
       nats:
-        condition: service_started
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   watcher:
+    image: albion-market:latest
     build: .
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: 192m
     command: ["python", "-m", "app.workers.order_watcher"]
     env_file:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgrespassword@postgres:5432/albion_db}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgrespassword}@postgres:5432/${POSTGRES_DB:-albion_db}}
       LOCAL_NATS_URL: ${LOCAL_NATS_URL:-nats://nats:4222}
+      DB_POOL_SIZE: "2"
+      DB_MAX_OVERFLOW: "2"
+    healthcheck: *worker-healthcheck
     depends_on:
       postgres:
         condition: service_healthy
       nats:
-        condition: service_started
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   notifier:
+    image: albion-market:latest
     build: .
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: 192m
     command: ["python", "-m", "app.workers.tg_notifier"]
     env_file:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgrespassword@postgres:5432/albion_db}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgrespassword}@postgres:5432/${POSTGRES_DB:-albion_db}}
       LOCAL_NATS_URL: ${LOCAL_NATS_URL:-nats://nats:4222}
+      DB_POOL_SIZE: "2"
+      DB_MAX_OVERFLOW: "2"
+    healthcheck: *worker-healthcheck
     depends_on:
       postgres:
         condition: service_healthy
       nats:
-        condition: service_started
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   caddy:
     image: caddy:2-alpine
     profiles: ["prod"]
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: 128m
     environment:
       ALBION_DOMAIN: ${ALBION_DOMAIN:-localhost}
     ports:
@@ -116,7 +205,8 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
-      - api
+      api:
+        condition: service_healthy
 
 volumes:
   pg_data:

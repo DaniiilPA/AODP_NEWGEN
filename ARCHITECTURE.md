@@ -125,7 +125,7 @@ flowchart LR
 - `source VARCHAR(16) NOT NULL CHECK (source IN ('aodp_nats', 'my_client'))`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`
 - Индексы:
-  - `ix_market_orders_book` на `(item_id, location_id, auction_type, quality, unit_price)`
+  - `ix_market_orders_book` на `(item_id, location_id, auction_type, unit_price, quality)` (таблица настроена с `fillfactor=80` и более частым `autovacuum`)
   - `ix_market_orders_updated_at` на `(updated_at)` (для TTL-чистки)
   - `ix_market_orders_expires_at` на `(expires_at)` (для чистки истёкших ордеров)
 
@@ -180,6 +180,17 @@ flowchart LR
 - `item_id VARCHAR(128) NOT NULL`
 - `location_id VARCHAR(64) NOT NULL DEFAULT ''` — пустая строка означает игнор предмета во всех городах
 - `created_at TIMESTAMPTZ NOT NULL`
+
+### `client_heartbeats` *(Этап 4.5 — активность клиентов `-i`)*
+- `client_label VARCHAR(64) PK` — метка токена из `INGEST_SECRETS`
+- `last_endpoint VARCHAR(64) NOT NULL`
+- `last_seen_at TIMESTAMPTZ NOT NULL`
+- `total_requests BIGINT NOT NULL DEFAULT 0`
+
+### `tg_chat_settings` *(Этап 4.5 — личные настройки чата бота)*
+- `chat_id BIGINT PK`
+- `is_paused BOOLEAN NOT NULL DEFAULT FALSE`
+- `updated_at TIMESTAMPTZ NOT NULL`
 
 ---
 

@@ -1,4 +1,15 @@
 {$ALBION_DOMAIN} {
+    log {
+        output stderr
+        format filter {
+            wrap json
+            fields {
+                request>uri replace [REDACTED]
+                request>orig_uri replace [REDACTED]
+            }
+        }
+    }
+
     @allowed {
         path /health
         path /*/marketorders.ingest
@@ -8,6 +19,9 @@
     }
 
     handle @allowed {
+        request_body {
+            max_size 5MiB
+        }
         reverse_proxy api:8000
     }
 

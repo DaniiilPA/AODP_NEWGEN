@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -25,7 +26,7 @@ GoldCallback = Callable[[RawGoldPricePayload], Awaitable[None]]
 def _decode_json_object(raw: bytes, subject: str) -> dict[str, Any] | None:
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         logger.warning("Skipping malformed JSON on '%s' (%d bytes): %s", subject, len(raw), exc)
         return None
     if not isinstance(parsed, dict):
@@ -37,10 +38,24 @@ def _decode_json_object(raw: bytes, subject: str) -> dict[str, Any] | None:
 class AodpNatsClient:
     """Connects to public AODP NATS and routes validated payloads to callbacks."""
 
-    def __init__(self, url: str, *, connect_timeout: float = 10.0) -> None:
+    def __init__(
+        self,
+        url: str,
+        *,
+        connect_timeout: float = 10.0,
+        connect_retries: int = 5,
+        retry_base_delay: float = 1.0,
+    ) -> None:
         self._url = url
         self._connect_timeout = connect_timeout
+        self._connect_retries = connect_retries
+        self._retry_base_delay = retry_base_delay
         self._client: Any | None = None
+
+    @property
+    def is_connected(self) -> bool:
+        """Return ``True`` while connected to public AODP NATS."""
+        return bool(self._client is not None and self._client.is_connected)
 
     async def connect_and_subscribe(
         self,
@@ -99,19 +114,47 @@ class AodpNatsClient:
         async def _on_error(exc: Exception) -> None:
             logger.warning("AODP NATS client error: %s", exc)
 
+        async def _on_disconnect() -> None:
+            logger.warning("Disconnected from AODP NATS (%s).", self._url.split("@")[-1])
+
+        async def _on_closed() -> None:
+            logger.warning("AODP NATS connection closed (%s).", self._url.split("@")[-1])
+
         async def _on_reconnect() -> None:
             logger.info("Reconnected to AODP NATS (%s).", self._url.split("@")[-1])
 
         logger.info("Connecting to AODP NATS (%s).", self._url.split("@")[-1])
-        self._client = await nats.connect(
-            servers=[self._url],
-            connect_timeout=self._connect_timeout,
-            allow_reconnect=True,
-            max_reconnect_attempts=-1,
-            reconnect_time_wait=3,
-            error_cb=_on_error,
-            reconnected_cb=_on_reconnect,
-        )
+        last_exc: Exception | None = None
+        for attempt in range(self._connect_retries + 1):
+            try:
+                self._client = await nats.connect(
+                    servers=[self._url],
+                    connect_timeout=self._connect_timeout,
+                    allow_reconnect=True,
+                    max_reconnect_attempts=-1,
+                    reconnect_time_wait=3,
+                    error_cb=_on_error,
+                    disconnected_cb=_on_disconnect,
+                    reconnected_cb=_on_reconnect,
+                    closed_cb=_on_closed,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= self._connect_retries:
+                    break
+                delay = min(self._retry_base_delay * (2**attempt), 15.0)
+                logger.warning(
+                    "AODP NATS connect attempt %d/%d failed (%s); retrying in %.1fs.",
+                    attempt + 1,
+                    self._connect_retries + 1,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        if self._client is None:
+            assert last_exc is not None
+            raise last_exc
         await self._client.subscribe(SUBJECT_MARKET_ORDERS, cb=_handle_order)
         await self._client.subscribe(SUBJECT_MARKET_HISTORIES, cb=_handle_history)
         await self._client.subscribe(SUBJECT_GOLD_PRICES, cb=_handle_gold)

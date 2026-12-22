@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +13,18 @@ from app.db.models.catalog import Item, Location
 from app.db.models.market import GoldPrice, MarketHistory, MarketOrder
 
 DEFAULT_UPSERT_CHUNK_SIZE = 500
+DEFAULT_DELETE_BATCH_SIZE = 5000
+_RELTUPLES_FAST_THRESHOLD = 10_000
+
+
+@dataclass(frozen=True, slots=True)
+class FastStatusStatsRow:
+    """Lightweight stats for interactive Telegram ``/status`` (never scans ``market_histories``)."""
+
+    active_orders: int
+    total_orders: int
+    latest_order_updated_at: datetime | None
+    latest_gold_price: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +87,7 @@ class MarketRepository:
                 for order in batch
             ]
             stmt = pg_insert(MarketOrder).values(rows)
-            stmt = stmt.on_conflict_do_update(
+            upsert_stmt = stmt.on_conflict_do_update(
                 index_elements=[MarketOrder.order_id],
                 set_={
                     "item_id": stmt.excluded.item_id,
@@ -94,7 +106,7 @@ class MarketRepository:
                     | (MarketOrder.updated_at < priority_cutoff)
                 ),
             ).returning(MarketOrder.order_id)
-            returned = (await self._session.execute(stmt)).scalars().all()
+            returned = (await self._session.execute(upsert_stmt)).scalars().all()
             persisted_ids.update(int(oid) for oid in returned)
         await self._session.flush()
         return [order for order in deduped if order.order_id in persisted_ids]
@@ -182,13 +194,29 @@ class MarketRepository:
         await self._session.flush()
         return len(deduped)
 
-    async def cleanup_stale_orders(self, *, ttl_hours: int, now: datetime) -> int:
-        """Delete market orders that are expired or older than ``ttl_hours``."""
+    async def cleanup_stale_orders(
+        self,
+        *,
+        ttl_hours: int,
+        now: datetime,
+        batch_size: int = DEFAULT_DELETE_BATCH_SIZE,
+    ) -> int:
+        """Delete expired or stale market orders in bounded PK-ordered batches."""
         cutoff = now - timedelta(hours=ttl_hours)
-        stmt = delete(MarketOrder).where((MarketOrder.updated_at < cutoff) | (MarketOrder.expires_at <= now))
-        result = await self._session.execute(stmt)
-        await self._session.flush()
-        return int(result.rowcount or 0)  # type: ignore[attr-defined]
+        total_deleted = 0
+        for condition in (MarketOrder.updated_at < cutoff, MarketOrder.expires_at <= now):
+            while True:
+                subq = (
+                    select(MarketOrder.order_id).where(condition).order_by(MarketOrder.order_id.asc()).limit(batch_size)
+                )
+                stmt = delete(MarketOrder).where(MarketOrder.order_id.in_(subq))
+                result = await self._session.execute(stmt)
+                deleted = int(result.rowcount or 0)  # type: ignore[attr-defined]
+                total_deleted += deleted
+                await self._session.flush()
+                if deleted < batch_size:
+                    break
+        return total_deleted
 
     async def cleanup_stale_histories(
         self,
@@ -196,17 +224,48 @@ class MarketRepository:
         intraday_ttl_days: int,
         daily_ttl_days: int,
         now: datetime,
+        batch_size: int = DEFAULT_DELETE_BATCH_SIZE,
     ) -> int:
-        """Delete old history buckets (1h/6h intraday vs 24h+ daily retention)."""
+        """Delete old history buckets in bounded sargable chunks via ``ctid``."""
         intraday_cutoff = now - timedelta(days=intraday_ttl_days)
         daily_cutoff = now - timedelta(days=daily_ttl_days)
-        stmt = delete(MarketHistory).where(
-            (MarketHistory.timescale.in_((0, 2)) & (MarketHistory.bucket_timestamp < intraday_cutoff))
-            | (MarketHistory.timescale.notin_((0, 2)) & (MarketHistory.bucket_timestamp < daily_cutoff))
+        total_deleted = 0
+
+        batches = (
+            (
+                text(
+                    "DELETE FROM market_histories WHERE ctid IN ("
+                    "SELECT ctid FROM market_histories "
+                    "WHERE timescale IN (0, 2) AND bucket_timestamp < :cutoff LIMIT :limit)"
+                ),
+                intraday_cutoff,
+            ),
+            (
+                text(
+                    "DELETE FROM market_histories WHERE ctid IN ("
+                    "SELECT ctid FROM market_histories "
+                    "WHERE timescale = 1 AND bucket_timestamp < :cutoff LIMIT :limit)"
+                ),
+                daily_cutoff,
+            ),
+            (
+                text(
+                    "DELETE FROM market_histories WHERE ctid IN ("
+                    "SELECT ctid FROM market_histories "
+                    "WHERE timescale > 2 AND bucket_timestamp < :cutoff LIMIT :limit)"
+                ),
+                daily_cutoff,
+            ),
         )
-        result = await self._session.execute(stmt)
-        await self._session.flush()
-        return int(result.rowcount or 0)  # type: ignore[attr-defined]
+        for stmt, cutoff in batches:
+            while True:
+                result = await self._session.execute(stmt, {"cutoff": cutoff, "limit": batch_size})
+                deleted = int(result.rowcount or 0)  # type: ignore[attr-defined]
+                total_deleted += deleted
+                await self._session.flush()
+                if deleted < batch_size:
+                    break
+        return total_deleted
 
     async def cleanup_stale_gold_prices(self, *, ttl_days: int, now: datetime) -> int:
         """Delete gold price observations older than ``ttl_days``."""
@@ -345,23 +404,72 @@ class MarketRepository:
         )
         return list((await self._session.execute(stmt)).scalars().all())
 
-    async def get_stats(self, *, now: datetime) -> MarketStatsRow:
-        """Return aggregate row counts and latest market/gold timestamps."""
-        order_agg = (
-            await self._session.execute(
-                select(
-                    func.count().label("total_orders"),
-                    func.count().filter(MarketOrder.expires_at > now).label("active_orders"),
-                    func.max(MarketOrder.updated_at).label("latest_order_updated_at"),
-                ).select_from(MarketOrder)
-            )
-        ).one()
-        total_orders = int(order_agg.total_orders)
-        active_orders = int(order_agg.active_orders)
-        latest_order_updated_at = order_agg.latest_order_updated_at
-        history_buckets = int(
-            (await self._session.execute(select(func.count()).select_from(MarketHistory))).scalar_one()
+    async def _reltuples_estimate(self, table_name: str) -> int:
+        stmt = text("SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass(:tbl)")
+        val = (await self._session.execute(stmt, {"tbl": table_name})).scalar_one_or_none()
+        return max(int(val or 0), 0)
+
+    async def get_fast_status_stats(self, *, now: datetime) -> FastStatusStatsRow:
+        """Fast status metrics for Telegram ``/status`` without scanning ``market_histories``."""
+        latest_order_updated_at = (
+            await self._session.execute(select(func.max(MarketOrder.updated_at)))
+        ).scalar_one_or_none()
+        est_orders = await self._reltuples_estimate("market_orders")
+        if est_orders >= _RELTUPLES_FAST_THRESHOLD:
+            total_orders = est_orders
+            active_orders = est_orders
+        else:
+            order_agg = (
+                await self._session.execute(
+                    select(
+                        func.count().label("total_orders"),
+                        func.count().filter(MarketOrder.expires_at > now).label("active_orders"),
+                    ).select_from(MarketOrder)
+                )
+            ).one()
+            total_orders = int(order_agg.total_orders)
+            active_orders = int(order_agg.active_orders)
+
+        latest_gold = (
+            await self._session.execute(select(GoldPrice).order_by(GoldPrice.recorded_at.desc()).limit(1))
+        ).scalar_one_or_none()
+        return FastStatusStatsRow(
+            active_orders=active_orders,
+            total_orders=total_orders,
+            latest_order_updated_at=latest_order_updated_at,
+            latest_gold_price=latest_gold.price if latest_gold is not None else None,
         )
+
+    async def get_stats(self, *, now: datetime) -> MarketStatsRow:
+        """Return aggregate row counts using ``pg_class.reltuples`` for large tables."""
+        latest_order_updated_at = (
+            await self._session.execute(select(func.max(MarketOrder.updated_at)))
+        ).scalar_one_or_none()
+
+        est_orders = await self._reltuples_estimate("market_orders")
+        if est_orders >= _RELTUPLES_FAST_THRESHOLD:
+            total_orders = est_orders
+            active_orders = est_orders
+        else:
+            order_agg = (
+                await self._session.execute(
+                    select(
+                        func.count().label("total_orders"),
+                        func.count().filter(MarketOrder.expires_at > now).label("active_orders"),
+                    ).select_from(MarketOrder)
+                )
+            ).one()
+            total_orders = int(order_agg.total_orders)
+            active_orders = int(order_agg.active_orders)
+
+        est_histories = await self._reltuples_estimate("market_histories")
+        if est_histories >= _RELTUPLES_FAST_THRESHOLD:
+            history_buckets = est_histories
+        else:
+            history_buckets = int(
+                (await self._session.execute(select(func.count()).select_from(MarketHistory))).scalar_one()
+            )
+
         catalog_items = int((await self._session.execute(select(func.count()).select_from(Item))).scalar_one())
         catalog_locations = int((await self._session.execute(select(func.count()).select_from(Location))).scalar_one())
 

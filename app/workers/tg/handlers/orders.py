@@ -172,7 +172,7 @@ def build_orders_router(
     @router.callback_query(IgnoredCB.filter(F.action == "rm"))
     async def on_ignored_remove(callback: CallbackQuery, callback_data: IgnoredCB, state: FSMContext) -> None:
         data = await state.get_data()
-        candidates: list[tuple[str, str]] = [tuple(pair) for pair in data.get("ignored_candidates", [])]  # type: ignore[misc]
+        candidates: list[tuple[str, str]] = [tuple(pair) for pair in data.get("ignored_candidates", [])]
         if not (0 <= callback_data.idx < len(candidates)):
             await callback.answer("Список устарел, повтори /ignored", show_alert=True)
             return

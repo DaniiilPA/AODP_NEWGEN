@@ -117,7 +117,7 @@ def build_market_router(
         async with session_factory() as session:
             market_repo = MarketRepository(session)
             tracking_repo = TrackingRepository(session)
-            stats = await market_repo.get_stats(now=now)
+            stats = await market_repo.get_fast_status_stats(now=now)
             orders_5m_by_src = await market_repo.count_recent_orders_by_source(since=since_5m)
             orders_60m_by_src = await market_repo.count_recent_orders_by_source(since=since_60m)
             tracked_counts = await tracking_repo.count_by_status()
@@ -192,7 +192,7 @@ def build_market_router(
     @router.callback_query(BookCB.filter())
     async def on_book_select(callback: CallbackQuery, callback_data: BookCB, state: FSMContext) -> None:
         data = await state.get_data()
-        candidates: list[tuple[str, str]] = [tuple(pair) for pair in data.get("book_candidates", [])]  # type: ignore[misc]
+        candidates: list[tuple[str, str]] = [tuple(pair) for pair in data.get("book_candidates", [])]
         if not (0 <= callback_data.idx < len(candidates)):
             await callback.answer("Список устарел, повтори /book", show_alert=True)
             return

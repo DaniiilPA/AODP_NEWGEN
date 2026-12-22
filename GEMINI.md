@@ -79,7 +79,7 @@ Follow `.agents/skills/dev-step-gate/SKILL.md` on **every** step/stage before de
 3. **Verification Gate (after edits):**
    - `ruff check app tests`
    - `ruff format --check app tests`
-   - `mypy app/core app/schemas` (expand scope as new typed layers are added)
+   - `mypy app`
    - `pytest tests/unit -q`
    - `pytest --cov=app --cov-report=term-missing`
    - If DB schema changed: run `alembic upgrade head`, `alembic downgrade -1`, `alembic upgrade head` strictly against `albion_db_test` (see `.agents/skills/db-migration/SKILL.md`).

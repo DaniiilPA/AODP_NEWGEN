@@ -18,11 +18,16 @@ def get_engine() -> AsyncEngine:
     """Return the singleton async SQLAlchemy engine, creating it lazily."""
     global _engine
     if _engine is None:
+        connect_args: dict[str, object] = {}
+        if settings.DB_STATEMENT_TIMEOUT_MS > 0:
+            connect_args["server_settings"] = {"statement_timeout": str(settings.DB_STATEMENT_TIMEOUT_MS)}
         _engine = create_async_engine(
             settings.DATABASE_URL,
             pool_pre_ping=True,
-            pool_size=10,
-            max_overflow=20,
+            pool_size=settings.DB_POOL_SIZE,
+            max_overflow=settings.DB_MAX_OVERFLOW,
+            pool_recycle=settings.DB_POOL_RECYCLE_SECONDS,
+            connect_args=connect_args,
         )
     return _engine
 

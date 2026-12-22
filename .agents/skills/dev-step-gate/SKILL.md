@@ -35,7 +35,7 @@ Run all applicable checks and confirm exit code `0`:
 ```powershell
 ruff check app tests; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ruff format --check app tests; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-mypy app/core app/schemas; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+mypy app; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 pytest tests/unit -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 pytest --cov=app --cov-report=term-missing; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ```

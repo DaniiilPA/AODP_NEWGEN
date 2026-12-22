@@ -1,7 +1,7 @@
 """CLI script to synchronize ``items`` and ``locations`` from ``ao-bin-dumps``.
 
 Usage (Windows PowerShell):
-    .\\.venv\\Scripts\\python.exe scripts/sync_catalog.py
+    .\\.venv\\Scripts\\python.exe -m scripts.sync_catalog
 """
 
 from __future__ import annotations

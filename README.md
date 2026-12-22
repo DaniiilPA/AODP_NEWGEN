@@ -38,7 +38,7 @@ $env:ALEMBIC_DATABASE_URL = "postgresql+asyncpg://postgres:postgrespassword@loca
 # 4. Проверки качества (Quality Gate)
 .\.venv\Scripts\ruff.exe check app tests scripts
 .\.venv\Scripts\ruff.exe format --check app tests scripts
-.\.venv\Scripts\mypy.exe app/core app/schemas
+.\.venv\Scripts\mypy.exe app
 .\.venv\Scripts\pytest.exe tests/unit -q
 .\.venv\Scripts\pytest.exe --cov=app --cov-report=term-missing
 ```
@@ -56,17 +56,18 @@ nano .env
 - `ENV=prod` *(отключает `/docs`, `/redoc`, `/openapi.json`)*
 - `ALBION_DOMAIN=market.yourdomain.com` *(A-запись должна указывать на IP VPS)*
 - `ALBION_SERVER=europe` *(или `west` / `east`)*
-- `INGEST_SECRET=<случайная строка 32+ символа>`
+- `POSTGRES_PASSWORD=<сильный пароль>` *(автоматически подставляется в `DATABASE_URL` в `docker-compose.yml`; значение `postgrespassword` запрещено в `ENV=prod`)*
+- `INGEST_SECRET=<случайная строка 32+ символа>` *(необязательна, если задан `INGEST_SECRETS`)*
 - `INGEST_SECRETS=daniil:<токен_1_32+>,friend:<токен_2_32+>` *(раздельные токены для 2 ПК; активность видна в `/status`)*
 - `TELEGRAM_BOT_TOKEN=<токен от @BotFather>`
 - `TELEGRAM_ALLOWED_CHAT_IDS=<chat_id_1>,<chat_id_2>` *(личные ID обоих игроков; узнать можно у `@userinfobot`)*
 
-### 2. Запуск стека, миграций и справочника предметов
+### 2. Запуск стека, авто-миграций и справочника предметов
 ```bash
 docker compose --profile prod up -d --build
-docker compose exec api alembic upgrade head
 docker compose exec api python -m scripts.sync_catalog
 ```
+*(Одноразовый init-контейнер `migrate` автоматически выполняет `alembic upgrade head` перед стартом `api` и воркеров.)*
 Проверка:
 - `curl https://market.yourdomain.com/health` → `{"status":"ok"}`
 - `curl -i https://market.yourdomain.com/api/v1/market/stats` → **`404`** (закрыто снаружи)
@@ -86,7 +87,8 @@ albiondata-client.exe -i "https://market.yourdomain.com/<токен_2>,http+pow:
 
 ## Команды Telegram-бота
 
-- **`/orders`** — меню управления: `[🔴 Перебитые (N)]` (сгруппированы по городам) + 5 королевских городов (+ Caerleon/BM). Можно выкинуть ненужный ордер (`❌ Не отслеживать`), вернуть в отслежку или добавить предмет в общий чёрный список (`🚫 Игнорить предмет`).
+- **`/orders`** — меню управления: `[🔴 Перебитые (N)]` (сгруппированы по городам) + 5 королевских городов (+ активные доп. локации). Можно изменить цену, выкинуть ненужный ордер (`❌ Не отслеживать`), вернуть в отслежку или добавить предмет в общий чёрный список (`🚫 Игнорить предмет`).
+- **`/ignored`** — просмотр и удаление предметов из общего чёрного списка.
 - **`/status`** — здоровье NATS/БД, ордеров за 5м/60м, последнее время пакета по каждому ПК из `INGEST_SECRETS`, счётчики отслеживаемых ордеров.
 - **`/book <предмет>`** — быстрый срез `best_buy / best_sell / spread` по королевским городам.
 - **`/watch <предмет>`** — резервное ручное добавление ордера.

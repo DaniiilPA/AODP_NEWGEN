@@ -6,6 +6,7 @@ import asyncio
 import logging
 import signal
 from contextlib import suppress
+from pathlib import Path
 
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -22,6 +23,7 @@ from app.schemas.events import (
     TrackedChangedEvent,
 )
 from app.services.order_watcher_service import OrderWatcherService
+from app.workers._health import DEFAULT_HEARTBEAT_PATH, touch_heartbeat
 
 logger = logging.getLogger("order_watcher")
 
@@ -34,9 +36,13 @@ class OrderWatcherWorker:
         *,
         session_factory: async_sessionmaker[AsyncSession],
         event_bus: EventBus,
+        cache_refresh_interval_seconds: float = 60.0,
+        heartbeat_path: Path = DEFAULT_HEARTBEAT_PATH,
     ) -> None:
         self._session_factory = session_factory
         self._event_bus = event_bus
+        self._cache_refresh_interval = cache_refresh_interval_seconds
+        self._heartbeat_path = heartbeat_path
         self._lock = asyncio.Lock()
         self._watcher = OrderWatcherService(event_bus)
 
@@ -80,6 +86,19 @@ class OrderWatcherWorker:
             logger.warning("Malformed TrackedChangedEvent (%d error(s)); reloading anyway.", exc.error_count())
         return await self.reload_cache()
 
+    async def _periodic_refresh_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self._cache_refresh_interval)
+            if stop_event.is_set():
+                break
+            try:
+                await self.reload_cache()
+                if self._event_bus.is_connected:
+                    touch_heartbeat(self._heartbeat_path)
+            except Exception:
+                logger.exception("Error during periodic order-watcher cache refresh.")
+
     async def run(self, stop_event: asyncio.Event) -> None:
         """Connect to local NATS, subscribe first (no missed events), warm cache, and wait."""
 
@@ -89,14 +108,20 @@ class OrderWatcherWorker:
         async def _on_changed(raw: bytes) -> None:
             await self.handle_tracked_changed_bytes(raw)
 
+        refresh_task: asyncio.Task[None] | None = None
         try:
             await self._event_bus.connect()
             # Subscribe BEFORE warming cache so changes occurring during load are not missed.
             await self._event_bus.subscribe(SUBJECT_ORDER_UPSERTED, _on_order)
             await self._event_bus.subscribe(SUBJECT_TRACKED_CHANGED, _on_changed)
             await self.reload_cache()
+            touch_heartbeat(self._heartbeat_path)
+            refresh_task = asyncio.create_task(self._periodic_refresh_loop(stop_event))
             await stop_event.wait()
         finally:
+            if refresh_task is not None:
+                refresh_task.cancel()
+                await asyncio.gather(refresh_task, return_exceptions=True)
             await self._event_bus.close()
 
 
@@ -107,10 +132,18 @@ async def _run_main() -> None:
         with suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
 
+    worker_ref: list[OrderWatcherWorker] = []
+
+    async def _on_reconnect() -> None:
+        if worker_ref:
+            await worker_ref[0].reload_cache()
+
     worker = OrderWatcherWorker(
         session_factory=get_session_factory(),
-        event_bus=NatsEventBus(settings.LOCAL_NATS_URL),
+        event_bus=NatsEventBus(settings.LOCAL_NATS_URL, on_reconnect=_on_reconnect),
+        heartbeat_path=Path("/tmp/healthy"),
     )
+    worker_ref.append(worker)
     try:
         await worker.run(stop_event)
     finally:

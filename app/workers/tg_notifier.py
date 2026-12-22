@@ -8,7 +8,9 @@ import signal
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -34,6 +36,7 @@ from app.schemas.events import (
     OutbidAlertEvent,
     TrackedResolvedEvent,
 )
+from app.workers._health import touch_heartbeat
 from app.workers.tg.handlers.alerts import build_alerts_router
 from app.workers.tg.handlers.market import build_market_router
 from app.workers.tg.handlers.orders import build_orders_router
@@ -43,6 +46,12 @@ from app.workers.tg.sender import ThrottledTelegramSender
 
 logger = logging.getLogger("tg_notifier")
 _MAX_PG_INT64 = 9_223_372_036_854_775_807
+
+
+@dataclass(slots=True)
+class _LockEntry:
+    lock: asyncio.Lock
+    refs: int = 0
 
 
 class TgNotifierService:
@@ -60,7 +69,7 @@ class TgNotifierService:
         self._sender = sender
         self._allowed_chat_ids = list(allowed_chat_ids)
         self._debounce_seconds = debounce_seconds
-        self._order_locks: dict[uuid.UUID, list[object]] = {}
+        self._order_locks: dict[uuid.UUID, _LockEntry] = {}
         self._pending_events: dict[uuid.UUID, bytes] = {}
         self._debounce_tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._inflight_tasks: set[asyncio.Task[None]] = set()
@@ -70,18 +79,15 @@ class TgNotifierService:
         """Reference-counted per-order lock preventing pop-while-held races and leaks."""
         entry = self._order_locks.get(tracked_order_id)
         if entry is None:
-            lock = asyncio.Lock()
-            entry = [lock, 0]
+            entry = _LockEntry(lock=asyncio.Lock())
             self._order_locks[tracked_order_id] = entry
-        lock = entry[0]  # type: ignore[assignment]
-        entry[1] = int(entry[1]) + 1  # type: ignore[arg-type]
+        entry.refs += 1
         try:
-            async with lock:
+            async with entry.lock:
                 yield
         finally:
-            remaining = int(entry[1]) - 1  # type: ignore[arg-type]
-            entry[1] = remaining
-            if remaining == 0 and self._order_locks.get(tracked_order_id) is entry:
+            entry.refs -= 1
+            if entry.refs == 0 and self._order_locks.get(tracked_order_id) is entry:
                 self._order_locks.pop(tracked_order_id, None)
 
     async def enqueue_outbid_event_bytes(self, raw: bytes) -> None:
@@ -362,13 +368,25 @@ async def _run_main() -> None:
     async def _on_resolved(raw: bytes) -> None:
         await notifier.handle_resolved_event_bytes(raw)
 
+    heartbeat_path = Path("/tmp/healthy")
+
+    async def _heartbeat_loop() -> None:
+        while not stop_event.is_set():
+            if event_bus.is_connected:
+                touch_heartbeat(heartbeat_path)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=30.0)
+
     polling_task: asyncio.Task[None] | None = None
     stop_task: asyncio.Task[bool] | None = None
+    hb_task: asyncio.Task[None] | None = None
     try:
         await event_bus.connect()
         await event_bus.subscribe(SUBJECT_ALERT_OUTBID, _on_outbid)
         await event_bus.subscribe(SUBJECT_TRACKED_RESOLVED, _on_resolved)
 
+        touch_heartbeat(heartbeat_path)
+        hb_task = asyncio.create_task(_heartbeat_loop())
         polling_task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
         stop_task = asyncio.create_task(stop_event.wait())
         done, _ = await asyncio.wait({polling_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -388,6 +406,9 @@ async def _run_main() -> None:
                 await stop_task
             polling_task.result()
     finally:
+        if hb_task is not None:
+            hb_task.cancel()
+            await asyncio.gather(hb_task, return_exceptions=True)
         await notifier.drain_pending()
         await event_bus.close()
         await bot.session.close()

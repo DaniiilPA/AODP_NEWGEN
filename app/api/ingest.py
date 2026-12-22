@@ -64,7 +64,7 @@ async def _read_bounded_json(request: Request, max_bytes: int) -> Any:
 
     try:
         return json.loads(b"".join(chunks).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
 
 

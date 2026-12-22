@@ -6,11 +6,14 @@ FastAPI, SQLAlchemy, NATS, or any upper application layer.
 
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AlbionServer = Literal["europe", "west", "east"]
 AppEnv = Literal["dev", "prod"]
+
+_PLACEHOLDER_INGEST_SECRET = "change-me-to-a-long-random-secret-at-least-32-chars"
+_DEFAULT_DB_PASSWORD = "postgrespassword"
 
 DEFAULT_AODP_NATS_PORTS: dict[AlbionServer, int] = {
     "west": 4222,
@@ -86,10 +89,18 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgrespassword@postgres:5432/albion_db"
     TEST_DATABASE_URL: str = "postgresql+asyncpg://postgres:postgrespassword@localhost:5433/albion_db_test"
+    DB_POOL_SIZE: int = Field(default=5, ge=1)
+    DB_MAX_OVERFLOW: int = Field(default=5, ge=0)
+    DB_POOL_RECYCLE_SECONDS: int = Field(default=1800, ge=60)
+    DB_STATEMENT_TIMEOUT_MS: int = Field(default=15000, ge=0)
+    PUBLISH_HISTORY_EVENTS: bool = False
 
-    INGEST_SECRET: str = Field(..., min_length=16)
+    INGEST_SECRET: str = ""
     INGEST_SECRETS: str = ""
     INGEST_MAX_BODY_BYTES: int = Field(default=5 * 1024 * 1024, gt=0)
+
+    _cached_ingest_secrets: dict[str, str] | None = PrivateAttr(default=None)
+    _cached_ingest_key: tuple[str, str] | None = PrivateAttr(default=None)
 
     ORDER_TTL_HOURS: int = Field(default=48, ge=1)
     COMPETITOR_FRESHNESS_MINUTES: int = Field(default=30, ge=1)
@@ -107,8 +118,25 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_multi_values(self) -> "Settings":
+        resolved_secrets: dict[str, str]
         if self.INGEST_SECRETS.strip():
-            _parse_ingest_secrets(self.INGEST_SECRETS)
+            resolved_secrets = _parse_ingest_secrets(self.INGEST_SECRETS)
+            if not resolved_secrets:
+                raise ValueError("INGEST_SECRETS must contain at least one valid token.")
+        else:
+            if len(self.INGEST_SECRET) < 16:
+                raise ValueError("INGEST_SECRET must be at least 16 characters when INGEST_SECRETS is not set.")
+            resolved_secrets = {"default": self.INGEST_SECRET}
+
+        if self.ENV == "prod":
+            for label, secret in resolved_secrets.items():
+                if secret == _PLACEHOLDER_INGEST_SECRET:
+                    raise ValueError(f"Placeholder INGEST_SECRET is forbidden in ENV=prod (label='{label}').")
+            if f":{_DEFAULT_DB_PASSWORD}@" in self.DATABASE_URL:
+                raise ValueError("Default DATABASE_URL password is forbidden in ENV=prod.")
+
+        self._cached_ingest_secrets = resolved_secrets
+        self._cached_ingest_key = (self.INGEST_SECRETS, self.INGEST_SECRET)
         if self.TELEGRAM_ALLOWED_CHAT_IDS.strip():
             _parse_chat_ids(self.TELEGRAM_ALLOWED_CHAT_IDS)
         return self
@@ -121,12 +149,15 @@ class Settings(BaseSettings):
         return f"nats://public:thenewalbiondata@nats.albion-online-data.com:{port}"
 
     def resolved_ingest_secrets(self) -> dict[str, str]:
-        """Return labeled ingest tokens from ``INGEST_SECRETS`` or fallback ``INGEST_SECRET``."""
-        if self.INGEST_SECRETS.strip():
-            parsed = _parse_ingest_secrets(self.INGEST_SECRETS)
-            if parsed:
-                return parsed
-        return {"default": self.INGEST_SECRET}
+        """Return cached labeled ingest tokens from ``INGEST_SECRETS`` or fallback ``INGEST_SECRET``."""
+        key = (self.INGEST_SECRETS, self.INGEST_SECRET)
+        if self._cached_ingest_secrets is None or self._cached_ingest_key != key:
+            if self.INGEST_SECRETS.strip():
+                self._cached_ingest_secrets = _parse_ingest_secrets(self.INGEST_SECRETS)
+            else:
+                self._cached_ingest_secrets = {"default": self.INGEST_SECRET}
+            self._cached_ingest_key = key
+        return dict(self._cached_ingest_secrets)
 
     def resolved_telegram_chat_ids(self) -> list[int]:
         """Return deduplicated allowed Telegram chat IDs preserving order."""

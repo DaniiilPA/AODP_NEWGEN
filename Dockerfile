@@ -15,7 +15,7 @@ COPY alembic.ini ./
 COPY scripts ./scripts
 
 RUN groupadd --system appuser && useradd --system --gid appuser --home /app appuser \
-    && chown -R appuser:appuser /app
+    && chmod -R a+rX /app
 
 USER appuser
 

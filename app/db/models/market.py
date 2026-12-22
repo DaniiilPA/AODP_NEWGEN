@@ -22,7 +22,7 @@ class MarketOrder(Base):
         CheckConstraint("unit_price > 0", name="ck_market_orders_unit_price"),
         CheckConstraint("amount > 0", name="ck_market_orders_amount"),
         CheckConstraint("source IN ('aodp_nats', 'my_client')", name="ck_market_orders_source"),
-        Index("ix_market_orders_book", "item_id", "location_id", "auction_type", "quality", "unit_price"),
+        Index("ix_market_orders_book", "item_id", "location_id", "auction_type", "unit_price", "quality"),
         Index("ix_market_orders_updated_at", "updated_at"),
         Index("ix_market_orders_expires_at", "expires_at"),
     )

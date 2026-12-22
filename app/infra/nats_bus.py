@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
@@ -11,6 +12,7 @@ from pydantic import BaseModel
 logger = logging.getLogger(__name__)
 
 EventHandler = Callable[[bytes], Awaitable[None]]
+ReconnectCallback = Callable[[], Awaitable[None]]
 
 
 class EventBus(Protocol):
@@ -51,9 +53,20 @@ class NullEventBus:
 class NatsEventBus:
     """``nats-py`` backed internal event bus for decoupled worker communication."""
 
-    def __init__(self, url: str, *, connect_timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        url: str,
+        *,
+        connect_timeout: float = 5.0,
+        connect_retries: int = 5,
+        retry_base_delay: float = 1.0,
+        on_reconnect: ReconnectCallback | None = None,
+    ) -> None:
         self._url = url
         self._connect_timeout = connect_timeout
+        self._connect_retries = connect_retries
+        self._retry_base_delay = retry_base_delay
+        self._on_reconnect = on_reconnect
         self._client: Any | None = None
 
     @property
@@ -62,19 +75,60 @@ class NatsEventBus:
         return bool(self._client is not None and self._client.is_connected)
 
     async def connect(self) -> None:
-        """Open connection to the local NATS server with automatic reconnect."""
+        """Open connection to the local NATS server with bounded retry and auto-reconnect."""
         import nats
 
         if self._client is not None and self._client.is_connected:
             return
-        self._client = await nats.connect(
-            servers=[self._url],
-            connect_timeout=self._connect_timeout,
-            allow_reconnect=True,
-            max_reconnect_attempts=-1,
-            reconnect_time_wait=2,
-        )
-        logger.info("Connected to internal NATS event bus.")
+
+        async def _on_error(exc: Exception) -> None:
+            logger.warning("Internal NATS error: %s", exc)
+
+        async def _on_disconnect() -> None:
+            logger.warning("Disconnected from internal NATS event bus.")
+
+        async def _on_closed() -> None:
+            logger.warning("Internal NATS connection closed.")
+
+        async def _on_reconnect() -> None:
+            logger.info("Reconnected to internal NATS event bus.")
+            if self._on_reconnect is not None:
+                try:
+                    await self._on_reconnect()
+                except Exception:
+                    logger.exception("Error inside internal NATS on_reconnect callback.")
+
+        last_exc: Exception | None = None
+        for attempt in range(self._connect_retries + 1):
+            try:
+                self._client = await nats.connect(
+                    servers=[self._url],
+                    connect_timeout=self._connect_timeout,
+                    allow_reconnect=True,
+                    max_reconnect_attempts=-1,
+                    reconnect_time_wait=2,
+                    error_cb=_on_error,
+                    disconnected_cb=_on_disconnect,
+                    reconnected_cb=_on_reconnect,
+                    closed_cb=_on_closed,
+                )
+                logger.info("Connected to internal NATS event bus.")
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= self._connect_retries:
+                    break
+                delay = min(self._retry_base_delay * (2**attempt), 10.0)
+                logger.warning(
+                    "Internal NATS connect attempt %d/%d failed (%s); retrying in %.1fs.",
+                    attempt + 1,
+                    self._connect_retries + 1,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
 
     async def close(self) -> None:
         """Drain and close the internal NATS connection cleanly."""

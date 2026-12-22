@@ -37,9 +37,13 @@ def create_app(*, event_bus: EventBus | None = None, env: str | None = None) -> 
                 await candidate.connect()
                 bus = candidate
             except Exception as exc:
+                if is_prod:
+                    logger.error("Failed to connect to local NATS in ENV=prod (%s); aborting startup.", exc)
+                    raise
                 logger.warning("Failed to connect to local NATS at startup (%s); falling back to NullEventBus.", exc)
                 bus = NullEventBus()
         app.state.event_bus = bus
+        app.state.env = runtime_env
         try:
             yield
         finally:

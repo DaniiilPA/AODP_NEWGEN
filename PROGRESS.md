@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. Этапы 0–5 завершены; по итогам 3-стороннего аудита перед деплоем на VPS добавлены этапы харденинга **5.1 → 5.2 → 5.3** (после них — **Этап 6**, мини-форк `albiondata-client` на Go).
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. Этапы 0–5.3 завершены (полный харденинг перед VPS пройден, `mypy app` 0 ошибок, `133 passed`). Следующий шаг — **Этап 6** (отдельный мини-форк `albiondata-client` на Go под `POST /<token>/myorders.ingest`).
 
 ---
 
@@ -165,28 +165,28 @@
 
 ---
 
-### Этап 5.3 — Production Hardening под VPS (2GB RAM / 20GB SSD), NATS/БД и Quality Gate
-- [ ] **Старт, NATS-устойчивость и healthchecks:**
-  - Healthcheck на `nats` в `docker-compose.yml` (`:8222/healthz` / рабочий probe) + `condition: service_healthy` для зависимых сервисов.
+### Этап 5.3 — Production Hardening под VPS (2GB RAM / 20GB SSD), NATS/БД и Quality Gate — Готово ✅
+- [x] **Старт, NATS-устойчивость и healthchecks:**
+  - Healthcheck на `nats` в `docker-compose.yml` (`:8222/healthz` через `wget`) + `condition: service_healthy` для зависимых сервисов.
   - Retry с exponential backoff в `NatsEventBus.connect()` и `AodpNatsClient.connect_and_subscribe()`; в `app/main.py` при `ENV=prod` fail-fast вместо тихой деградации в `NullEventBus()`; проверка NATS в `/health/ready` (`503` в `prod` если NATS не подключён).
-  - `error_cb` / `disconnected_cb` / `reconnected_cb` в `NatsEventBus` и `AodpNatsClient`; периодический `reload_cache()` (раз в 60с + при реконнекте NATS) в `OrderWatcherWorker`.
-  - В `NatsIngestorWorker`: батчинг `handle_history`, конфигурируемая/отключённая по умолчанию публикация `albion.history.upserted` (нет подписчиков), ограниченный re-queue при временной ошибке БД в `_persist_order_batch`, проверка `stop_event.is_set()` в `_periodic_flush_loop`, `try/except` на финальный flush перед `event_bus.close()`.
-  - Docker `HEALTHCHECK` для `api` (`/health/ready`) и воркеров (`ingestor`, `watcher`, `notifier` через heartbeat-файл `/tmp/healthy`).
-- [ ] **PostgreSQL, пулы, диск и производительность на 2GB VPS:**
+  - `error_cb` / `disconnected_cb` / `reconnected_cb` / `closed_cb` в `NatsEventBus` и `AodpNatsClient`; периодический `reload_cache()` (раз в 60с + при реконнекте NATS) в `OrderWatcherWorker`; защита от `RecursionError` в `aodp_nats_client.py`.
+  - В `NatsIngestorWorker`: батчинг `handle_history`, конфигурируемая/отключённая по умолчанию публикация `albion.history.upserted` (`PUBLISH_HISTORY_EVENTS=false`), ограниченный re-queue при временной ошибке БД в `_persist_order_batch`, проверка `stop_event.is_set()` в `_periodic_flush_loop`, `try/except` на финальный flush перед `event_bus.close()`.
+  - Docker `HEALTHCHECK` для `api` (`/health/ready`) и воркеров (`ingestor`, `watcher`, `notifier` через heartbeat-файл `/tmp/healthy` и `app/workers/_health.py`).
+- [x] **PostgreSQL, пулы, диск и производительность на 2GB VPS:**
   - Настраиваемые `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `pool_recycle=1800`, `statement_timeout` в `app/core/config.py` и `app/db/session.py` (в `docker-compose.yml`: суммарно `<= 20` соединений вместо 120).
-  - Тюнинг PostgreSQL в `docker-compose.yml` (`shared_buffers=256MB`, `effective_cache_size=768MB`, `work_mem=8MB`, `maintenance_work_mem=64MB`, `max_connections=50`), `mem_limit` для всех сервисов, общий `image: albion-market:latest`, единая подстановка `POSTGRES_PASSWORD` в `DATABASE_URL`.
+  - Тюнинг PostgreSQL в `docker-compose.yml` (`shared_buffers=256MB`, `effective_cache_size=768MB`, `work_mem=8MB`, `maintenance_work_mem=64MB`, `max_connections=50`), `mem_limit` для всех сервисов, общий `image: albion-market:latest`, единая подстановка `POSTGRES_PASSWORD` в `DATABASE_URL` (`DATABASE_URL` закомментирован в `.env.example`).
   - Одноразовый init-сервис `migrate` (`alembic upgrade head`, `restart: "no"`) с `condition: service_completed_successfully` в `docker-compose.yml` + обновление `README.md`.
-  - Быстрый `get_stats()` / `/status` без `COUNT(*)` по `market_histories` и без seq-scan по `market_orders` (`pg_class.reltuples` + индексный `MAX(updated_at)`).
-  - Батчевые и индексные TTL-удаления: `cleanup_stale_orders` чанками по `ORDER BY order_id LIMIT 5000`; `cleanup_stale_histories` разбить по `timescale` без `NOT IN` + `OR` чанками; первый запуск daily cleanup через 60с после старта + далее каждые 6ч (вместо ожидания 24ч).
-  - Миграция Alembic (проверить `upgrade -> downgrade -1 -> upgrade` на `albion_db_test`): перестановка индекса `ix_market_orders_book` на `(item_id, location_id, auction_type, unit_price, quality)` + `fillfactor=80` и более частый `autovacuum` для `market_orders`.
-- [ ] **Безопасность периметра, контейнеры и синхронизация доков:**
-  - `Caddyfile`: log-фильтр редакции `request>uri` / `request>orig_uri` (чтобы `INGEST_SECRET` не утекал при `502`/`504`) + `request_body { max_size 5MB }`.
-  - `app/core/config.py`: сделать `INGEST_SECRET` необязательным если задан `INGEST_SECRETS`; запрет плейсхолдеров (`change-me-...`, `postgrespassword`) при `ENV=prod`; кэширование `resolved_ingest_secrets()`; в `app/api/ingest.py` ловить `RecursionError` в `_read_bounded_json`.
-  - `Dockerfile` (права `/app` read-only для `appuser`), `.dockerignore` (`*.log`), пин версий в `requirements.txt`, исправить docstring в `scripts/sync_catalog.py`.
-  - Синхронизировать `ARCHITECTURE.md` (`client_heartbeats`, `tg_chat_settings`), `app/core/math_engine/__init__.py` и `README.md` (`POSTGRES_PASSWORD`, `migrate`, `/ignored`).
-- [ ] **Расширение Quality Gate и приёмка:**
-  - Расширить `mypy` на весь `app/` (`mypy app` — 0 ошибок) и обновить команду в `GEMINI.md` / `.agents/skills/dev-step-gate/SKILL.md`.
-  - Реальный NATS smoke-тест (`tests/integration/test_nats_smoke.py`) + регрессии `tests/integration/test_stage53_regressions.py`, полный Quality Gate + обратимость Alembic + `code-reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
+  - Быстрый `get_stats()` и `get_fast_status_stats()` (`/status`) без `COUNT(*)` по `market_histories` и без seq-scan по `market_orders` (`pg_class.reltuples` + индексный `MAX(updated_at)`).
+  - Батчевые и индексные TTL-удаления: `cleanup_stale_orders` чанками по `ORDER BY order_id LIMIT 5000`; `cleanup_stale_histories` разбит по `timescale IN (0, 2)`, `timescale = 1`, `timescale > 2` (через `ctid` + `ix_market_histories_ttl`); первый запуск daily cleanup через 60с после старта + далее каждые 6ч (вместо ожидания 24ч).
+  - Миграция Alembic `1e765739a654` (обратимость `upgrade -> downgrade -1 -> upgrade` проверена на `albion_db_test`): перестановка индекса `ix_market_orders_book` на `(item_id, location_id, auction_type, unit_price, quality)` + `fillfactor=80` и более частый `autovacuum` для `market_orders`.
+- [x] **Безопасность периметра, контейнеры и синхронизация доков:**
+  - `Caddyfile`: log-фильтр редакции `request>uri` / `request>orig_uri` (чтобы `INGEST_SECRET` не утекал при `502`/`504`) + `request_body { max_size 5MiB }`.
+  - `app/core/config.py`: `INGEST_SECRET` необязателен если задан `INGEST_SECRETS`; запрет плейсхолдеров (`change-me-...`, `postgrespassword`) при `ENV=prod`; кэширование `resolved_ingest_secrets()` с инвалидацией по ключу; в `app/api/ingest.py` ловим `RecursionError` в `_read_bounded_json`.
+  - `Dockerfile` (права `/app` read-only для `appuser`), `.dockerignore` (`*.log`), пин версий в `requirements.txt`, исправлен docstring в `scripts/sync_catalog.py`.
+  - Синхронизированы `ARCHITECTURE.md` (`client_heartbeats`, `tg_chat_settings`), `app/core/math_engine/__init__.py` и `README.md` (`POSTGRES_PASSWORD`, `migrate`, `/ignored`).
+- [x] **Расширение Quality Gate и приёмка:**
+  - `mypy app` — **0 ошибок во всех 55 файлах `app/`**; обновлены команды в `GEMINI.md` и `.agents/skills/dev-step-gate/SKILL.md`.
+  - Реальный NATS smoke-тест (`tests/integration/test_nats_smoke.py`) + регрессии `tests/integration/test_stage53_regressions.py` (`133 passed`, **80%** покрытие `app/`), обратимость Alembic + `Stage 5.3 Code Reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
 
 ---
 
