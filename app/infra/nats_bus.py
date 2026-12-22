@@ -16,6 +16,9 @@ EventHandler = Callable[[bytes], Awaitable[None]]
 class EventBus(Protocol):
     """Protocol implemented by ``NatsEventBus``, ``NullEventBus``, and test fakes."""
 
+    @property
+    def is_connected(self) -> bool: ...
+
     async def connect(self) -> None: ...
 
     async def close(self) -> None: ...
@@ -27,6 +30,10 @@ class EventBus(Protocol):
 
 class NullEventBus:
     """No-op event bus used when internal NATS is not configured."""
+
+    @property
+    def is_connected(self) -> bool:
+        return False
 
     async def connect(self) -> None:
         return None
@@ -48,6 +55,11 @@ class NatsEventBus:
         self._url = url
         self._connect_timeout = connect_timeout
         self._client: Any | None = None
+
+    @property
+    def is_connected(self) -> bool:
+        """Return ``True`` while the underlying NATS client is connected."""
+        return bool(self._client is not None and self._client.is_connected)
 
     async def connect(self) -> None:
         """Open connection to the local NATS server with automatic reconnect."""

@@ -29,5 +29,18 @@ class OrderItemCB(CallbackData, prefix="oi"):
 class WatchCB(CallbackData, prefix="wt"):
     """Selection steps inside the manual ``/watch`` fallback command."""
 
-    step: str  # "item" | "loc" | "side"
+    step: str  # "item" | "loc" | "side" | "qual"
     val: str
+
+
+class IgnoredCB(CallbackData, prefix="ig"):
+    """Remove action inside the ``/ignored`` blacklist manager."""
+
+    action: str  # "rm"
+    idx: int
+
+
+class BookCB(CallbackData, prefix="bk"):
+    """Item selection callback when ``/book`` matches multiple catalog items."""
+
+    idx: int

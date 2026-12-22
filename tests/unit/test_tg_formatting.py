@@ -79,10 +79,33 @@ def test_format_outbid_card_first_vs_repeat_and_html_escape() -> None:
 
 
 def test_clamp_message_avoids_broken_html_tags() -> None:
-    raw = "<b>hello</b> " + ("item <tag>data</tag> " * 300)
+    raw = "<b>hello <code>" + ("abcdefg " * 60) + "</code></b>"
     clamped = clamp_message(raw, max_len=200)
     assert len(clamped) <= 200
     assert "<i>…(обрезано)</i>" in clamped
+    assert clamped.count("<b>") == clamped.count("</b>")
+    assert clamped.count("<code>") == clamped.count("</code>")
+
+    # Verify competitor quality tag & age appear when applicable.
+    now = datetime(2026, 12, 22, 2, 0, tzinfo=UTC)
+    card = format_outbid_card(
+        item_id="T6_SWORD",
+        item_label="T6_SWORD",
+        location_name="Martlock",
+        auction_type="offer",
+        quality=2,
+        character_name=None,
+        my_price=1000,
+        outbid_count=1,
+        total_competitors_count=1,
+        total_competitors_amount=1,
+        competitors=[
+            FormattedCompetitor(unit_price=999, amount=1, diff=1, quality=4, updated_at=now - timedelta(minutes=5))
+        ],
+        source="aodp_nats",
+        now=now,
+    )
+    assert "[Q4]" in card and "5м назад" in card
 
 
 def test_resolved_fallback_and_auxiliary_cards() -> None:
@@ -150,10 +173,24 @@ def test_resolved_fallback_and_auxiliary_cards() -> None:
         ],
         is_paused=True,
         now=now,
+        orders_5m_by_source={"aodp_nats": 8, "my_client": 2},
+        orders_60m_by_source={"aodp_nats": 40, "my_client": 10},
+        nats_connected=True,
     )
     assert (
-        "НА ПАУЗЕ" in status_text and "daniil" in status_text and "3м назад" in status_text and "6 200" in status_text
+        "НА ПАУЗЕ" in status_text
+        and "daniil" in status_text
+        and "3м назад" in status_text
+        and "6 200" in status_text
+        and "Подключён" in status_text
+        and "AODP NATS: 8/40" in status_text
     )
+
+    from app.core.tg_formatting import format_ignored_list
+
+    assert "пуст" in format_ignored_list([])
+    ig_text = format_ignored_list([("Руна (T4_RUNE)", "Martlock", "T4_RUNE"), ("Душа", "", "T5_SOUL")])
+    assert "Martlock" in ig_text and "Все города" in ig_text
 
 
 def test_outbid_keyboard_has_no_mute_button_and_compact_callbacks() -> None:

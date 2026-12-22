@@ -261,8 +261,9 @@ class TrackedOrderService:
         payload: IgnoredItemCreate,
         *,
         now: datetime | None = None,
-    ) -> IgnoredItemResponse:
-        """Add an item (or item+location) to ``ignored_items``."""
+    ) -> tuple[IgnoredItemResponse, list[TrackedResolvedEvent]]:
+        """Add an item (or item+location) to ``ignored_items`` and cascade-ignore matching active orders."""
+        ts = now or datetime.now(UTC)
         item_id = payload.item_id.strip()
         loc = ""
         if payload.location_id.strip():
@@ -270,8 +271,9 @@ class TrackedOrderService:
             if norm_loc is None:
                 raise ValidationError("Invalid location_id")
             loc = norm_loc
-        row = await self._repo.add_ignored_item(item_id=item_id, location_id=loc, now=now or datetime.now(UTC))
-        return IgnoredItemResponse.model_validate(row)
+        row = await self._repo.add_ignored_item(item_id=item_id, location_id=loc, now=ts)
+        resolved_events = await self._repo.ignore_orders_for_item(item_id=item_id, location_id=loc, now=ts)
+        return IgnoredItemResponse.model_validate(row), resolved_events
 
     async def remove_ignored_item(self, *, item_id: str, location_id: str = "") -> None:
         """Remove an item (or item+location) from ``ignored_items``."""

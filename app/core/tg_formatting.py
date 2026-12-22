@@ -11,6 +11,7 @@ import html
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from html.parser import HTMLParser
 
 MAX_TG_MESSAGE_LEN = 4000
 
@@ -47,6 +48,7 @@ class FormattedCompetitor:
     amount: int
     diff: int
     quality: int
+    updated_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,19 +112,81 @@ def resolve_item_label(item_id: str, name_ru: str | None = None, name_en: str | 
     return item_id
 
 
+_ALLOWED_HTML_TAGS = frozenset({"b", "i", "code", "u", "s", "a", "pre"})
+
+
+class _OpenTagTracker(HTMLParser):
+    """Track unclosed Telegram HTML tags in truncated markup."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if lower in _ALLOWED_HTML_TAGS:
+            self.stack.append(lower)
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower in self.stack:
+            for idx in range(len(self.stack) - 1, -1, -1):
+                if self.stack[idx] == lower:
+                    del self.stack[idx:]
+                    break
+
+
+def _closing_tags_for(fragment: str) -> str:
+    tracker = _OpenTagTracker()
+    tracker.feed(fragment)
+    tracker.close()
+    return "".join(f"</{tag}>" for tag in reversed(tracker.stack))
+
+
+def _trim_incomplete_markup(fragment: str) -> str:
+    """Drop any truncated HTML tag or HTML entity at the end of ``fragment``."""
+    last_lt = fragment.rfind("<")
+    last_gt = fragment.rfind(">")
+    if last_lt > last_gt:
+        fragment = fragment[:last_lt]
+    last_amp = fragment.rfind("&")
+    last_semi = fragment.rfind(";")
+    if last_amp > last_semi and len(fragment) - last_amp <= 10:
+        fragment = fragment[:last_amp]
+    return fragment.rstrip()
+
+
 def clamp_message(text: str, *, max_len: int = MAX_TG_MESSAGE_LEN) -> str:
-    """Ensure rendered HTML stays safely under Telegram's 4096-character limit."""
+    """Ensure rendered HTML stays valid and safely under Telegram's 4096-character limit."""
     if len(text) <= max_len:
         return text
     suffix = "\n<i>…(обрезано)</i>"
-    cutoff = max(0, max_len - len(suffix))
-    truncated = text[:cutoff]
-    # Avoid cutting inside an incomplete HTML tag or entity.
-    last_lt = truncated.rfind("<")
-    last_gt = truncated.rfind(">")
-    if last_lt > last_gt:
-        truncated = truncated[:last_lt]
-    return f"{truncated.rstrip()}{suffix}"
+    budget = max(0, max_len - len(suffix))
+    truncated = text[:budget]
+
+    # Prefer cutting cleanly at a newline boundary when we keep at least half the budget.
+    last_nl = truncated.rfind("\n")
+    if last_nl >= budget // 2:
+        truncated = truncated[:last_nl]
+
+    truncated = _trim_incomplete_markup(truncated)
+    closing = _closing_tags_for(truncated)
+    while closing and len(truncated) + len(closing) + len(suffix) > max_len:
+        overflow = len(truncated) + len(closing) + len(suffix) - max_len
+        truncated = _trim_incomplete_markup(truncated[: max(0, len(truncated) - overflow - 1)])
+        closing = _closing_tags_for(truncated)
+    return f"{truncated}{closing}{suffix}"
+
+
+def _fmt_age(ts: datetime | None, now: datetime) -> str:
+    if ts is None:
+        return "—"
+    secs = max(0, int((now - ts).total_seconds()))
+    if secs < 60:
+        return f"{secs}с назад"
+    if secs < 3600:
+        return f"{secs // 60}м назад"
+    return f"{secs // 3600}ч назад"
 
 
 def _fmt_source(source: str) -> str:
@@ -143,6 +207,7 @@ def format_outbid_card(
     total_competitors_amount: int,
     competitors: Sequence[FormattedCompetitor],
     source: str,
+    now: datetime | None = None,
 ) -> str:
     """Render an HTML Telegram alert card for an initial or repeat outbid."""
     side_label = "BUY" if auction_type == "request" else "SELL"
@@ -169,9 +234,13 @@ def format_outbid_card(
     lines.append(count_header)
 
     for comp in competitors[:5]:
+        q_tag = f" [Q{comp.quality}]" if comp.quality != quality else ""
+        age_tag = ""
+        if now is not None and comp.updated_at is not None and (now - comp.updated_at).total_seconds() >= 120:
+            age_tag = f" ({_fmt_age(comp.updated_at, now)})"
         lines.append(
             f"• <code>{format_silver(comp.unit_price)}</code> ({diff_sign}{format_silver(comp.diff)}) "
-            f"— {format_silver(comp.amount)} шт."
+            f"— {format_silver(comp.amount)} шт.{q_tag}{age_tag}"
         )
     remaining = total_competitors_count - min(len(competitors), 5)
     if remaining > 0:
@@ -269,6 +338,19 @@ def format_orderbook_card(*, item_label: str, rows: Sequence[FormattedBookRow]) 
     return clamp_message("\n".join(lines))
 
 
+def format_ignored_list(items: Sequence[tuple[str, str, str]]) -> str:
+    """Render ``/ignored`` blacklist summary from ``(item_label, location_name, item_id)`` rows."""
+    lines = ["<b>🚫 Чёрный список предметов (/ignored)</b>"]
+    if not items:
+        lines.append("\nЧёрный список пуст.")
+        return "\n".join(lines)
+    lines.append("")
+    for item_label, location_name, _item_id in items:
+        scope = location_name if location_name else "Все города"
+        lines.append(f"• <code>{html.escape(item_label)}</code> — {html.escape(scope)}")
+    return clamp_message("\n".join(lines))
+
+
 def format_status_card(
     *,
     active_orders: int,
@@ -281,42 +363,54 @@ def format_status_card(
     heartbeats: Sequence[FormattedHeartbeat],
     is_paused: bool,
     now: datetime,
+    orders_5m_by_source: dict[str, int] | None = None,
+    orders_60m_by_source: dict[str, int] | None = None,
+    nats_connected: bool | None = None,
 ) -> str:
     """Render system health and client heartbeat summary for ``/status``."""
-
-    def _age(ts: datetime | None) -> str:
-        if ts is None:
-            return "—"
-        secs = max(0, int((now - ts).total_seconds()))
-        if secs < 60:
-            return f"{secs}с назад"
-        if secs < 3600:
-            return f"{secs // 60}м назад"
-        return f"{secs // 3600}ч назад"
-
     pause_label = "🔕 НА ПАУЗЕ (только этот чат)" if is_paused else "🔔 Активны"
     lines = [
         "<b>⚙️ Статус Albion Market Platform</b>",
         f"Уведомления: {pause_label}",
-        "",
-        "<b>Рынок (PostgreSQL):</b>",
-        f"• Активных ордеров: <code>{format_silver(active_orders)}</code> (всего {format_silver(total_orders)})",
-        f"• Обновлено за 5м / 60м: <code>{format_silver(orders_5m)}</code> / <code>{format_silver(orders_60m)}</code>",
-        f"• Последний ордер: {_age(latest_order_updated_at)}",
-        f"• Золото: <code>{format_silver(latest_gold_price)}</code>" if latest_gold_price else "• Золото: —",
-        "",
-        "<b>Отслеживаемые ордера:</b>",
-        f"• 🟢 Active: {tracked_counts.get('active', 0)} · 🔴 Outbid: {tracked_counts.get('outbid', 0)} "
-        f"· 🚫 Ignored: {tracked_counts.get('ignored', 0)}",
-        "",
-        "<b>Клиенты (-i):</b>",
     ]
+    if nats_connected is not None:
+        nats_label = "🟢 Подключён" if nats_connected else "🔴 Отключён"
+        lines.append(f"Локальный NATS: {nats_label}")
+    lines.extend(
+        [
+            "",
+            "<b>Рынок (PostgreSQL):</b>",
+            f"• Активных ордеров: <code>{format_silver(active_orders)}</code> (всего {format_silver(total_orders)})",
+            f"• Обновлено за 5м / 60м: <code>{format_silver(orders_5m)}</code> / <code>{format_silver(orders_60m)}</code>",
+        ]
+    )
+    if orders_5m_by_source is not None and orders_60m_by_source is not None:
+        nats_5m = orders_5m_by_source.get("aodp_nats", 0)
+        nats_60m = orders_60m_by_source.get("aodp_nats", 0)
+        cli_5m = orders_5m_by_source.get("my_client", 0)
+        cli_60m = orders_60m_by_source.get("my_client", 0)
+        lines.append(
+            f"  └ AODP NATS: {format_silver(nats_5m)}/{format_silver(nats_60m)} · "
+            f"Мой клиент: {format_silver(cli_5m)}/{format_silver(cli_60m)}"
+        )
+    lines.extend(
+        [
+            f"• Последний ордер: {_fmt_age(latest_order_updated_at, now)}",
+            f"• Золото: <code>{format_silver(latest_gold_price)}</code>" if latest_gold_price else "• Золото: —",
+            "",
+            "<b>Отслеживаемые ордера:</b>",
+            f"• 🟢 Active: {tracked_counts.get('active', 0)} · 🔴 Outbid: {tracked_counts.get('outbid', 0)} "
+            f"· 🚫 Ignored: {tracked_counts.get('ignored', 0)}",
+            "",
+            "<b>Клиенты (-i):</b>",
+        ]
+    )
     if not heartbeats:
         lines.append("• Пока нет запросов")
     else:
         for hb in heartbeats:
             lines.append(
-                f"• <b>{html.escape(hb.client_label)}</b>: {_age(hb.last_seen_at)} "
+                f"• <b>{html.escape(hb.client_label)}</b>: {_fmt_age(hb.last_seen_at, now)} "
                 f"(<code>{html.escape(hb.last_endpoint)}</code>, {format_silver(hb.total_requests)} запр.)"
             )
     return clamp_message("\n".join(lines))

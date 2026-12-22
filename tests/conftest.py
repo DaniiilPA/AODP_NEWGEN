@@ -32,6 +32,10 @@ class FakeEventBus:
         self.published: list[tuple[str, BaseModel]] = []
         self._handlers: dict[str, list[Callable[[bytes], Awaitable[None]]]] = {}
 
+    @property
+    def is_connected(self) -> bool:
+        return True
+
     async def connect(self) -> None:
         return None
 

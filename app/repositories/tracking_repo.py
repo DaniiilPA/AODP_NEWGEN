@@ -67,6 +67,16 @@ class TrackingRepository:
         stmt = select(TrackedOrder).where(TrackedOrder.status.in_(("active", "outbid")))
         return list((await self._session.execute(stmt)).scalars().all())
 
+    async def list_active_location_ids(self) -> list[str]:
+        """Return distinct ``location_id`` values across non-``done`` tracked orders."""
+        stmt = (
+            select(TrackedOrder.location_id)
+            .where(TrackedOrder.status != "done")
+            .distinct()
+            .order_by(TrackedOrder.location_id.asc())
+        )
+        return [str(loc) for loc in (await self._session.execute(stmt)).scalars().all()]
+
     async def list_all_own_order_ids(
         self,
         *,
@@ -95,6 +105,13 @@ class TrackingRepository:
     async def get_by_id(self, tracked_id: uuid.UUID) -> TrackedOrder | None:
         """Fetch a single tracked order by UUID primary key."""
         return await self._session.get(TrackedOrder, tracked_id)
+
+    async def get_by_id_for_update(self, tracked_id: uuid.UUID) -> TrackedOrder | None:
+        """Fetch a tracked order with a row-level ``FOR UPDATE`` lock for atomic concurrent clicks."""
+        result = await self._session.execute(
+            select(TrackedOrder).where(TrackedOrder.id == tracked_id).with_for_update()
+        )
+        return result.scalar_one_or_none()
 
     async def get_by_my_order_id(self, my_order_id: int) -> TrackedOrder | None:
         """Fetch a tracked order by its known Albion ``my_order_id``."""
@@ -561,6 +578,50 @@ class TrackingRepository:
         stmt = select(IgnoredItem).order_by(IgnoredItem.item_id.asc(), IgnoredItem.location_id.asc())
         return list((await self._session.execute(stmt)).scalars().all())
 
+    async def ignore_orders_for_item(
+        self,
+        *,
+        item_id: str,
+        location_id: str,
+        now: datetime,
+    ) -> list[TrackedResolvedEvent]:
+        """Transition all matching ``active``/``outbid`` orders to ``ignored`` and return resolved events."""
+        filters = [
+            TrackedOrder.item_id == item_id,
+            TrackedOrder.status.in_(("active", "outbid")),
+        ]
+        if location_id:
+            filters.append(TrackedOrder.location_id == location_id)
+        stmt = (
+            update(TrackedOrder)
+            .where(*filters)
+            .values(
+                status="ignored",
+                outbid_count=0,
+                last_notified_price=None,
+                last_notified_at=None,
+                updated_at=now,
+            )
+            .returning(TrackedOrder.id)
+        )
+        ignored_ids = list((await self._session.execute(stmt)).scalars().all())
+        if ignored_ids:
+            for start in range(0, len(ignored_ids), _CHUNK_SIZE):
+                chunk = ignored_ids[start : start + _CHUNK_SIZE]
+                await self._session.execute(
+                    delete(TrackedOrderCompetitor).where(TrackedOrderCompetitor.tracked_order_id.in_(chunk))
+                )
+        await self._session.flush()
+        return [
+            TrackedResolvedEvent(
+                tracked_order_id=tid,
+                reason="ignored",
+                new_price=None,
+                resolved_at=now,
+            )
+            for tid in ignored_ids
+        ]
+
     async def add_ignored_item(self, *, item_id: str, location_id: str, now: datetime) -> IgnoredItem:
         """Idempotently add an item (or item+location) to ``ignored_items``."""
         stmt = pg_insert(IgnoredItem).values(item_id=item_id, location_id=location_id, created_at=now)
@@ -630,6 +691,16 @@ class TrackingRepository:
     async def delete_alerts_for_order(self, tracked_id: uuid.UUID) -> None:
         """Remove all stored Telegram alert message references for a tracked order."""
         await self._session.execute(delete(TrackedOrderAlert).where(TrackedOrderAlert.tracked_order_id == tracked_id))
+        await self._session.flush()
+
+    async def delete_alert_for_chat(self, *, tracked_id: uuid.UUID, chat_id: int) -> None:
+        """Remove a single chat's stored Telegram alert reference after successful close."""
+        await self._session.execute(
+            delete(TrackedOrderAlert).where(
+                TrackedOrderAlert.tracked_order_id == tracked_id,
+                TrackedOrderAlert.chat_id == chat_id,
+            )
+        )
         await self._session.flush()
 
     # --- Client heartbeats ---

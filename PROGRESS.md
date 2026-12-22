@@ -141,27 +141,27 @@
 
 ---
 
-### Этап 5.2 — Надёжность Telegram-бота, UX команды и защита от штормов
-- [ ] **Гонки, локи, дебаунс и жизненный цикл `TgNotifierService` (`app/workers/tg_notifier.py`):**
+### Этап 5.2 — Надёжность Telegram-бота, UX команды и защита от штормов — Готово ✅
+- [x] **Гонки, локи, дебаунс и жизненный цикл `TgNotifierService` (`app/workers/tg_notifier.py`):**
   - Строгая проверка `order_row.status == "outbid" and order_row.my_price == event.my_price` (защита от ghost-карточек при переупорядочивании NATS).
   - Refcounted `@asynccontextmanager` для `_order_locks` (без гонки pop-while-held и утечки памяти).
   - Обработка `IntegrityError` вокруг `upsert_alert` (удаление отправленного сообщения при удалении ордера) и поштучное удаление из `tracked_order_alerts` по `(tracked_order_id, chat_id)` только при успешном `delete_or_close`.
   - Для чата на `/pause` с **уже существующей** карточкой выполнять тихий `edit_html` (в Telegram редактирование не шлёт пуш), чтобы карточка и кнопка `+1` не устаревали.
-  - Дебаунс/коалесинг пачки событий `albion.alert.outbid` по `tracked_order_id` (~300–400 мс), чтобы один скан страницы рынка не вызывал шторм из N `edit_message` и Telegram `429`.
+  - Дебаунс/коалесинг пачки событий `albion.alert.outbid` по `tracked_order_id` (~350 мс) с безопасным отделением in-flight задач в `_inflight_tasks` и `drain_pending()`.
   - Корректный старт/shutdown: `connect`/`subscribe` внутри `try...finally`, на `SIGTERM` сначала `dp.stop_polling()` затем ожидание/отмена `polling_task`, фатальную ошибку `polling_task` пробрасывать наверх (ненулевой exit code).
-- [ ] **Надёжность `ThrottledTelegramSender` и безопасное HTML-форматирование:**
-  - В `app/workers/tg/sender.py`: освобождать `_lock` сразу после `_pace()` (не держать лок на время HTTP-вызова и `RetryAfter` sleep / per-chat pacing), добавить короткий exponential backoff ретрай на `TelegramNetworkError` / `TelegramServerError` / `TimeoutError`.
-  - В `app/core/tg_formatting.py`: исправить `clamp_message()` (обрезка по `\n` + закрытие незакрытых HTML-тегов `<b>`/`<i>`/`<code>` без `400 Bad Request`), добавить вывод `[Q4]` при `comp.quality != quality` и возраста конкурента (>2 мин), кламп `suggested_reprice <= INT64_MAX`.
-- [ ] **Хэндлеры, middleware и командный UX (`app/workers/tg/`):**
+- [x] **Надёжность `ThrottledTelegramSender` и безопасное HTML-форматирование:**
+  - В `app/workers/tg/sender.py`: освобождать `_pace_lock` сразу после `_pace()` (per-chat абсолютные дедлайны + `_push_retry_after` на `429`), короткий exponential backoff ретрай на `TelegramNetworkError` / `TelegramServerError` / `TimeoutError`.
+  - В `app/core/tg_formatting.py`: исправить `clamp_message()` (обрезка по `\n`, `_trim_incomplete_markup`, закрытие незакрытых HTML-тегов `<b>`/`<i>`/`<code>` без `400 Bad Request`), добавить вывод `[Q4]` при `comp.quality != quality` и возраста конкурента (>=2 мин), кламп `suggested_reprice <= INT64_MAX`.
+- [x] **Хэндлеры, middleware и командный UX (`app/workers/tg/`):**
   - `AllowedChatsMiddleware`: поддержка `InaccessibleMessage` (`event.message is not None` -> `event.message.chat.id`), чтобы кнопки на карточках >48ч не зависали.
-  - Защита от конкурентных кликов тиммейтов (`alerts.py`): обновлять цену только если ордер в `outbid` и новая цена улучшает `my_price` (не воскрешать `done`, не откатывать цену тиммейта, не мутировать `ignored`); после репрайса / `/watch` проверять свежих конкурентов в `market_orders` и предупреждать если цена уже перебита; в промпте `[✏️ Своя цена]` выводить предмет/город/текущую цену и предупреждать при вводе той же цены.
+  - Защита от конкурентных кликов тиммейтов (`alerts.py`, `FOR UPDATE` на `r1`/`ig`/`dn`): обновлять цену только если ордер в `outbid` и новая цена улучшает `my_price` (не воскрешать `done`, не откатывать цену тиммейта, не мутировать `ignored`); после репрайса / `/watch` проверять свежих конкурентов в `market_orders` и предупреждать если цена уже перебита; в промпте `[✏️ Своя цена]` выводить предмет/город/текущую цену и предупреждать при вводе той же цены.
   - Каскадный игнор предмета (`igi` и `POST /api/v1/tracked-orders/ignored-items`): переводить все подходящие `active`/`outbid` ордера в `ignored` + публиковать `changed`/`resolved`; добавить команду **`/ignored`** в Telegram (список чёрного списка с кнопками `[❌ Убрать]`).
   - Доработки `/orders`, `/watch`, `/book`, `/status`:
-    - `/orders`: отображать нестандартные локации (порталы/ресты/острова), добавить кнопку `[✏️ Изменить цену]` в карточке ордера, фильтровать `status != "done"` на уровне SQL.
-    - `/watch`: проверка `0 <= idx < len(candidates)`, валидация `auction_type`/`location_id`, обработка `PydanticValidationError`, выбор качества (Q1 по умолчанию + быстрый выбор Q1–Q5).
-    - `/book`: добавить `Caerleon / Brecilien / Black Market` и выбор предмета при нескольких совпадениях (или агрегацию качеств, если Q1 пуст).
+    - `/orders`: отображать нестандартные локации (порталы/ресты/острова, безопасный `pack()`), добавить кнопку `[✏️ Изменить цену]` в карточке ордера, `list_active_location_ids()` на уровне SQL, название локации из справочника в `on_list`.
+    - `/watch`: проверка `0 <= idx < len(candidates)`, валидация `auction_type`/`location_id`, обработка `PydanticValidationError`, выбор качества (Q1–Q5).
+    - `/book`: добавить `Caerleon / Brecilien / Black Market` и выбор предмета при нескольких совпадениях (с фоллбэком на все качества, если Q1 пуст).
     - `/status`: вывести `count_recent_orders_by_source` (5/60 мин отдельно `AODP NATS` vs `my_client`) и статус подключения локального NATS.
-- [ ] **Тесты и приёмка:** unit-тесты (`clamp_message` с незакрытыми тегами, `InaccessibleMessage`, `sender` retry/lock) + `dp.feed_update` integration-тесты (`/orders`, `/watch`, `/ignored`, `/status`, `/book`, `/pause`/`/resume`, `rc` FSM, конкурентные клики) в `tests/integration/test_stage52_regressions.py`, полный Quality Gate и `code-reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
+- [x] **Тесты и приёмка:** unit-тесты (`clamp_message` с незакрытыми тегами, `InaccessibleMessage`, `sender` retry/lock) + `dp.feed_update` integration-тесты (`/orders`, `/watch`, `/ignored`, `/status`, `/book`, `/pause`/`/resume`, `rc` FSM, конкурентные клики, `drain_pending`) в `tests/integration/test_stage52_regressions.py`, полный Quality Gate и `code-reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
 
 ---
 

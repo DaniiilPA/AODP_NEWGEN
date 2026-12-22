@@ -66,9 +66,12 @@ async def add_ignored_item(
     session: AsyncSession = Depends(get_db_session),
     service: TrackedOrderService = Depends(get_tracked_order_service),
 ) -> IgnoredItemResponse:
-    """Add an item (or item+city) to the team ignore blacklist."""
-    entry = await service.add_ignored_item(payload)
+    """Add an item (or item+city) to the team ignore blacklist and silence matching orders."""
+    entry, resolved_events = await service.add_ignored_item(payload)
     await session.commit()
+    await service.notify_changed("ignored_item_added")
+    if resolved_events:
+        await service.notify_resolved(resolved_events)
     return entry
 
 

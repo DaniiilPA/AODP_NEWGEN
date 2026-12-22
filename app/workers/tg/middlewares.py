@@ -22,7 +22,7 @@ class AllowedChatsMiddleware(BaseMiddleware):
         chat_id: int | None = None
         if isinstance(event, Message):
             chat_id = event.chat.id
-        elif isinstance(event, CallbackQuery) and isinstance(event.message, Message):
+        elif isinstance(event, CallbackQuery) and event.message is not None:
             chat_id = event.message.chat.id
 
         if chat_id is None or chat_id not in self._allowed:

@@ -100,15 +100,24 @@ async def test_tg_notifier_broadcast_repeat_edit_pause_and_cross_chat_delete(
             character_name="CraftAlt",
         )
     )
+    now = datetime(2026, 12, 22, 2, 0, tzinfo=UTC)
+    await tracking.mark_outbid_notified(
+        tracked_id=order.id,
+        competitor_order_id=9001,
+        competitor_price=2451,
+        competitor_amount=10,
+        notified_at=now,
+        expected_my_price=2450,
+        auction_type="request",
+    )
 
     bot = FakeTelegramBot()
-    sender = ThrottledTelegramSender(bot, min_interval_seconds=0.0)
+    sender = ThrottledTelegramSender(bot, min_interval_seconds=0.0, per_chat_min_interval_seconds=0.0)
     notifier = TgNotifierService(
         session_factory=session_factory,  # type: ignore[arg-type]
         sender=sender,
         allowed_chat_ids=[111, 222],
     )
-    now = datetime(2026, 12, 22, 2, 0, tzinfo=UTC)
 
     # 1. First outbid -> sends new message to BOTH personal chats and stores message_ids in DB.
     evt1 = OutbidAlertEvent(
@@ -159,12 +168,13 @@ async def test_tg_notifier_broadcast_repeat_edit_pause_and_cross_chat_delete(
     assert {(c, m) for c, m, _ in bot.edited} == {(111, msg_map[111]), (222, msg_map[222])}
     assert "Перебито уже <b>2</b> раз" in bot.edited[0][2]
 
-    # 3. Chat 222 pauses personally -> only chat 111 receives edit on 3rd outbid.
+    # 3. Chat 222 pauses personally -> silent EDIT keeps its existing card in sync (no new push message).
     await tracking.set_chat_paused(chat_id=222, is_paused=True, now=now)
     bot.fail_edit_ids.add((111, msg_map[111]))  # Simulate manual delete in chat 111 -> re-sends fresh card.
     evt3 = evt2.model_copy(update={"outbid_count": 3})
-    assert await notifier.handle_outbid_event_bytes(evt3.model_dump_json().encode("utf-8")) == 1
+    assert await notifier.handle_outbid_event_bytes(evt3.model_dump_json().encode("utf-8")) == 2
     assert len(bot.sent) == 3 and bot.sent[-1][0] == 111
+    assert bot.edited[-1][0] == 222 and "Перебито уже <b>3</b> раз" in bot.edited[-1][2]
     updated_alerts = {a.chat_id: a.message_id for a in await tracking.get_alerts_for_order(order.id)}
     assert updated_alerts[111] == bot.sent[-1][1]
 
@@ -224,6 +234,15 @@ async def test_alert_inline_button_callbacks_reprice_and_ignore(
     )
     bot = AsyncMock(spec=Bot)
     now = datetime(2026, 12, 22, 2, 0, tzinfo=UTC)
+    await repo.mark_outbid_notified(
+        tracked_id=order.id,
+        competitor_order_id=777,
+        competitor_price=2459,
+        competitor_amount=1,
+        notified_at=now,
+        expected_my_price=2450,
+        auction_type="request",
+    )
 
     def _make_cb_update(update_id: int, chat_id: int, data: str) -> Update:
         user = User(id=chat_id, is_bot=False, first_name="Tester")
