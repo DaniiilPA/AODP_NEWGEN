@@ -45,7 +45,19 @@ $env:ALEMBIC_DATABASE_URL = "postgresql+asyncpg://postgres:postgrespassword@loca
 
 ---
 
-## Деплой на VPS (Ubuntu / Docker Compose)
+## Деплой на VPS (Ubuntu / Docker Compose, профиль 1 GB RAM / 10–15 GB SSD)
+
+Конфиги настроены под VPS **1 GB RAM / 10–15 GB SSD**: в обычном режиме стек занимает `~650 MB` RSS (жёсткий суммарный потолок `mem_limit` — `976 MB`), максимум соединений к БД — `14` (при `max_connections=30`), ориентир по диску с ОС, swap, Docker и БД — `~5–5.5 GB`.
+
+### 0. Swap 1 GB (обязательно для 1 GB RAM)
+Нужен как страховка при `docker compose build` и пиковых скачках памяти, не съедая лишнее место на 10 GB SSD:
+```bash
+sudo fallocate -l 1G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
 
 ### 1. Подготовка `.env`
 ```bash
@@ -65,9 +77,10 @@ nano .env
 ### 2. Запуск стека, авто-миграций и справочника предметов
 ```bash
 docker compose --profile prod up -d --build
-docker compose exec api python -m scripts.sync_catalog
+docker builder prune -af
+docker compose run --rm --no-deps api python -m scripts.sync_catalog
 ```
-*(Одноразовый init-контейнер `migrate` автоматически выполняет `alembic upgrade head` перед стартом `api` и воркеров.)*
+*(Одноразовый init-контейнер `migrate` автоматически выполняет `alembic upgrade head` перед стартом `api` и воркеров. `sync_catalog` запускается в отдельном временном контейнере, чтобы разбор `items.json` не упёрся в `mem_limit` работающего `api`.)*
 Проверка:
 - `curl https://market.yourdomain.com/health` → `{"status":"ok"}`
 - `curl -i https://market.yourdomain.com/api/v1/market/stats` → **`404`** (закрыто снаружи)
@@ -100,8 +113,9 @@ albiondata-client.exe -i "https://market.yourdomain.com/<токен_2>,http+pow:
 
 ## Хранение данных (TTL) и логи
 
-- `market_orders`: каждые 30 мин удаляются истёкшие и не обновлявшиеся > `ORDER_TTL_HOURS` (`48` ч).
-- `market_histories`: раз в сутки удаляются старше `14` д (`timescale` 1h/6h) и `60` д (24h).
-- `gold_prices`: раз в сутки удаляются старше `90` д.
-- `tracked_orders` (`status='done'`): раз в сутки удаляются старше `30` д (`ignored` хранятся бессрочно).
-- Docker-логи ограничены `max-size: 10m`, `max-file: 3` для каждого контейнера.
+Значения ниже задаются в `.env` (по умолчанию в `.env.example` подобраны под диск **10–15 GB SSD**):
+- `market_orders`: каждые 30 мин удаляются истёкшие и не обновлявшиеся > `ORDER_TTL_HOURS` (`24` ч).
+- `market_histories`: раз в 6 ч удаляются старше `3` д (`timescale` 1h/6h) и `14` д (24h).
+- `gold_prices`: раз в 6 ч удаляются старше `30` д.
+- `tracked_orders` (`status='done'`): раз в 6 ч удаляются старше `14` д (`ignored` хранятся бессрочно).
+- Docker-логи ограничены `max-size: 5m`, `max-file: 2` для каждого контейнера (≤ `70 MB` суммарно).
