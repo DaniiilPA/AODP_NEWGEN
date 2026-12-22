@@ -65,6 +65,9 @@ class OrderWatcherWorker:
                     await session.commit()
                     # Mutate in-memory antispam cache strictly after commit succeeds.
                     self._watcher.apply_cache_update(pending_update)
+                elif pending_update is not None:
+                    # Evict stale rows rejected by DB guards (deleted/repriced/ignored).
+                    self._watcher.apply_cache_update(pending_update)
         if alerts:
             await self._watcher.publish_alerts(alerts)
         return len(alerts)

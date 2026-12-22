@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. Этапы 0–5 завершены (MVP готов к деплою на VPS). Следующий шаг — **Этап 6** (отдельный мини-форк `albiondata-client` на Go под `POST /<token>/myorders.ingest`).
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. Этапы 0–5 завершены; по итогам 3-стороннего аудита перед деплоем на VPS добавлены этапы харденинга **5.1 → 5.2 → 5.3** (после них — **Этап 6**, мини-форк `albiondata-client` на Go).
 
 ---
 
@@ -29,6 +29,7 @@
 | 2026-12-22 | **Два уровня игнора:** `tracked_orders.status = 'ignored'` + `ignored_items (item_id, location_id)` | Выкинутые ордера/предметы не воскрешаются при следующем авто-синке |
 | 2026-12-22 | **Скоуп снапшота `myorders.ingest`:** строго `(character_name, location_id, auction_type)` включая пустой `Orders: []` | Обход 5 городов и нескольких аккаунтов не закрывает ордера других городов/персонажей |
 | 2026-12-22 | **TTL-чистка диска + защита VPS:** `market_orders` 48ч, `market_histories` 14д (1h/6h) / 60д (24h), `gold_prices` 90д, `done` ордера 30д, ротация Docker-логов; Caddy пускает наружу только `/*.ingest` и `/health` | Стабильный размер диска и отсутствие открытого API/Swagger в интернете |
+| 2026-12-22 | **Харденинг перед VPS (Этапы 5.1–5.3):** закрытие доменных, кодовых и SRE-дыр 3-стороннего аудита до деплоя и Этапа 6 | Исключает ложные алерты от мёртвых/просроченных ордеров, гонки кэша/тиммейтов, тихое падение в `NullEventBus`, исчерпание пула Postgres (120>100) и переполнение диска |
 
 ---
 
@@ -112,6 +113,80 @@
   - Ротация логов Docker (`max-size: "10m"`, `max-file: "3"`) во всех сервисах `docker-compose.yml` + добавлен сервис `notifier` + монтирование `Caddyfile`.
   - `README.md` с пошаговой инструкцией деплоя на VPS, настройки 2 клиентов `-i` и команд бота.
 - [x] **Тесты:** `test_tg_formatting.py`, `test_tg_sender_and_middleware.py`, `test_openapi_contracts.py`, `test_stage5_regressions.py` (`120 passed`, **78%** общее покрытие `app/`) + `Stage 5 Code Reviewer` (`VERDICT: APPROVE`).
+
+---
+
+### Этап 5.1 — Доменная надёжность: свежесть ордеров, гонки кэша и авто-синк — Готово ✅
+- [x] **Свежесть конкурентов и защита от мёртвых/просроченных ордеров:**
+  - `COMPETITOR_FRESHNESS_MINUTES` (дефолт `30`) в `app/core/config.py` и фильтр `MarketOrder.updated_at >= now - freshness` в `MarketRepository.get_competing_orders()` (+ передача `updated_at` в `CompetingOrderSummary`), чтобы мёртвые ордера из 48ч TTL не отравляли топ и цену `[✅ Переставил +1]`.
+  - Отбрасывание истёкших ордеров (`expires_at <= now`) на входе в `IngestService.ingest_orders` (+ `expires_at` в `OrderUpsertedEvent`).
+  - Защита свежих строк `source='my_client'` от перезаписи старым `aodp_nats` (окно приоритета, например `MY_CLIENT_PRIORITY_MINUTES=10`) в `market_repo.upsert_orders` с `RETURNING order_id`, чтобы не публиковать отброшенные дубли; в `upsert_histories` — защита от отката `item_count` открытого бакета (`IS DISTINCT FROM` / приоритет большего `item_count`).
+  - В `app/core/outbid_rules.py`: повторное перебитие по уже виденному `competitor_order_id` триггерится только при **усилении** цены (`new > old` для `request`, `new < old` для `offer`), исключая осцилляцию `outbid_count`.
+- [x] **Optimistic lock кэша `order-watcher` и консистентность `last_notified_price`:**
+  - Передача `expected_my_price` в `TrackingRepository.mark_outbid_notified()` с условием `WHERE my_price = :expected_my_price` (защита от порчи свежепереставленного ордера устаревшим кэшем).
+  - Обновление `last_notified_price` в `mark_outbid_notified` на лучшую цену конкурента (`GREATEST` / `LEAST`), а не цену последнего по `order_id` события.
+  - Флаг `cache_dirty = True` в `OrderWatcherService.handle_order_upserted`, чтобы удалённые/игнорированные ордера гарантированно вычищались из `_cache` при `new_outbid_count is None`.
+  - При `PATCH` ордера из `outbid` в `paused`/`active` без смены цены выставлять `resolved=True` и публиковать `albion.tracked.resolved`.
+- [x] **Командный авто-синк `myorders.ingest` и защита от self-outbid:**
+  - При закрытии своего ордера в `sync_my_orders` удалять его `my_order_id` из `market_orders` и включать недавние `done` (`ORDER_TTL_HOURS`) в `list_all_own_order_ids()` (исключение ложных перебитий от своих отменённых ордеров).
+  - Запрет full-snapshot закрытия при `skipped > 0` и валидация `order.location_id == scope_location_id`; при чистом full-snapshot (`skipped == 0`) закрывать исчезнувшие `auto_sync` ордера в статусах `ignored`/`paused` -> `done` (защита от «зомби»).
+  - Убирать `my_order_id` из `tracked_order_competitors` при появлении новых командных ордеров + защита от дубля `manual` `/watch` + `auto_sync` (привязка совпадающего ручного ордера без `my_order_id` с учётом `character_name`) + проверка `get_by_my_order_id(competitor.order_id)` перед созданием алерта.
+  - Чанкование bulk `INSERT` (`to_insert`) и `IN (...)` в `sync_my_orders` (защита от лимита 32 767 параметров PostgreSQL).
+  - Явная валидация/ответ при `IsFullSnapshot=True` с неполным скоупом (`CharacterName`/`LocationId`) и синхронизация `.agents/skills/aodp-contracts/SKILL.md` (`CharacterName`, `LocationId`, `VARCHAR(64)`).
+- [x] **Валидация типов, границ и Read API:**
+  - Фильтр `0 <= AlbionId <= 2_147_483_647` в `IngestService.ingest_histories`, `le=INT64_MAX`/`INT32_MAX` в `app/schemas/tracking.py`, `OverflowError` в `parse_timestamp_utc` / `MarketService` / `TrackedOrderService`.
+  - Маппинг `IntegrityError` на `ConflictError` (HTTP `409`) при гонке уникальности `my_order_id` в `TrackedOrderService`.
+  - Нормализация `location_id` через `normalize_location_id` и корректный расчёт `spread` (не смешивать несовместимые качества) в `MarketService`; экранирование `\`, `%`, `_` в `CatalogRepository.search_items`.
+- [x] **Тесты и приёмка:** unit + integration регрессии `tests/integration/test_stage51_regressions.py`, полный Quality Gate и `code-reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
+
+---
+
+### Этап 5.2 — Надёжность Telegram-бота, UX команды и защита от штормов
+- [ ] **Гонки, локи, дебаунс и жизненный цикл `TgNotifierService` (`app/workers/tg_notifier.py`):**
+  - Строгая проверка `order_row.status == "outbid" and order_row.my_price == event.my_price` (защита от ghost-карточек при переупорядочивании NATS).
+  - Refcounted `@asynccontextmanager` для `_order_locks` (без гонки pop-while-held и утечки памяти).
+  - Обработка `IntegrityError` вокруг `upsert_alert` (удаление отправленного сообщения при удалении ордера) и поштучное удаление из `tracked_order_alerts` по `(tracked_order_id, chat_id)` только при успешном `delete_or_close`.
+  - Для чата на `/pause` с **уже существующей** карточкой выполнять тихий `edit_html` (в Telegram редактирование не шлёт пуш), чтобы карточка и кнопка `+1` не устаревали.
+  - Дебаунс/коалесинг пачки событий `albion.alert.outbid` по `tracked_order_id` (~300–400 мс), чтобы один скан страницы рынка не вызывал шторм из N `edit_message` и Telegram `429`.
+  - Корректный старт/shutdown: `connect`/`subscribe` внутри `try...finally`, на `SIGTERM` сначала `dp.stop_polling()` затем ожидание/отмена `polling_task`, фатальную ошибку `polling_task` пробрасывать наверх (ненулевой exit code).
+- [ ] **Надёжность `ThrottledTelegramSender` и безопасное HTML-форматирование:**
+  - В `app/workers/tg/sender.py`: освобождать `_lock` сразу после `_pace()` (не держать лок на время HTTP-вызова и `RetryAfter` sleep / per-chat pacing), добавить короткий exponential backoff ретрай на `TelegramNetworkError` / `TelegramServerError` / `TimeoutError`.
+  - В `app/core/tg_formatting.py`: исправить `clamp_message()` (обрезка по `\n` + закрытие незакрытых HTML-тегов `<b>`/`<i>`/`<code>` без `400 Bad Request`), добавить вывод `[Q4]` при `comp.quality != quality` и возраста конкурента (>2 мин), кламп `suggested_reprice <= INT64_MAX`.
+- [ ] **Хэндлеры, middleware и командный UX (`app/workers/tg/`):**
+  - `AllowedChatsMiddleware`: поддержка `InaccessibleMessage` (`event.message is not None` -> `event.message.chat.id`), чтобы кнопки на карточках >48ч не зависали.
+  - Защита от конкурентных кликов тиммейтов (`alerts.py`): обновлять цену только если ордер в `outbid` и новая цена улучшает `my_price` (не воскрешать `done`, не откатывать цену тиммейта, не мутировать `ignored`); после репрайса / `/watch` проверять свежих конкурентов в `market_orders` и предупреждать если цена уже перебита; в промпте `[✏️ Своя цена]` выводить предмет/город/текущую цену и предупреждать при вводе той же цены.
+  - Каскадный игнор предмета (`igi` и `POST /api/v1/tracked-orders/ignored-items`): переводить все подходящие `active`/`outbid` ордера в `ignored` + публиковать `changed`/`resolved`; добавить команду **`/ignored`** в Telegram (список чёрного списка с кнопками `[❌ Убрать]`).
+  - Доработки `/orders`, `/watch`, `/book`, `/status`:
+    - `/orders`: отображать нестандартные локации (порталы/ресты/острова), добавить кнопку `[✏️ Изменить цену]` в карточке ордера, фильтровать `status != "done"` на уровне SQL.
+    - `/watch`: проверка `0 <= idx < len(candidates)`, валидация `auction_type`/`location_id`, обработка `PydanticValidationError`, выбор качества (Q1 по умолчанию + быстрый выбор Q1–Q5).
+    - `/book`: добавить `Caerleon / Brecilien / Black Market` и выбор предмета при нескольких совпадениях (или агрегацию качеств, если Q1 пуст).
+    - `/status`: вывести `count_recent_orders_by_source` (5/60 мин отдельно `AODP NATS` vs `my_client`) и статус подключения локального NATS.
+- [ ] **Тесты и приёмка:** unit-тесты (`clamp_message` с незакрытыми тегами, `InaccessibleMessage`, `sender` retry/lock) + `dp.feed_update` integration-тесты (`/orders`, `/watch`, `/ignored`, `/status`, `/book`, `/pause`/`/resume`, `rc` FSM, конкурентные клики) в `tests/integration/test_stage52_regressions.py`, полный Quality Gate и `code-reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
+
+---
+
+### Этап 5.3 — Production Hardening под VPS (2GB RAM / 20GB SSD), NATS/БД и Quality Gate
+- [ ] **Старт, NATS-устойчивость и healthchecks:**
+  - Healthcheck на `nats` в `docker-compose.yml` (`:8222/healthz` / рабочий probe) + `condition: service_healthy` для зависимых сервисов.
+  - Retry с exponential backoff в `NatsEventBus.connect()` и `AodpNatsClient.connect_and_subscribe()`; в `app/main.py` при `ENV=prod` fail-fast вместо тихой деградации в `NullEventBus()`; проверка NATS в `/health/ready` (`503` в `prod` если NATS не подключён).
+  - `error_cb` / `disconnected_cb` / `reconnected_cb` в `NatsEventBus` и `AodpNatsClient`; периодический `reload_cache()` (раз в 60с + при реконнекте NATS) в `OrderWatcherWorker`.
+  - В `NatsIngestorWorker`: батчинг `handle_history`, конфигурируемая/отключённая по умолчанию публикация `albion.history.upserted` (нет подписчиков), ограниченный re-queue при временной ошибке БД в `_persist_order_batch`, проверка `stop_event.is_set()` в `_periodic_flush_loop`, `try/except` на финальный flush перед `event_bus.close()`.
+  - Docker `HEALTHCHECK` для `api` (`/health/ready`) и воркеров (`ingestor`, `watcher`, `notifier` через heartbeat-файл `/tmp/healthy`).
+- [ ] **PostgreSQL, пулы, диск и производительность на 2GB VPS:**
+  - Настраиваемые `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `pool_recycle=1800`, `statement_timeout` в `app/core/config.py` и `app/db/session.py` (в `docker-compose.yml`: суммарно `<= 20` соединений вместо 120).
+  - Тюнинг PostgreSQL в `docker-compose.yml` (`shared_buffers=256MB`, `effective_cache_size=768MB`, `work_mem=8MB`, `maintenance_work_mem=64MB`, `max_connections=50`), `mem_limit` для всех сервисов, общий `image: albion-market:latest`, единая подстановка `POSTGRES_PASSWORD` в `DATABASE_URL`.
+  - Одноразовый init-сервис `migrate` (`alembic upgrade head`, `restart: "no"`) с `condition: service_completed_successfully` в `docker-compose.yml` + обновление `README.md`.
+  - Быстрый `get_stats()` / `/status` без `COUNT(*)` по `market_histories` и без seq-scan по `market_orders` (`pg_class.reltuples` + индексный `MAX(updated_at)`).
+  - Батчевые и индексные TTL-удаления: `cleanup_stale_orders` чанками по `ORDER BY order_id LIMIT 5000`; `cleanup_stale_histories` разбить по `timescale` без `NOT IN` + `OR` чанками; первый запуск daily cleanup через 60с после старта + далее каждые 6ч (вместо ожидания 24ч).
+  - Миграция Alembic (проверить `upgrade -> downgrade -1 -> upgrade` на `albion_db_test`): перестановка индекса `ix_market_orders_book` на `(item_id, location_id, auction_type, unit_price, quality)` + `fillfactor=80` и более частый `autovacuum` для `market_orders`.
+- [ ] **Безопасность периметра, контейнеры и синхронизация доков:**
+  - `Caddyfile`: log-фильтр редакции `request>uri` / `request>orig_uri` (чтобы `INGEST_SECRET` не утекал при `502`/`504`) + `request_body { max_size 5MB }`.
+  - `app/core/config.py`: сделать `INGEST_SECRET` необязательным если задан `INGEST_SECRETS`; запрет плейсхолдеров (`change-me-...`, `postgrespassword`) при `ENV=prod`; кэширование `resolved_ingest_secrets()`; в `app/api/ingest.py` ловить `RecursionError` в `_read_bounded_json`.
+  - `Dockerfile` (права `/app` read-only для `appuser`), `.dockerignore` (`*.log`), пин версий в `requirements.txt`, исправить docstring в `scripts/sync_catalog.py`.
+  - Синхронизировать `ARCHITECTURE.md` (`client_heartbeats`, `tg_chat_settings`), `app/core/math_engine/__init__.py` и `README.md` (`POSTGRES_PASSWORD`, `migrate`, `/ignored`).
+- [ ] **Расширение Quality Gate и приёмка:**
+  - Расширить `mypy` на весь `app/` (`mypy app` — 0 ошибок) и обновить команду в `GEMINI.md` / `.agents/skills/dev-step-gate/SKILL.md`.
+  - Реальный NATS smoke-тест (`tests/integration/test_nats_smoke.py`) + регрессии `tests/integration/test_stage53_regressions.py`, полный Quality Gate + обратимость Alembic + `code-reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
 
 ---
 

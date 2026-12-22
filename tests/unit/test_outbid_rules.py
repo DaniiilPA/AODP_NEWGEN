@@ -157,9 +157,39 @@ def test_repeat_outbid_unique_competitors_and_team_own_orders() -> None:
     second = evaluate_outbid(tracked, _competitor(order_id=333, unit_price=1001), now=now)
     assert second.should_alert is True and second.is_repeat is True and second.diff == 1
 
-    # Existing competitor 222 changes price to 1002 -> MUST trigger repeat alert!
+    # Existing competitor 222 moves MORE aggressively (1001 -> 1002) -> MUST trigger repeat alert!
     repriced = evaluate_outbid(tracked, _competitor(order_id=222, unit_price=1002), now=now)
     assert repriced.should_alert is True and repriced.is_repeat is True and repriced.diff == 2
+
+    # Existing competitor 222 reverts/weakens (1005 -> 1002) -> MUST be suppressed (no oscillation)!
+    tracked_high = _tracked(
+        auction_type="request",
+        my_price=1000,
+        status="outbid",
+        outbid_count=2,
+        last_notified_price=1005,
+        seen_competitors=((222, 1005),),
+    )
+    reverted_buy = evaluate_outbid(tracked_high, _competitor(order_id=222, unit_price=1002), now=now)
+    assert reverted_buy.should_alert is False and reverted_buy.reason == "already_notified"
+
+    # Same escalation-only rule for sell ("offer") orders: 995 -> 998 suppressed, 995 -> 994 triggers.
+    sell_tracked = _tracked(
+        auction_type="offer",
+        my_price=1000,
+        status="outbid",
+        outbid_count=1,
+        last_notified_price=995,
+        seen_competitors=((222, 995),),
+    )
+    reverted_sell = evaluate_outbid(
+        sell_tracked, _competitor(order_id=222, auction_type="offer", unit_price=998), now=now
+    )
+    assert reverted_sell.should_alert is False and reverted_sell.reason == "already_notified"
+    escalated_sell = evaluate_outbid(
+        sell_tracked, _competitor(order_id=222, auction_type="offer", unit_price=994), now=now
+    )
+    assert escalated_sell.should_alert is True and escalated_sell.is_repeat is True and escalated_sell.diff == 6
 
     # Team shared account order belonging to another tracked order -> ignored!
     team = evaluate_outbid(

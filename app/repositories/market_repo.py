@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -44,13 +44,19 @@ class MarketRepository:
         orders: Sequence[NormalizedMarketOrder],
         *,
         chunk_size: int = DEFAULT_UPSERT_CHUNK_SIZE,
+        my_client_priority_minutes: int = 10,
+        now: datetime | None = None,
     ) -> list[NormalizedMarketOrder]:
-        """Upsert market orders in bounded chunks, deduplicating by ``order_id``."""
+        """Upsert market orders in bounded chunks, protecting fresh ``my_client`` rows."""
         if not orders:
             return []
 
+        ts = now or datetime.now(UTC)
+        priority_cutoff = ts - timedelta(minutes=my_client_priority_minutes)
+
         # Sort by PK to enforce consistent row-lock ordering and prevent Postgres deadlocks (40P01).
         deduped = sorted({order.order_id: order for order in orders}.values(), key=lambda o: o.order_id)
+        persisted_ids: set[int] = set()
         for start in range(0, len(deduped), chunk_size):
             batch = deduped[start : start + chunk_size]
             rows = [
@@ -64,6 +70,7 @@ class MarketRepository:
                     "amount": order.amount,
                     "expires_at": order.expires_at,
                     "source": order.source,
+                    "updated_at": ts,
                 }
                 for order in batch
             ]
@@ -79,12 +86,18 @@ class MarketRepository:
                     "amount": stmt.excluded.amount,
                     "expires_at": stmt.excluded.expires_at,
                     "source": stmt.excluded.source,
-                    "updated_at": func.now(),
+                    "updated_at": stmt.excluded.updated_at,
                 },
-            )
-            await self._session.execute(stmt)
+                where=(
+                    (stmt.excluded.source == "my_client")
+                    | (MarketOrder.source != "my_client")
+                    | (MarketOrder.updated_at < priority_cutoff)
+                ),
+            ).returning(MarketOrder.order_id)
+            returned = (await self._session.execute(stmt)).scalars().all()
+            persisted_ids.update(int(oid) for oid in returned)
         await self._session.flush()
-        return deduped
+        return [order for order in deduped if order.order_id in persisted_ids]
 
     async def upsert_histories(
         self,
@@ -131,6 +144,16 @@ class MarketRepository:
                     "source": stmt.excluded.source,
                     "updated_at": func.now(),
                 },
+                where=(
+                    (stmt.excluded.item_count > MarketHistory.item_count)
+                    | (
+                        (stmt.excluded.item_count == MarketHistory.item_count)
+                        & (
+                            MarketHistory.avg_price.is_distinct_from(stmt.excluded.avg_price)
+                            | ((stmt.excluded.source == "my_client") & (MarketHistory.source != "my_client"))
+                        )
+                    )
+                ),
             )
             await self._session.execute(stmt)
         await self._session.flush()
@@ -204,6 +227,7 @@ class MarketRepository:
         exclude_order_ids: Sequence[int],
         now: datetime,
         limit: int = 5,
+        freshness_minutes: int | None = None,
     ) -> tuple[list[MarketOrder], int, int]:
         """Return ``(top_orders, total_count, total_amount)`` beating ``my_price``."""
         filters = [
@@ -212,6 +236,8 @@ class MarketRepository:
             MarketOrder.auction_type == auction_type,
             MarketOrder.expires_at > now,
         ]
+        if freshness_minutes is not None:
+            filters.append(MarketOrder.updated_at >= now - timedelta(minutes=freshness_minutes))
         if exclude_order_ids:
             filters.append(MarketOrder.order_id.notin_(exclude_order_ids))
 

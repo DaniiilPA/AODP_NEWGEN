@@ -212,3 +212,29 @@ def test_normalize_market_order_rejects_invalid_fields() -> None:
     assert normalize_market_order(**{**base, "auction_type": "invalid"}) is None  # type: ignore[arg-type]
     assert normalize_market_order(**{**base, "amount": 0}) is None  # type: ignore[arg-type]
     assert normalize_market_order(**{**base, "expires": "bad"}) is None  # type: ignore[arg-type]
+    assert normalize_market_order(**{**base, "expires": "9999-12-31T23:59:59-05:00"}) is None  # type: ignore[arg-type]
+    assert normalize_market_order(**{**base, "expires": "0001-01-01T00:00:00+05:00"}) is None  # type: ignore[arg-type]
+
+
+def test_tracking_schema_enforces_postgres_int_bounds() -> None:
+    from pydantic import ValidationError as PydanticValidationError
+
+    from app.schemas.tracking import TrackedOrderCreate, TrackedOrderUpdate
+
+    with pytest.raises(PydanticValidationError):
+        TrackedOrderCreate(
+            item_id="T4_RUNE",
+            location_id="0007",
+            auction_type="request",
+            my_price=9_223_372_036_854_775_808,
+        )
+    with pytest.raises(PydanticValidationError):
+        TrackedOrderCreate(
+            item_id="T4_RUNE",
+            location_id="0007",
+            auction_type="request",
+            my_price=100,
+            my_amount=2_147_483_648,
+        )
+    with pytest.raises(PydanticValidationError):
+        TrackedOrderUpdate(my_order_id=9_223_372_036_854_775_808)

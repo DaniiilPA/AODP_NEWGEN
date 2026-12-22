@@ -92,6 +92,8 @@ class Settings(BaseSettings):
     INGEST_MAX_BODY_BYTES: int = Field(default=5 * 1024 * 1024, gt=0)
 
     ORDER_TTL_HOURS: int = Field(default=48, ge=1)
+    COMPETITOR_FRESHNESS_MINUTES: int = Field(default=30, ge=1)
+    MY_CLIENT_PRIORITY_MINUTES: int = Field(default=10, ge=1)
     HISTORY_TTL_DAYS_INTRADAY: int = Field(default=14, ge=1)
     HISTORY_TTL_DAYS_DAILY: int = Field(default=60, ge=1)
     GOLD_TTL_DAYS: int = Field(default=90, ge=1)

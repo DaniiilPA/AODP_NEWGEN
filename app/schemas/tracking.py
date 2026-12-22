@@ -10,6 +10,9 @@ AuctionType = Literal["request", "offer"]
 TrackedOrigin = Literal["manual", "auto_sync"]
 TrackedStatus = Literal["active", "outbid", "ignored", "paused", "done"]
 
+_MAX_PG_INT32 = 2_147_483_647
+_MAX_PG_INT64 = 9_223_372_036_854_775_807
+
 
 class TrackedOrderCreate(BaseModel):
     """Request payload for creating a manually tracked order."""
@@ -20,9 +23,9 @@ class TrackedOrderCreate(BaseModel):
     location_id: str = Field(..., min_length=1, max_length=64)
     quality: int = Field(default=1, ge=1, le=5)
     auction_type: AuctionType
-    my_price: int = Field(..., gt=0)
-    my_amount: int | None = Field(default=None, gt=0)
-    my_order_id: int | None = Field(default=None, gt=0)
+    my_price: int = Field(..., gt=0, le=_MAX_PG_INT64)
+    my_amount: int | None = Field(default=None, gt=0, le=_MAX_PG_INT32)
+    my_order_id: int | None = Field(default=None, gt=0, le=_MAX_PG_INT64)
     character_name: str | None = Field(default=None, max_length=64)
 
 
@@ -35,9 +38,9 @@ class TrackedOrderUpdate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    my_price: int | None = Field(default=None, gt=0)
-    my_amount: int | None = Field(default=None, gt=0)
-    my_order_id: int | None = Field(default=None, gt=0)
+    my_price: int | None = Field(default=None, gt=0, le=_MAX_PG_INT64)
+    my_amount: int | None = Field(default=None, gt=0, le=_MAX_PG_INT32)
+    my_order_id: int | None = Field(default=None, gt=0, le=_MAX_PG_INT64)
     character_name: str | None = Field(default=None, max_length=64)
     status: TrackedStatus | None = None
     muted_until: datetime | None = None
@@ -76,6 +79,7 @@ class MyOrdersSyncResponse(BaseModel):
     synced: int
     skipped: int
     closed: int
+    snapshot_applied: bool = True
 
 
 class IgnoredItemCreate(BaseModel):

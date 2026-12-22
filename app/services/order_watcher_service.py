@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from app.core.config import settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.core.normalization import NormalizedMarketOrder, normalize_location_id, normalize_market_order
 from app.core.outbid_rules import CompetitorOrderSnapshot, TrackedOrderSnapshot, evaluate_outbid
@@ -114,11 +115,14 @@ class TrackedOrderService:
             if existing is not None:
                 raise ConflictError(f"Tracked order with my_order_id={payload.my_order_id} already exists")
         if payload.muted_until is not None:
-            muted_utc = (
-                payload.muted_until.replace(tzinfo=UTC)
-                if payload.muted_until.tzinfo is None
-                else payload.muted_until.astimezone(UTC)
-            )
+            try:
+                muted_utc = (
+                    payload.muted_until.replace(tzinfo=UTC)
+                    if payload.muted_until.tzinfo is None
+                    else payload.muted_until.astimezone(UTC)
+                )
+            except OverflowError as exc:
+                raise ValidationError("Invalid muted_until timestamp") from exc
             payload = payload.model_copy(update={"muted_until": muted_utc})
 
         ts = now or datetime.now(UTC)
@@ -128,7 +132,7 @@ class TrackedOrderService:
             reason: ResolvedReason
             if updated.status == "ignored":
                 reason = "ignored"
-            elif updated.status == "done":
+            elif updated.status in ("done", "paused"):
                 reason = "closed"
             else:
                 reason = "repriced"
@@ -203,17 +207,36 @@ class TrackedOrderService:
                     auction_type,
                 )
                 continue
+            if scope_location_id is not None and order.location_id != scope_location_id:
+                skipped += 1
+                logger.warning(
+                    "Skipping own order %d with mismatched location_id=%s (expected %s).",
+                    order.order_id,
+                    order.location_id,
+                    scope_location_id,
+                )
+                continue
             normalized.append(order)
 
+        effective_full_snapshot = is_full_snapshot
+        if is_full_snapshot and skipped > 0:
+            effective_full_snapshot = False
+            logger.warning(
+                "Skipping full-snapshot close for auction_type=%s because %d order(s) failed validation.",
+                auction_type,
+                skipped,
+            )
+
         ts = now or datetime.now(UTC)
-        synced, closed, resolved_events = await self._repo.sync_my_orders(
+        synced, closed, resolved_events, repo_snapshot_applied = await self._repo.sync_my_orders(
             auction_type=auction_type,  # type: ignore[arg-type]
             orders=normalized,
-            is_full_snapshot=is_full_snapshot,
+            is_full_snapshot=effective_full_snapshot,
             now=ts,
             character_name=character_name,
             scope_location_id=scope_location_id,
         )
+        snapshot_applied = repo_snapshot_applied and effective_full_snapshot if is_full_snapshot else True
         return (
             MyOrdersSyncResponse(
                 status="ok",
@@ -221,6 +244,7 @@ class TrackedOrderService:
                 synced=synced,
                 skipped=skipped,
                 closed=closed,
+                snapshot_applied=snapshot_applied,
             ),
             resolved_events,
         )
@@ -297,8 +321,18 @@ class OrderWatcherService:
     as ``PendingCacheUpdate`` and must only be applied after ``session.commit()``.
     """
 
-    def __init__(self, event_bus: EventBus) -> None:
+    def __init__(
+        self,
+        event_bus: EventBus,
+        *,
+        competitor_freshness_minutes: int | None = None,
+    ) -> None:
         self._event_bus = event_bus
+        self._competitor_freshness_minutes = (
+            competitor_freshness_minutes
+            if competitor_freshness_minutes is not None
+            else settings.COMPETITOR_FRESHNESS_MINUTES
+        )
         self._cache: dict[CacheKey, list[TrackedOrderSnapshot]] = defaultdict(list)
         self._own_order_ids: frozenset[int] = frozenset()
 
@@ -310,7 +344,7 @@ class OrderWatcherService:
     async def reload_cache(self, repo: TrackingRepository) -> int:
         """Reload all ``active``/``outbid`` orders, their competitors, and team ``own_order_ids``."""
         rows = await repo.list_active_for_cache()
-        own_ids = await repo.list_all_own_order_ids()
+        own_ids = await repo.list_all_own_order_ids(recent_done_hours=settings.ORDER_TTL_HOURS)
         competitors_by_id = await repo.list_competitors_for_tracked_ids([row.id for row in rows])
 
         rebuilt: dict[CacheKey, list[TrackedOrderSnapshot]] = defaultdict(list)
@@ -345,7 +379,10 @@ class OrderWatcherService:
     def apply_cache_update(self, update: PendingCacheUpdate | None) -> None:
         """Commit a deferred cache update into memory after the DB transaction commits."""
         if update is not None:
-            self._cache[update.key] = update.snapshots
+            if update.snapshots:
+                self._cache[update.key] = update.snapshots
+            else:
+                self._cache.pop(update.key, None)
 
     async def handle_order_upserted(
         self,
@@ -366,6 +403,9 @@ class OrderWatcherService:
             return [], None
 
         check_time = now or datetime.now(UTC)
+        if event.expires_at is not None and event.expires_at <= check_time:
+            return [], None
+
         competitor = CompetitorOrderSnapshot(
             order_id=event.order_id,
             item_id=event.item_id,
@@ -379,6 +419,7 @@ class OrderWatcherService:
 
         alerts: list[OutbidAlertEvent] = []
         updated_candidates: list[TrackedOrderSnapshot] = []
+        cache_dirty = False
         for tracked in candidates:
             decision = evaluate_outbid(
                 tracked,
@@ -390,20 +431,35 @@ class OrderWatcherService:
                 updated_candidates.append(tracked)
                 continue
 
+            # Guard against async ordering races where myorders.ingest committed after cache load.
+            if await repo.get_by_my_order_id(competitor.order_id) is not None:
+                self._own_order_ids = self._own_order_ids | frozenset({competitor.order_id})
+                updated_candidates.append(tracked)
+                continue
+
             new_outbid_count = await repo.mark_outbid_notified(
                 tracked_id=tracked.id,
                 competitor_order_id=competitor.order_id,
                 competitor_price=competitor.unit_price,
                 competitor_amount=competitor.amount,
                 notified_at=check_time,
+                expected_my_price=tracked.my_price,
+                auction_type=tracked.auction_type,
             )
             if new_outbid_count is None:
-                # Order was concurrently deleted or transitioned out of active/outbid; skip alert.
+                # Order was concurrently deleted, repriced, or transitioned out of active/outbid; evict from cache.
+                cache_dirty = True
                 continue
 
+            cache_dirty = True
             seen_map = dict(tracked.seen_competitors)
             seen_map[competitor.order_id] = competitor.unit_price
             new_seen = tuple(sorted(seen_map.items()))
+            next_last_price = (
+                max(tracked.last_notified_price or competitor.unit_price, competitor.unit_price)
+                if tracked.auction_type == "request"
+                else min(tracked.last_notified_price or competitor.unit_price, competitor.unit_price)
+            )
 
             updated_candidates.append(
                 TrackedOrderSnapshot(
@@ -415,7 +471,7 @@ class OrderWatcherService:
                     my_price=tracked.my_price,
                     my_order_id=tracked.my_order_id,
                     status="outbid",
-                    last_notified_price=competitor.unit_price,
+                    last_notified_price=next_last_price,
                     muted_until=tracked.muted_until,
                     character_name=tracked.character_name,
                     outbid_count=new_outbid_count,
@@ -442,6 +498,7 @@ class OrderWatcherService:
                     exclude_order_ids=exclude_ids,
                     now=check_time,
                     limit=5,
+                    freshness_minutes=self._competitor_freshness_minutes,
                 )
                 if db_count > 0 and top_rows:
                     total_count = db_count
@@ -459,6 +516,7 @@ class OrderWatcherService:
                                 amount=row.amount,
                                 quality=row.quality,
                                 diff=max(row_diff, 1),
+                                updated_at=row.updated_at,
                             )
                         )
                     best_competitor_price = top_summaries[0].unit_price
@@ -474,6 +532,7 @@ class OrderWatcherService:
                         amount=competitor.amount,
                         quality=competitor.quality,
                         diff=decision.diff,
+                        updated_at=event.observed_at,
                     )
                 ]
 
@@ -499,7 +558,7 @@ class OrderWatcherService:
                 )
             )
 
-        pending = PendingCacheUpdate(key=key, snapshots=updated_candidates) if alerts else None
+        pending = PendingCacheUpdate(key=key, snapshots=updated_candidates) if cache_dirty else None
         return alerts, pending
 
     async def publish_alerts(self, alerts: Sequence[OutbidAlertEvent]) -> None:

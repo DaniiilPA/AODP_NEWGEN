@@ -145,7 +145,8 @@ async def test_snapshot_scope_empty_snapshot_and_ignore_rules(
     row_102 = await repo.get_by_my_order_id(102)
     assert row_102 is not None and row_102.status == "ignored"
 
-    # Empty full snapshot for (Alt1, 3008, request) closes ONLY 101; keeps 102 (ignored), 103 (2004), 104 (Alt2)!
+    # Empty full snapshot for (Alt1, 3008, request) closes 101 (emitting resolved) and retires vanished 102 (ignored)
+    # to 'done' without resolved event; keeps 103 (2004) and 104 (Alt2)!
     res, resolved = await service.sync_my_orders(
         auction_type="request",
         character_name="Alt1",
@@ -162,11 +163,11 @@ async def test_snapshot_scope_empty_snapshot_and_ignore_rules(
     r103 = await repo.get_by_my_order_id(103)
     r104 = await repo.get_by_my_order_id(104)
     assert r101 is not None and r101.status == "done"
-    assert r102 is not None and r102.status == "ignored"
+    assert r102 is not None and r102.status == "done"
     assert r103 is not None and r103.status == "active"
     assert r104 is not None and r104.status == "active"
 
-    # Re-syncing an explicitly ignored order must never reactivate it.
+    # Re-syncing a blacklisted order keeps it ignored (never reactivates it).
     await service.sync_my_orders(
         auction_type="request",
         character_name="Alt1",
@@ -257,7 +258,7 @@ async def test_repeat_outbids_top5_summary_team_exclusion_and_resolved_event(
         )
         for i in range(6)
     ]
-    await market_repo.upsert_orders(comp_orders)
+    await market_repo.upsert_orders(comp_orders, now=now)
 
     # First real competitor (900 at 2451) -> outbid_count=1, total_count=6, top-5 returned.
     evt1 = OrderUpsertedEvent(

@@ -31,6 +31,7 @@ class OrderUpsertedEvent(BaseModel):
     amount: int = Field(gt=0)
     source: MarketSource
     observed_at: datetime
+    expires_at: datetime | None = None
 
 
 class HistoryUpsertedEvent(BaseModel):
@@ -66,6 +67,7 @@ class CompetingOrderSummary(BaseModel):
     amount: int = Field(gt=0)
     quality: int = Field(ge=1, le=5)
     diff: int = Field(ge=1)
+    updated_at: datetime | None = None
 
 
 class OutbidAlertEvent(BaseModel):

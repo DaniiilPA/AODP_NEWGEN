@@ -183,14 +183,15 @@ class CatalogRepository:
         needle = query.strip()
         if not needle:
             return []
-        pattern = f"%{needle}%"
+        escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
         stmt = (
             select(Item)
             .where(
                 or_(
-                    Item.unique_name.ilike(pattern),
-                    Item.name_ru.ilike(pattern),
-                    Item.name_en.ilike(pattern),
+                    Item.unique_name.ilike(pattern, escape="\\"),
+                    Item.name_ru.ilike(pattern, escape="\\"),
+                    Item.name_en.ilike(pattern, escape="\\"),
                 )
             )
             .order_by(Item.tier.asc().nulls_last(), Item.enchant.asc().nulls_last(), Item.unique_name.asc())

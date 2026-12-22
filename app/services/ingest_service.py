@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from app.core.config import settings
 from app.core.normalization import (
     MarketSource,
     NormalizedMarketHistory,
@@ -60,12 +61,20 @@ class IngestService:
         raw_orders: Sequence[RawMarketOrderPayload],
         *,
         source: MarketSource,
+        now: datetime | None = None,
+        my_client_priority_minutes: int | None = None,
     ) -> tuple[IngestStats, list[NormalizedMarketOrder]]:
-        """Normalize and upsert a batch of market orders.
+        """Normalize and upsert a batch of market orders, dropping already-expired orders.
 
         Note: callers managing explicit transactions should call ``publish_orders``
         after ``commit()`` so downstream consumers never observe rolled-back writes.
         """
+        ts = now or datetime.now(UTC)
+        priority_minutes = (
+            my_client_priority_minutes
+            if my_client_priority_minutes is not None
+            else settings.MY_CLIENT_PRIORITY_MINUTES
+        )
         normalized: list[NormalizedMarketOrder] = []
         for raw in raw_orders:
             order = normalize_market_order(
@@ -79,10 +88,14 @@ class IngestService:
                 expires=raw.Expires,
                 source=source,
             )
-            if order is not None:
+            if order is not None and order.expires_at > ts:
                 normalized.append(order)
 
-        persisted = await self._market_repo.upsert_orders(normalized)
+        persisted = await self._market_repo.upsert_orders(
+            normalized,
+            my_client_priority_minutes=priority_minutes,
+            now=ts,
+        )
         stats = IngestStats(
             received=len(raw_orders),
             accepted=len(persisted),
@@ -109,6 +122,7 @@ class IngestService:
                 amount=order.amount,
                 source=order.source,
                 observed_at=ts,
+                expires_at=order.expires_at,
             )
             await self._event_bus.publish(SUBJECT_ORDER_UPSERTED, event)
 
@@ -119,7 +133,13 @@ class IngestService:
         source: MarketSource,
     ) -> tuple[IngestStats, list[NormalizedMarketHistory]]:
         """Normalize (resolving ``AlbionId`` via catalog when needed) and upsert histories."""
-        missing_indices = [h.AlbionId for h in raw_histories if not (h.AlbionIdString and h.AlbionIdString.strip())]
+        missing_indices = [
+            h.AlbionId
+            for h in raw_histories
+            if not (h.AlbionIdString and h.AlbionIdString.strip())
+            and not isinstance(h.AlbionId, bool)
+            and 0 <= h.AlbionId <= 2_147_483_647
+        ]
         index_map = (
             await self._catalog_repo.get_unique_names_by_albion_indices(missing_indices) if missing_indices else {}
         )

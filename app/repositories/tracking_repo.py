@@ -4,13 +4,16 @@ import logging
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import ConflictError
 from app.core.normalization import NormalizedMarketOrder
+from app.db.models.market import MarketOrder
 from app.db.models.tracking import (
     ClientHeartbeat,
     IgnoredItem,
@@ -23,6 +26,7 @@ from app.schemas.events import TrackedResolvedEvent
 from app.schemas.tracking import AuctionType, TrackedOrderCreate, TrackedOrderUpdate
 
 logger = logging.getLogger(__name__)
+_CHUNK_SIZE = 500
 
 
 def _normalize_character_name(raw: str | None) -> str | None:
@@ -63,11 +67,21 @@ class TrackingRepository:
         stmt = select(TrackedOrder).where(TrackedOrder.status.in_(("active", "outbid")))
         return list((await self._session.execute(stmt)).scalars().all())
 
-    async def list_all_own_order_ids(self) -> set[int]:
-        """Return all non-null ``my_order_id`` values belonging to active/outbid/ignored/paused team orders."""
+    async def list_all_own_order_ids(
+        self,
+        *,
+        recent_done_hours: int = 48,
+        now: datetime | None = None,
+    ) -> set[int]:
+        """Return ``my_order_id`` values for active team orders and recently closed ``done`` orders."""
+        ts = now or datetime.now(UTC)
+        cutoff = ts - timedelta(hours=recent_done_hours)
         stmt = select(TrackedOrder.my_order_id).where(
             TrackedOrder.my_order_id.is_not(None),
-            TrackedOrder.status != "done",
+            or_(
+                TrackedOrder.status != "done",
+                (TrackedOrder.status == "done") & (TrackedOrder.updated_at >= cutoff),
+            ),
         )
         rows = (await self._session.execute(stmt)).scalars().all()
         return {int(oid) for oid in rows if oid is not None}
@@ -102,8 +116,12 @@ class TrackingRepository:
             status="active",
             outbid_count=0,
         )
-        self._session.add(row)
-        await self._session.flush()
+        try:
+            async with self._session.begin_nested():
+                self._session.add(row)
+                await self._session.flush()
+        except IntegrityError as exc:
+            raise ConflictError(f"Tracked order with my_order_id={payload.my_order_id} already exists") from exc
         await self._session.refresh(row)
         return row
 
@@ -147,7 +165,11 @@ class TrackingRepository:
             row.muted_until = payload.muted_until
 
         row.updated_at = now
-        await self._session.flush()
+        try:
+            async with self._session.begin_nested():
+                await self._session.flush()
+        except IntegrityError as exc:
+            raise ConflictError(f"Tracked order with my_order_id={payload.my_order_id} already exists") from exc
 
         should_clear_competitors = price_changed or (
             payload.status in ("active", "ignored", "done", "paused") and old_status == "outbid"
@@ -155,7 +177,11 @@ class TrackingRepository:
         if should_clear_competitors:
             await self.clear_competitors(row.id)
 
-        resolved = price_changed or (payload.status in ("ignored", "done") and old_status != payload.status)
+        resolved = (
+            price_changed
+            or (payload.status in ("ignored", "done") and old_status != payload.status)
+            or (payload.status in ("active", "paused") and old_status == "outbid")
+        )
         await self._session.refresh(row)
         return row, price_changed, resolved
 
@@ -201,20 +227,33 @@ class TrackingRepository:
         competitor_price: int,
         competitor_amount: int,
         notified_at: datetime,
+        expected_my_price: int | None = None,
+        auction_type: AuctionType = "request",
     ) -> int | None:
-        """Record competing order and increment ``outbid_count`` only if order is still active/outbid.
+        """Record competing order and increment ``outbid_count`` only if order is still eligible.
 
         Updates ``tracked_orders`` BEFORE inserting into FK-constrained ``tracked_order_competitors``
-        so concurrent deletions or transitions to ``ignored``/``paused``/``done`` never raise FK
-        errors or emit ghost alerts. Returns ``None`` if the row is no longer eligible.
+        so concurrent deletions, reprices (when ``expected_my_price`` is given), or transitions to
+        ``ignored``/``paused``/``done`` never raise FK errors or emit ghost alerts.
+        Uses ``GREATEST``/``LEAST`` so ``last_notified_price`` always retains the best competitor price.
+        Returns ``None`` if the row is no longer eligible.
         """
+        last_price_expr = (
+            func.greatest(func.coalesce(TrackedOrder.last_notified_price, competitor_price), competitor_price)
+            if auction_type == "request"
+            else func.least(func.coalesce(TrackedOrder.last_notified_price, competitor_price), competitor_price)
+        )
+        filters = [TrackedOrder.id == tracked_id, TrackedOrder.status.in_(("active", "outbid"))]
+        if expected_my_price is not None:
+            filters.append(TrackedOrder.my_price == expected_my_price)
+
         res = await self._session.execute(
             update(TrackedOrder)
-            .where(TrackedOrder.id == tracked_id, TrackedOrder.status.in_(("active", "outbid")))
+            .where(*filters)
             .values(
                 status="outbid",
                 outbid_count=TrackedOrder.outbid_count + 1,
-                last_notified_price=competitor_price,
+                last_notified_price=last_price_expr,
                 last_notified_at=notified_at,
                 updated_at=notified_at,
             )
@@ -256,13 +295,16 @@ class TrackingRepository:
         now: datetime,
         character_name: str | None = None,
         scope_location_id: str | None = None,
-    ) -> tuple[int, int, list[TrackedResolvedEvent]]:
+    ) -> tuple[int, int, list[TrackedResolvedEvent], bool]:
         """Upsert auto-synced own orders scoped by ``(character_name, location_id, auction_type)``.
 
         - Respects ``status='ignored'`` (never reactivates ignored orders).
         - Respects ``ignored_items`` blacklist (new matching orders start as ``ignored``).
-        - When ``is_full_snapshot`` is ``True``, closes only ``auto_sync`` active/outbid
-          orders in the matching scope (including empty ``orders == []`` snapshots).
+        - Adopts matching ``origin='manual'`` rows without ``my_order_id`` to prevent duplicates.
+        - Purges newly synced own ``my_order_id`` values from ``tracked_order_competitors``.
+        - When ``is_full_snapshot`` is ``True`` with valid scope, closes missing ``auto_sync``
+          ``active``/``outbid`` orders (emitting resolved events) AND missing ``ignored``/``paused``
+          orders to ``done``, and deletes closed own orders from ``market_orders``.
         - Manually created orders (``origin='manual'``) are NEVER auto-closed.
         """
         norm_char = _normalize_character_name(character_name)
@@ -275,12 +317,41 @@ class TrackingRepository:
 
         if filtered:
             ignored_set = await self._get_ignored_pairs_for_orders(filtered)
-            existing_rows = (
-                (await self._session.execute(select(TrackedOrder).where(TrackedOrder.my_order_id.in_(incoming_ids))))
-                .scalars()
-                .all()
-            )
+            existing_rows: list[TrackedOrder] = []
+            for start in range(0, len(incoming_ids), _CHUNK_SIZE):
+                id_chunk = incoming_ids[start : start + _CHUNK_SIZE]
+                chunk_rows = (
+                    (await self._session.execute(select(TrackedOrder).where(TrackedOrder.my_order_id.in_(id_chunk))))
+                    .scalars()
+                    .all()
+                )
+                existing_rows.extend(chunk_rows)
             existing_by_order_id = {row.my_order_id: row for row in existing_rows if row.my_order_id is not None}
+
+            # Load unadopted manual orders matching incoming items so /watch + myorders.ingest don't duplicate.
+            unmatched_items = list({o.item_id for o in filtered if o.order_id not in existing_by_order_id})
+            manual_by_key: dict[tuple[str, str, str, int, int], list[TrackedOrder]] = defaultdict(list)
+            for start in range(0, len(unmatched_items), _CHUNK_SIZE):
+                item_chunk = unmatched_items[start : start + _CHUNK_SIZE]
+                manual_filters = [
+                    TrackedOrder.origin == "manual",
+                    TrackedOrder.my_order_id.is_(None),
+                    TrackedOrder.auction_type == auction_type,
+                    TrackedOrder.status.in_(("active", "outbid")),
+                    TrackedOrder.item_id.in_(item_chunk),
+                ]
+                if norm_char is not None:
+                    manual_filters.append(
+                        or_(TrackedOrder.character_name.is_(None), TrackedOrder.character_name == norm_char)
+                    )
+                m_rows = (await self._session.execute(select(TrackedOrder).where(*manual_filters))).scalars().all()
+                for m_row in m_rows:
+                    manual_by_key[
+                        (m_row.item_id, m_row.location_id, m_row.auction_type, m_row.quality, m_row.my_price)
+                    ].append(m_row)
+            # Prefer exact character_name matches before NULL-character manual orders.
+            for candidates in manual_by_key.values():
+                candidates.sort(key=lambda r: 0 if (norm_char is not None and r.character_name == norm_char) else 1)
 
             to_insert: list[dict[str, object]] = []
             repriced_ids: list[uuid.UUID] = []
@@ -340,6 +411,16 @@ class TrackingRepository:
                         existing.status = "ignored" if is_blacklisted else "active"
                     existing.updated_at = now
                 else:
+                    match_key = (order.item_id, order.location_id, order.auction_type, order.quality, order.unit_price)
+                    manual_candidates = manual_by_key.get(match_key)
+                    if manual_candidates:
+                        adopted = manual_candidates.pop(0)
+                        adopted.my_order_id = order.order_id
+                        adopted.my_amount = order.amount
+                        if norm_char is not None:
+                            adopted.character_name = norm_char
+                        adopted.updated_at = now
+                        continue
                     to_insert.append(
                         {
                             "id": uuid.uuid4(),
@@ -359,13 +440,21 @@ class TrackingRepository:
                         }
                     )
 
-            if repriced_ids:
+            for start in range(0, len(repriced_ids), _CHUNK_SIZE):
+                chunk = repriced_ids[start : start + _CHUNK_SIZE]
                 await self._session.execute(
-                    delete(TrackedOrderCompetitor).where(TrackedOrderCompetitor.tracked_order_id.in_(repriced_ids))
+                    delete(TrackedOrderCompetitor).where(TrackedOrderCompetitor.tracked_order_id.in_(chunk))
                 )
 
-            if to_insert:
-                stmt = pg_insert(TrackedOrder).values(to_insert)
+            for start in range(0, len(incoming_ids), _CHUNK_SIZE):
+                id_chunk = incoming_ids[start : start + _CHUNK_SIZE]
+                await self._session.execute(
+                    delete(TrackedOrderCompetitor).where(TrackedOrderCompetitor.competitor_order_id.in_(id_chunk))
+                )
+
+            for start in range(0, len(to_insert), _CHUNK_SIZE):
+                insert_chunk = to_insert[start : start + _CHUNK_SIZE]
+                stmt = pg_insert(TrackedOrder).values(insert_chunk)
                 stmt = stmt.on_conflict_do_nothing(
                     index_elements=[TrackedOrder.my_order_id],
                     index_where=(TrackedOrder.my_order_id.is_not(None)),
@@ -373,8 +462,10 @@ class TrackingRepository:
                 await self._session.execute(stmt)
 
         closed = 0
+        snapshot_applied = True
         if is_full_snapshot:
             if norm_char is None or scope_location_id is None:
+                snapshot_applied = False
                 logger.warning(
                     "Skipping full-snapshot close for auction_type=%s because scope is incomplete "
                     "(character_name=%r, location_id=%r).",
@@ -398,13 +489,17 @@ class TrackingRepository:
                     last_notified_price=None,
                     last_notified_at=None,
                     updated_at=now,
-                ).returning(TrackedOrder.id)
-                closed_ids = list((await self._session.execute(close_stmt)).scalars().all())
+                ).returning(TrackedOrder.id, TrackedOrder.my_order_id)
+                closed_rows = (await self._session.execute(close_stmt)).all()
+                closed_ids = [row[0] for row in closed_rows]
+                closed_my_order_ids = [int(row[1]) for row in closed_rows if row[1] is not None]
                 closed = len(closed_ids)
                 if closed_ids:
-                    await self._session.execute(
-                        delete(TrackedOrderCompetitor).where(TrackedOrderCompetitor.tracked_order_id.in_(closed_ids))
-                    )
+                    for start in range(0, len(closed_ids), _CHUNK_SIZE):
+                        chunk = closed_ids[start : start + _CHUNK_SIZE]
+                        await self._session.execute(
+                            delete(TrackedOrderCompetitor).where(TrackedOrderCompetitor.tracked_order_id.in_(chunk))
+                        )
                     for cid in closed_ids:
                         resolved_events.append(
                             TrackedResolvedEvent(
@@ -415,8 +510,35 @@ class TrackingRepository:
                             )
                         )
 
+                # Retire vanished ignored/paused auto_sync orders to 'done' so they don't accumulate forever.
+                retire_stmt = update(TrackedOrder).where(
+                    TrackedOrder.origin == "auto_sync",
+                    TrackedOrder.auction_type == auction_type,
+                    TrackedOrder.character_name == norm_char,
+                    TrackedOrder.location_id == scope_location_id,
+                    TrackedOrder.status.in_(("ignored", "paused")),
+                )
+                if incoming_ids:
+                    retire_stmt = retire_stmt.where(TrackedOrder.my_order_id.notin_(incoming_ids))
+                retire_stmt = retire_stmt.values(
+                    status="done",
+                    outbid_count=0,
+                    last_notified_price=None,
+                    last_notified_at=None,
+                    updated_at=now,
+                ).returning(TrackedOrder.my_order_id)
+                retired_my_order_ids = [
+                    int(oid) for oid in (await self._session.execute(retire_stmt)).scalars().all() if oid is not None
+                ]
+                closed_my_order_ids.extend(retired_my_order_ids)
+
+                # Remove closed own orders from market_orders immediately so they can't act as stale competitors.
+                for start in range(0, len(closed_my_order_ids), _CHUNK_SIZE):
+                    oid_chunk = closed_my_order_ids[start : start + _CHUNK_SIZE]
+                    await self._session.execute(delete(MarketOrder).where(MarketOrder.order_id.in_(oid_chunk)))
+
         await self._session.flush()
-        return len(filtered), closed, resolved_events
+        return len(filtered), closed, resolved_events, snapshot_applied
 
     async def _get_ignored_pairs_for_orders(
         self,
@@ -425,8 +547,12 @@ class TrackingRepository:
         item_ids = list({o.item_id for o in orders})
         if not item_ids:
             return set()
-        rows = (await self._session.execute(select(IgnoredItem).where(IgnoredItem.item_id.in_(item_ids)))).scalars()
-        return {(row.item_id, row.location_id) for row in rows}
+        pairs: set[tuple[str, str]] = set()
+        for start in range(0, len(item_ids), _CHUNK_SIZE):
+            chunk = item_ids[start : start + _CHUNK_SIZE]
+            rows = (await self._session.execute(select(IgnoredItem).where(IgnoredItem.item_id.in_(chunk)))).scalars()
+            pairs.update((row.item_id, row.location_id) for row in rows)
+        return pairs
 
     # --- Ignored items ---
 

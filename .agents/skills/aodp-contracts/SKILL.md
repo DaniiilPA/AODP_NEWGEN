@@ -57,7 +57,7 @@ HTTP upload wrapper (`MarketUpload`):
 }
 ```
 Important notes:
-- **`LocationId` is a string** with leading zeros (e.g., `"0007"` Thetford, `"1002"` Lymhurst, `"2004"` Bridgewatch, `"3003"` Black Market, `"3005"` Caerleon, `"4002"` Fort Sterling, `"5003"` Brecilien — verify full list from `world.txt`). **Store as `VARCHAR(32)`!**
+- **`LocationId` is a string** with leading zeros (e.g., `"0007"` Thetford, `"1002"` Lymhurst, `"2004"` Bridgewatch, `"3003"` Black Market, `"3005"` Caerleon, `"4002"` Fort Sterling, `"5003"` Brecilien — verify full list from `world.txt`). **Store as `VARCHAR(64)`!**
 - **`AuctionType`:** `"request"` = Buy order, `"offer"` = Sell order.
 - **`QualityLevel`:** `1` Normal, `2` Good, `3` Outstanding, `4` Excellent, `5` Masterpiece.
 - **`UnitPriceSilver`:** **Source-dependent!** Direct HTTP `-i` (`my_client`) sends values **scaled by `10000`** (`7387690000` -> `738769` silver), while live AODP NATS (`aodp_nats`) sends **already whole silver** (`111` -> `111` silver). Both were verified live on `2026-12-21` — see Section 5 comparison table before writing normalization logic!
@@ -76,6 +76,8 @@ Our backend exposes `POST /<INGEST_SECRET>/myorders.ingest` accepting a snapshot
 ```json
 {
   "AuctionType": "request",
+  "CharacterName": "MainTrader",
+  "LocationId": "3005",
   "IsFullSnapshot": true,
   "Orders": [
     {
@@ -110,7 +112,7 @@ Captured directly from `nats.albion-online-data.com:34222` using `scripts/probe_
 - **Top-level shape:** single order JSON object per NATS message (NOT wrapped in `{"Orders": [...]}` like HTTP `-i`).
 - **Exact fields:** `Id` (`int`), `ItemTypeId` (`str`), `ItemGroupTypeId` (`str`), `LocationId` (`int`), `QualityLevel` (`int`), `EnchantmentLevel` (`int`), `UnitPriceSilver` (`int`), `Amount` (`int`), `AuctionType` (`"request" | "offer"`), `Expires` (`str`, naive ISO-8601 UTC timestamp such as `"2027-01-20T13:20:46.049312"`).
 - **`UnitPriceSilver` scaling:** **Already whole silver** in live AODP NATS (`T4_BUTTER` buy orders observed at `111`, `100`, `68`, matching `markethistories.deduped` `SilverAmount / ItemAmount`: `390850 / 1232 ≈ 317`, `544 / 8 = 68`). Do **NOT** divide NATS `marketorders.deduped` `UnitPriceSilver` by `10000`! (By contrast, direct HTTP `-i` payloads are scaled by `10000` — see the comparison table below.)
-- **`LocationId` type:** arrives as **`int`** (e.g., `2004`) on NATS, even though HTTP upload JSON and `albiondata-client` use strings with leading zeros (e.g., `"0007"`). Stage 2 normalization must accept `int | str` and normalize to zero-padded `VARCHAR(32)` strings (e.g., `7` -> `"0007"`).
+- **`LocationId` type:** arrives as **`int`** (e.g., `2004`) on NATS, even though HTTP upload JSON and `albiondata-client` use strings with leading zeros (e.g., `"0007"`). Stage 2 normalization must accept `int | str` and normalize to zero-padded `VARCHAR(64)` strings (e.g., `7` -> `"0007"`).
 
 ### `markethistories.deduped` (`tests/fixtures/nats_markethistories_deduped.json`, 3 samples)
 - **Top-level shape:** object with `AlbionId` (`int`), `AlbionIdString` (`str`, e.g., `"T4_BUTTER"`, `"T8_2H_TOOL_SICKLE_AVALON"`, `"T8_BUTTER"`), `LocationId` (`int`, e.g., `2004`), `QualityLevel` (`int`), `Timescale` (`int`, observed `2` = 6-hour buckets), and `MarketHistories` (`list[dict]`).

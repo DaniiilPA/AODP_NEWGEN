@@ -119,8 +119,12 @@ def evaluate_outbid(
 
     if tracked.seen_competitors:
         seen_map = dict(tracked.seen_competitors)
-        if seen_map.get(competitor.order_id) == competitor.unit_price:
-            return OutbidDecision(should_alert=False, reason="already_notified")
+        prev_price = seen_map.get(competitor.order_id)
+        if prev_price is not None:
+            if tracked.auction_type == "request" and competitor.unit_price <= prev_price:
+                return OutbidDecision(should_alert=False, reason="already_notified")
+            if tracked.auction_type == "offer" and competitor.unit_price >= prev_price:
+                return OutbidDecision(should_alert=False, reason="already_notified")
         return OutbidDecision(should_alert=True, reason=reason, diff=diff, is_repeat=True)
 
     # Legacy fallback when seen_competitors is empty and only last_notified_price was set.
