@@ -29,10 +29,12 @@ from app.core.tg_formatting import (
 from app.db.session import dispose_engine, get_session_factory
 from app.infra.nats_bus import EventBus, NatsEventBus
 from app.repositories.catalog_repo import CatalogRepository
+from app.repositories.market_repo import MarketRepository
 from app.repositories.tracking_repo import TrackingRepository
 from app.schemas.events import (
     SUBJECT_ALERT_OUTBID,
     SUBJECT_TRACKED_RESOLVED,
+    MarketSource,
     OutbidAlertEvent,
     TrackedResolvedEvent,
 )
@@ -70,7 +72,7 @@ class TgNotifierService:
         self._allowed_chat_ids = list(allowed_chat_ids)
         self._debounce_seconds = debounce_seconds
         self._order_locks: dict[uuid.UUID, _LockEntry] = {}
-        self._pending_events: dict[uuid.UUID, bytes] = {}
+        self._pending_events: dict[uuid.UUID, tuple[datetime, bytes]] = {}
         self._debounce_tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._inflight_tasks: set[asyncio.Task[None]] = set()
 
@@ -102,7 +104,7 @@ class TgNotifierService:
             return
 
         oid = event.tracked_order_id
-        self._pending_events[oid] = raw
+        self._pending_events[oid] = (event.detected_at, raw)
         if oid not in self._debounce_tasks or self._debounce_tasks[oid].done():
             self._debounce_tasks[oid] = asyncio.create_task(self._flush_debounced_order(oid))
 
@@ -114,8 +116,9 @@ class TgNotifierService:
             # never cancels an in-flight Telegram send between send_html and upsert_alert.
             if self._debounce_tasks.get(oid) is current:
                 self._debounce_tasks.pop(oid, None)
-            raw = self._pending_events.pop(oid, None)
-            if raw is not None:
+            entry = self._pending_events.pop(oid, None)
+            if entry is not None:
+                _, raw = entry
                 if current is not None:
                     self._inflight_tasks.add(current)
                 await self.handle_outbid_event_bytes(raw)
@@ -145,7 +148,7 @@ class TgNotifierService:
 
         pending = list(self._pending_events.values())
         self._pending_events.clear()
-        for raw in pending:
+        for _, raw in pending:
             with suppress(Exception):
                 await self.handle_outbid_event_bytes(raw)
 
@@ -213,6 +216,7 @@ class TgNotifierService:
 
             msg_by_chat = {a.chat_id: a.message_id for a in existing_alerts}
             delivered = 0
+            sent_in_loop: list[tuple[int, int]] = []
 
             for chat_id in self._allowed_chat_ids:
                 existing_msg_id = msg_by_chat.get(chat_id)
@@ -253,17 +257,20 @@ class TgNotifierService:
                         await session.commit()
                 except IntegrityError:
                     logger.info(
-                        "Tracked order %s was deleted while delivering alert to chat_id=%s; closing message.",
+                        "Tracked order %s was deleted while delivering alert to chat_id=%s; closing sent messages.",
                         event.tracked_order_id,
                         chat_id,
                     )
-                    with suppress(Exception):
-                        await self._sender.delete_or_close(
-                            chat_id=chat_id,
-                            message_id=sent_msg_id,
-                            fallback_text=format_resolved_fallback(reason="deleted"),
-                        )
-                    return delivered
+                    fallback = format_resolved_fallback(reason="deleted")
+                    for cleanup_chat_id, cleanup_msg_id in [*sent_in_loop, (chat_id, sent_msg_id)]:
+                        with suppress(Exception):
+                            await self._sender.delete_or_close(
+                                chat_id=cleanup_chat_id,
+                                message_id=cleanup_msg_id,
+                                fallback_text=fallback,
+                            )
+                    return 0
+                sent_in_loop.append((chat_id, sent_msg_id))
                 delivered += 1
 
             return delivered
@@ -276,43 +283,299 @@ class TgNotifierService:
             logger.warning("Skipping malformed TrackedResolvedEvent (%d error(s)).", exc.error_count())
             return 0
 
-        # Cancel any queued debounced outbid event for this resolved order.
-        self._pending_events.pop(event.tracked_order_id, None)
-        pending_task = self._debounce_tasks.pop(event.tracked_order_id, None)
-        if pending_task is not None:
-            pending_task.cancel()
+        # Cancel any queued debounced outbid event that is not newer than this resolution.
+        pending = self._pending_events.get(event.tracked_order_id)
+        if pending is None or pending[0] <= event.resolved_at:
+            self._pending_events.pop(event.tracked_order_id, None)
+            pending_task = self._debounce_tasks.pop(event.tracked_order_id, None)
+            if pending_task is not None:
+                pending_task.cancel()
 
         async with self._acquire_order_lock(event.tracked_order_id):
             async with self._session_factory() as session:
-                alerts = await TrackingRepository(session).get_alerts_for_order(event.tracked_order_id)
+                tracking = TrackingRepository(session)
+                order_row = await tracking.get_by_id(event.tracked_order_id)
+                if (
+                    event.reason != "deleted"
+                    and order_row is not None
+                    and order_row.status == "outbid"
+                    and order_row.last_notified_at is not None
+                    and order_row.last_notified_at > event.resolved_at
+                ):
+                    return 0
+                alerts = await tracking.get_alerts_for_order(event.tracked_order_id)
 
-            if not alerts:
+            db_chat_ids = {a.chat_id for a in alerts}
+            targets: dict[int, int] = {a.chat_id: a.message_id for a in alerts}
+            for cid, mid in event.alert_targets:
+                targets.setdefault(cid, mid)
+
+            if not targets:
                 return 0
 
             fallback = format_resolved_fallback(reason=event.reason, new_price=event.new_price)
-            closed_chat_ids: list[int] = []
-            for alert in alerts:
+            closed_count = 0
+            closed_db_chat_ids: list[int] = []
+            for chat_id, message_id in targets.items():
                 try:
                     await self._sender.delete_or_close(
-                        chat_id=alert.chat_id,
-                        message_id=alert.message_id,
+                        chat_id=chat_id,
+                        message_id=message_id,
                         fallback_text=fallback,
                     )
-                    closed_chat_ids.append(alert.chat_id)
+                    closed_count += 1
+                    if chat_id in db_chat_ids:
+                        closed_db_chat_ids.append(chat_id)
                 except Exception:
                     logger.exception(
                         "Failed closing alert card chat_id=%s message_id=%s.",
-                        alert.chat_id,
-                        alert.message_id,
+                        chat_id,
+                        message_id,
                     )
 
-            if closed_chat_ids:
+            if closed_db_chat_ids:
                 async with self._session_factory() as session:
                     tracking = TrackingRepository(session)
-                    for chat_id in closed_chat_ids:
+                    for chat_id in closed_db_chat_ids:
                         await tracking.delete_alert_for_chat(tracked_id=event.tracked_order_id, chat_id=chat_id)
                     await session.commit()
-            return len(closed_chat_ids)
+            return closed_count
+
+    async def reconcile_alerts(self) -> tuple[int, int]:
+        """Reconcile DB alert cards against ``tracked_orders`` after restarts or delivery errors.
+
+        Pass 1 closes lingering alert cards whose tracked order is no longer ``outbid``.
+        Pass 2 sends missing alert cards for ``outbid`` orders to non-paused allowed chats.
+        """
+        closed_count = 0
+        sent_count = 0
+        now = datetime.now(UTC)
+
+        # Pass 1: close stale alert cards for orders no longer in 'outbid' status.
+        async with self._session_factory() as session:
+            stale_rows = await TrackingRepository(session).list_stale_alerts()
+        stale_by_order: dict[uuid.UUID, list[tuple[int, int, str]]] = {}
+        for tid, chat_id, msg_id, status in stale_rows:
+            stale_by_order.setdefault(tid, []).append((chat_id, msg_id, status))
+
+        for tid in stale_by_order:
+            async with self._acquire_order_lock(tid):
+                async with self._session_factory() as session:
+                    tracking = TrackingRepository(session)
+                    order_row = await tracking.get_by_id(tid)
+                    if order_row is not None and order_row.status == "outbid":
+                        continue
+                    alerts = await tracking.get_alerts_for_order(tid)
+                    if not alerts:
+                        continue
+                    status_val = order_row.status if order_row is not None else "deleted"
+                if status_val == "ignored":
+                    reason = "ignored"
+                elif status_val in ("done", "paused"):
+                    reason = "closed"
+                elif status_val == "active":
+                    reason = "repriced"
+                else:
+                    reason = "deleted"
+                fallback = format_resolved_fallback(reason=reason)
+                closed_chat_ids: list[int] = []
+                for alert in alerts:
+                    try:
+                        await self._sender.delete_or_close(
+                            chat_id=alert.chat_id,
+                            message_id=alert.message_id,
+                            fallback_text=fallback,
+                        )
+                        closed_chat_ids.append(alert.chat_id)
+                        closed_count += 1
+                    except Exception:
+                        logger.exception(
+                            "Reconcile failed closing stale alert chat_id=%s message_id=%s.",
+                            alert.chat_id,
+                            alert.message_id,
+                        )
+                if closed_chat_ids:
+                    async with self._session_factory() as session:
+                        tracking = TrackingRepository(session)
+                        for chat_id in closed_chat_ids:
+                            await tracking.delete_alert_for_chat(tracked_id=tid, chat_id=chat_id)
+                        await session.commit()
+
+        # Pass 2: deliver missing cards for 'outbid' orders to non-paused allowed chats.
+        async with self._session_factory() as session:
+            tracking = TrackingRepository(session)
+            outbid_orders = await tracking.list_outbid_orders_for_reconcile()
+            paused_chats = await tracking.list_paused_chat_ids()
+            alerts_by_order = await tracking.list_alerts_for_orders([o.id for o in outbid_orders])
+
+        target_chats = [cid for cid in self._allowed_chat_ids if cid not in paused_chats]
+        if not target_chats:
+            return closed_count, sent_count
+
+        for order in outbid_orders:
+            existing_chat_ids = {a.chat_id for a in alerts_by_order.get(order.id, [])}
+            if all(cid in existing_chat_ids for cid in target_chats):
+                continue
+
+            async with self._acquire_order_lock(order.id):
+                async with self._session_factory() as session:
+                    tracking = TrackingRepository(session)
+                    order_row = await tracking.get_by_id(order.id)
+                    if order_row is None or order_row.status != "outbid":
+                        continue
+                    current_alerts = await tracking.get_alerts_for_order(order.id)
+                    current_paused = await tracking.list_paused_chat_ids()
+                    current_chat_ids = {a.chat_id for a in current_alerts}
+                    still_missing = [
+                        cid
+                        for cid in self._allowed_chat_ids
+                        if cid not in current_paused and cid not in current_chat_ids
+                    ]
+                    if not still_missing:
+                        continue
+
+                    catalog = CatalogRepository(session)
+                    item = await catalog.get_item_by_unique_name(order_row.item_id)
+                    loc = await catalog.get_location_by_id(order_row.location_id)
+                    own_ids = list(await tracking.list_all_own_order_ids(recent_done_hours=settings.ORDER_TTL_HOURS))
+                    if order_row.my_order_id is not None and order_row.my_order_id not in own_ids:
+                        own_ids.append(order_row.my_order_id)
+
+                    top_rows, total_count, total_amount = await MarketRepository(session).get_competing_orders(
+                        item_id=order_row.item_id,
+                        location_id=order_row.location_id,
+                        auction_type=order_row.auction_type,
+                        tracked_quality=order_row.quality,
+                        my_price=order_row.my_price,
+                        exclude_order_ids=own_ids,
+                        now=now,
+                        limit=5,
+                        freshness_minutes=settings.COMPETITOR_FRESHNESS_MINUTES,
+                    )
+
+                    item_label = resolve_item_label(
+                        order_row.item_id,
+                        item.name_ru if item else None,
+                        item.name_en if item else None,
+                    )
+                    city_name = resolve_city_name(order_row.location_id, loc.name if loc else None)
+                    tracked_id = order_row.id
+                    item_id = order_row.item_id
+                    auction_type = order_row.auction_type
+                    quality = order_row.quality
+                    character_name = order_row.character_name
+                    my_price = order_row.my_price
+                    outbid_count = max(order_row.outbid_count, 1)
+                    last_notified_price = order_row.last_notified_price
+
+                competitors: list[FormattedCompetitor] = []
+                best_comp_price: int | None = None
+                source: MarketSource = "aodp_nats"
+                if total_count > 0 and top_rows:
+                    for comp in top_rows:
+                        row_diff = (
+                            (comp.unit_price - my_price) if auction_type == "request" else (my_price - comp.unit_price)
+                        )
+                        competitors.append(
+                            FormattedCompetitor(
+                                unit_price=comp.unit_price,
+                                amount=comp.amount,
+                                diff=max(row_diff, 1),
+                                quality=comp.quality,
+                                updated_at=comp.updated_at,
+                            )
+                        )
+                    best_comp_price = int(top_rows[0].unit_price)
+                    source = "my_client" if top_rows[0].source == "my_client" else "aodp_nats"
+                elif last_notified_price is not None and (
+                    (auction_type == "request" and last_notified_price > my_price)
+                    or (auction_type == "offer" and last_notified_price < my_price)
+                ):
+                    diff = (
+                        (last_notified_price - my_price)
+                        if auction_type == "request"
+                        else (my_price - last_notified_price)
+                    )
+                    competitors = [
+                        FormattedCompetitor(
+                            unit_price=last_notified_price,
+                            amount=1,
+                            diff=max(diff, 1),
+                            quality=quality,
+                            updated_at=None,
+                        )
+                    ]
+                    best_comp_price = last_notified_price
+                    total_count = 1
+                    total_amount = 1
+                else:
+                    continue
+
+                suggested_reprice = (
+                    min(best_comp_price + 1, _MAX_PG_INT64)
+                    if auction_type == "request"
+                    else max(best_comp_price - 1, 1)
+                )
+                text = format_outbid_card(
+                    item_id=item_id,
+                    item_label=item_label,
+                    location_name=city_name,
+                    auction_type=auction_type,
+                    quality=quality,
+                    character_name=character_name,
+                    my_price=my_price,
+                    outbid_count=outbid_count,
+                    total_competitors_count=total_count,
+                    total_competitors_amount=total_amount,
+                    competitors=competitors,
+                    source=source,
+                    now=now,
+                )
+                keyboard = build_outbid_keyboard(
+                    tracked_id=tracked_id,
+                    auction_type=auction_type,
+                    suggested_reprice=suggested_reprice,
+                )
+
+                sent_in_loop: list[tuple[int, int]] = []
+                order_sent = 0
+                aborted = False
+                for chat_id in still_missing:
+                    try:
+                        sent_msg_id = await self._sender.send_html(
+                            chat_id=chat_id,
+                            text=text,
+                            reply_markup=keyboard,
+                        )
+                    except Exception:
+                        logger.exception("Reconcile failed sending missing alert to chat_id=%s.", chat_id)
+                        continue
+                    try:
+                        async with self._session_factory() as session:
+                            await TrackingRepository(session).upsert_alert(
+                                tracked_id=tracked_id,
+                                chat_id=chat_id,
+                                message_id=sent_msg_id,
+                                now=now,
+                            )
+                            await session.commit()
+                    except IntegrityError:
+                        fallback = format_resolved_fallback(reason="deleted")
+                        for cleanup_chat_id, cleanup_msg_id in [*sent_in_loop, (chat_id, sent_msg_id)]:
+                            with suppress(Exception):
+                                await self._sender.delete_or_close(
+                                    chat_id=cleanup_chat_id,
+                                    message_id=cleanup_msg_id,
+                                    fallback_text=fallback,
+                                )
+                        aborted = True
+                        break
+                    sent_in_loop.append((chat_id, sent_msg_id))
+                    order_sent += 1
+                if not aborted:
+                    sent_count += order_sent
+
+        return closed_count, sent_count
 
 
 def build_dispatcher(
@@ -346,8 +609,17 @@ async def _run_main() -> None:
         with suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
 
+    notifier_ref: list[TgNotifierService] = []
+
+    async def _on_reconnect() -> None:
+        if notifier_ref:
+            try:
+                await notifier_ref[0].reconcile_alerts()
+            except Exception:
+                logger.exception("Error reconciling Telegram alerts after NATS reconnect.")
+
     session_factory = get_session_factory()
-    event_bus = NatsEventBus(settings.LOCAL_NATS_URL)
+    event_bus = NatsEventBus(settings.LOCAL_NATS_URL, on_reconnect=_on_reconnect)
     bot = Bot(token=token)
     sender = ThrottledTelegramSender(bot)
     notifier = TgNotifierService(
@@ -356,6 +628,7 @@ async def _run_main() -> None:
         allowed_chat_ids=allowed_chat_ids,
         debounce_seconds=0.35,
     )
+    notifier_ref.append(notifier)
     dp = build_dispatcher(
         session_factory=session_factory,
         event_bus=event_bus,
@@ -377,16 +650,34 @@ async def _run_main() -> None:
             with suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=30.0)
 
+    async def _reconcile_loop() -> None:
+        while not stop_event.is_set():
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+            if stop_event.is_set():
+                break
+            try:
+                await notifier.reconcile_alerts()
+            except Exception:
+                logger.exception("Error during periodic Telegram alert reconciliation.")
+
     polling_task: asyncio.Task[None] | None = None
     stop_task: asyncio.Task[bool] | None = None
     hb_task: asyncio.Task[None] | None = None
+    reconcile_task: asyncio.Task[None] | None = None
     try:
         await event_bus.connect()
         await event_bus.subscribe(SUBJECT_ALERT_OUTBID, _on_outbid)
         await event_bus.subscribe(SUBJECT_TRACKED_RESOLVED, _on_resolved)
 
+        try:
+            await notifier.reconcile_alerts()
+        except Exception:
+            logger.exception("Initial Telegram alert reconciliation failed; continuing startup.")
+
         touch_heartbeat(heartbeat_path)
         hb_task = asyncio.create_task(_heartbeat_loop())
+        reconcile_task = asyncio.create_task(_reconcile_loop())
         polling_task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
         stop_task = asyncio.create_task(stop_event.wait())
         done, _ = await asyncio.wait({polling_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -406,9 +697,10 @@ async def _run_main() -> None:
                 await stop_task
             polling_task.result()
     finally:
-        if hb_task is not None:
-            hb_task.cancel()
-            await asyncio.gather(hb_task, return_exceptions=True)
+        for bg_task in (reconcile_task, hb_task):
+            if bg_task is not None:
+                bg_task.cancel()
+                await asyncio.gather(bg_task, return_exceptions=True)
         await notifier.drain_pending()
         await event_bus.close()
         await bot.session.close()

@@ -127,19 +127,40 @@ def build_orders_list_keyboard(
 
 
 def build_order_detail_keyboard(*, tracked_id: uuid.UUID, status: str) -> InlineKeyboardMarkup:
-    """Build management buttons for a single tracked order."""
+    """Build management buttons appropriate for a single tracked order's current status."""
     tid_hex = tracked_id.hex
-    toggle_btn = (
+    back_row = [
         InlineKeyboardButton(
-            text="▶️ Вернуть в отслежку",
-            callback_data=OrderItemCB(action="unig", tid=tid_hex).pack(),
+            text="⬅️ К списку",
+            callback_data=OrdersNavCB(view="menu", loc="", page=0).pack(),
         )
-        if status == "ignored"
-        else InlineKeyboardButton(
-            text="❌ Не отслеживать",
-            callback_data=OrderItemCB(action="ig", tid=tid_hex).pack(),
+    ]
+    if status == "done":
+        return InlineKeyboardMarkup(inline_keyboard=[back_row])
+
+    if status == "ignored":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="▶️ Вернуть в отслежку",
+                        callback_data=OrderItemCB(action="unig", tid=tid_hex).pack(),
+                    ),
+                    InlineKeyboardButton(
+                        text="🗑 Завершить",
+                        callback_data=OrderItemCB(action="dn", tid=tid_hex).pack(),
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🚫 Игнорить предмет",
+                        callback_data=OrderItemCB(action="igi", tid=tid_hex).pack(),
+                    )
+                ],
+                back_row,
+            ]
         )
-    )
+
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -147,7 +168,10 @@ def build_order_detail_keyboard(*, tracked_id: uuid.UUID, status: str) -> Inline
                     text="✏️ Изменить цену",
                     callback_data=AlertActionCB(action="rc", tid=tid_hex, price=0).pack(),
                 ),
-                toggle_btn,
+                InlineKeyboardButton(
+                    text="❌ Не отслеживать",
+                    callback_data=OrderItemCB(action="ig", tid=tid_hex).pack(),
+                ),
             ],
             [
                 InlineKeyboardButton(
@@ -159,12 +183,7 @@ def build_order_detail_keyboard(*, tracked_id: uuid.UUID, status: str) -> Inline
                     callback_data=OrderItemCB(action="dn", tid=tid_hex).pack(),
                 ),
             ],
-            [
-                InlineKeyboardButton(
-                    text="⬅️ К списку",
-                    callback_data=OrdersNavCB(view="menu", loc="", page=0).pack(),
-                )
-            ],
+            back_row,
         ]
     )
 

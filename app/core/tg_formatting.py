@@ -327,14 +327,42 @@ def format_order_detail(order: FormattedTrackedOrder) -> str:
     return clamp_message("\n".join(lines))
 
 
-def format_orderbook_card(*, item_label: str, rows: Sequence[FormattedBookRow]) -> str:
+def format_order_button_label(
+    *,
+    status: str,
+    auction_type: str,
+    item_label: str,
+    my_price: int,
+    max_len: int = 40,
+) -> str:
+    """Build a compact button label keeping status icon, side, and full price visible."""
+    icon = _status_icon(status)
+    side = "BUY" if auction_type == "request" else "SELL"
+    prefix = f"{icon} {side} "
+    suffix = f" ({format_silver(my_price)})"
+    name_budget = max_len - len(prefix) - len(suffix)
+    if name_budget <= 1:
+        return f"{prefix}{suffix.lstrip()}"[:max_len]
+    short_name = item_label
+    if len(short_name) > name_budget:
+        short_name = short_name[: name_budget - 1].rstrip() + "…"
+    return f"{prefix}{short_name}{suffix}"
+
+
+def format_orderbook_card(
+    *,
+    item_label: str,
+    rows: Sequence[FormattedBookRow],
+    now: datetime | None = None,
+) -> str:
     """Render a cross-city best buy/sell summary for ``/book``."""
     lines = [f"📖 <b>Стакан: {html.escape(item_label)}</b>", ""]
     for row in rows:
         buy = f"<code>{format_silver(row.best_buy)}</code>" if row.best_buy is not None else "—"
         sell = f"<code>{format_silver(row.best_sell)}</code>" if row.best_sell is not None else "—"
         spread = f" (спред {format_silver(row.spread)})" if row.spread is not None else ""
-        lines.append(f"• <b>{html.escape(row.location_name)}</b>: Buy {buy} / Sell {sell}{spread}")
+        age = f" · {_fmt_age(row.updated_at, now)}" if now is not None and row.updated_at is not None else ""
+        lines.append(f"• <b>{html.escape(row.location_name)}</b>: Buy {buy} / Sell {sell}{spread}{age}")
     return clamp_message("\n".join(lines))
 
 

@@ -13,6 +13,7 @@ from app.core.config import settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.core.normalization import NormalizedMarketOrder, normalize_location_id, normalize_market_order
 from app.core.outbid_rules import CompetitorOrderSnapshot, TrackedOrderSnapshot, evaluate_outbid
+from app.db.models.market import MarketOrder
 from app.infra.nats_bus import EventBus
 from app.repositories.market_repo import MarketRepository
 from app.repositories.tracking_repo import TrackingRepository
@@ -22,6 +23,7 @@ from app.schemas.events import (
     SUBJECT_TRACKED_CHANGED,
     SUBJECT_TRACKED_RESOLVED,
     CompetingOrderSummary,
+    MarketSource,
     OrderUpsertedEvent,
     OutbidAlertEvent,
     ResolvedReason,
@@ -151,7 +153,7 @@ class TrackedOrderService:
         now: datetime | None = None,
     ) -> TrackedResolvedEvent:
         """Delete a tracked order or raise ``NotFoundError``."""
-        deleted = await self._repo.delete_order(tracked_id)
+        deleted, alert_targets = await self._repo.delete_order(tracked_id)
         if not deleted:
             raise NotFoundError(f"Tracked order '{tracked_id}' not found")
         return TrackedResolvedEvent(
@@ -159,6 +161,7 @@ class TrackedOrderService:
             reason="deleted",
             new_price=None,
             resolved_at=now or datetime.now(UTC),
+            alert_targets=alert_targets,
         )
 
     async def sync_my_orders(
@@ -275,8 +278,14 @@ class TrackedOrderService:
         resolved_events = await self._repo.ignore_orders_for_item(item_id=item_id, location_id=loc, now=ts)
         return IgnoredItemResponse.model_validate(row), resolved_events
 
-    async def remove_ignored_item(self, *, item_id: str, location_id: str = "") -> None:
-        """Remove an item (or item+location) from ``ignored_items``."""
+    async def remove_ignored_item(
+        self,
+        *,
+        item_id: str,
+        location_id: str = "",
+        now: datetime | None = None,
+    ) -> int:
+        """Remove an item (or item+location) from ``ignored_items`` and reactivate uncovered orders."""
         loc = ""
         if location_id.strip():
             norm_loc = normalize_location_id(location_id)
@@ -286,6 +295,11 @@ class TrackedOrderService:
         removed = await self._repo.remove_ignored_item(item_id=item_id.strip(), location_id=loc)
         if not removed:
             raise NotFoundError(f"Ignored item '{item_id}' (location='{loc}') not found")
+        return await self._repo.reactivate_ignored_orders_for_item(
+            item_id=item_id.strip(),
+            location_id=loc,
+            now=now or datetime.now(UTC),
+        )
 
     # --- Heartbeats & bus publishing ---
 
@@ -439,48 +453,6 @@ class OrderWatcherService:
                 updated_candidates.append(tracked)
                 continue
 
-            new_outbid_count = await repo.mark_outbid_notified(
-                tracked_id=tracked.id,
-                competitor_order_id=competitor.order_id,
-                competitor_price=competitor.unit_price,
-                competitor_amount=competitor.amount,
-                notified_at=check_time,
-                expected_my_price=tracked.my_price,
-                auction_type=tracked.auction_type,
-            )
-            if new_outbid_count is None:
-                # Order was concurrently deleted, repriced, or transitioned out of active/outbid; evict from cache.
-                cache_dirty = True
-                continue
-
-            cache_dirty = True
-            seen_map = dict(tracked.seen_competitors)
-            seen_map[competitor.order_id] = competitor.unit_price
-            new_seen = tuple(sorted(seen_map.items()))
-            next_last_price = (
-                max(tracked.last_notified_price or competitor.unit_price, competitor.unit_price)
-                if tracked.auction_type == "request"
-                else min(tracked.last_notified_price or competitor.unit_price, competitor.unit_price)
-            )
-
-            updated_candidates.append(
-                TrackedOrderSnapshot(
-                    id=tracked.id,
-                    item_id=tracked.item_id,
-                    location_id=tracked.location_id,
-                    quality=tracked.quality,
-                    auction_type=tracked.auction_type,
-                    my_price=tracked.my_price,
-                    my_order_id=tracked.my_order_id,
-                    status="outbid",
-                    last_notified_price=next_last_price,
-                    muted_until=tracked.muted_until,
-                    character_name=tracked.character_name,
-                    outbid_count=new_outbid_count,
-                    seen_competitors=new_seen,
-                )
-            )
-
             top_summaries: list[CompetingOrderSummary] = []
             total_count = 1
             total_amount = competitor.amount
@@ -488,6 +460,7 @@ class OrderWatcherService:
             best_competitor_amount = competitor.amount
             best_competitor_order_id = competitor.order_id
             best_diff = decision.diff
+            db_best_price: int | None = None
 
             if market_repo is not None:
                 exclude_ids = list(self._own_order_ids | ({tracked.my_order_id} if tracked.my_order_id else set()))
@@ -525,6 +498,54 @@ class OrderWatcherService:
                     best_competitor_amount = top_summaries[0].amount
                     best_competitor_order_id = top_summaries[0].order_id
                     best_diff = top_summaries[0].diff
+                    db_best_price = best_competitor_price
+
+            new_outbid_count = await repo.mark_outbid_notified(
+                tracked_id=tracked.id,
+                competitor_order_id=competitor.order_id,
+                competitor_price=competitor.unit_price,
+                competitor_amount=competitor.amount,
+                notified_at=check_time,
+                expected_my_price=tracked.my_price,
+                auction_type=tracked.auction_type,
+                best_price=db_best_price,
+            )
+            if new_outbid_count is None:
+                # Order was concurrently deleted, repriced, or transitioned out of active/outbid; evict from cache.
+                cache_dirty = True
+                continue
+
+            cache_dirty = True
+            seen_map = dict(tracked.seen_competitors)
+            seen_map[competitor.order_id] = competitor.unit_price
+            new_seen = tuple(sorted(seen_map.items()))
+            next_last_price = (
+                db_best_price
+                if db_best_price is not None
+                else (
+                    max(tracked.last_notified_price or competitor.unit_price, competitor.unit_price)
+                    if tracked.auction_type == "request"
+                    else min(tracked.last_notified_price or competitor.unit_price, competitor.unit_price)
+                )
+            )
+
+            updated_candidates.append(
+                TrackedOrderSnapshot(
+                    id=tracked.id,
+                    item_id=tracked.item_id,
+                    location_id=tracked.location_id,
+                    quality=tracked.quality,
+                    auction_type=tracked.auction_type,
+                    my_price=tracked.my_price,
+                    my_order_id=tracked.my_order_id,
+                    status="outbid",
+                    last_notified_price=next_last_price,
+                    muted_until=tracked.muted_until,
+                    character_name=tracked.character_name,
+                    outbid_count=new_outbid_count,
+                    seen_competitors=new_seen,
+                )
+            )
 
             if not top_summaries:
                 top_summaries = [
@@ -562,6 +583,164 @@ class OrderWatcherService:
 
         pending = PendingCacheUpdate(key=key, snapshots=updated_candidates) if cache_dirty else None
         return alerts, pending
+
+    async def recheck_active_orders_against_market(
+        self,
+        *,
+        repo: TrackingRepository,
+        market_repo: MarketRepository,
+        now: datetime | None = None,
+    ) -> tuple[list[OutbidAlertEvent], list[PendingCacheUpdate]]:
+        """Check all ``active`` cached orders against fresh ``market_orders`` and emit alerts."""
+        check_time = now or datetime.now(UTC)
+        alerts: list[OutbidAlertEvent] = []
+        pending_updates: list[PendingCacheUpdate] = []
+
+        for key, candidates in list(self._cache.items()):
+            if not any(t.status == "active" for t in candidates):
+                continue
+
+            updated_candidates: list[TrackedOrderSnapshot] = []
+            cache_dirty = False
+            for tracked in candidates:
+                if tracked.status != "active":
+                    updated_candidates.append(tracked)
+                    continue
+                if tracked.muted_until is not None and check_time < tracked.muted_until:
+                    updated_candidates.append(tracked)
+                    continue
+
+                top_rows: list[MarketOrder] = []
+                db_count = 0
+                db_amount = 0
+                for _ in range(5):
+                    exclude_ids = list(self._own_order_ids | ({tracked.my_order_id} if tracked.my_order_id else set()))
+                    top_rows, db_count, db_amount = await market_repo.get_competing_orders(
+                        item_id=tracked.item_id,
+                        location_id=tracked.location_id,
+                        auction_type=tracked.auction_type,
+                        tracked_quality=tracked.quality,
+                        my_price=tracked.my_price,
+                        exclude_order_ids=exclude_ids,
+                        now=check_time,
+                        limit=5,
+                        freshness_minutes=self._competitor_freshness_minutes,
+                    )
+                    if db_count == 0 or not top_rows:
+                        break
+                    if await repo.get_by_my_order_id(top_rows[0].order_id) is None:
+                        break
+                    self._own_order_ids = self._own_order_ids | frozenset({top_rows[0].order_id})
+                    top_rows = []
+                if db_count == 0 or not top_rows:
+                    updated_candidates.append(tracked)
+                    continue
+
+                top = top_rows[0]
+
+                source_literal: MarketSource = "my_client" if top.source == "my_client" else "aodp_nats"
+                competitor = CompetitorOrderSnapshot(
+                    order_id=top.order_id,
+                    item_id=top.item_id,
+                    location_id=top.location_id,
+                    quality=top.quality,
+                    auction_type=tracked.auction_type,
+                    unit_price=top.unit_price,
+                    amount=top.amount,
+                    source=source_literal,
+                )
+                decision = evaluate_outbid(
+                    tracked,
+                    competitor,
+                    now=check_time,
+                    own_order_ids=self._own_order_ids,
+                )
+                if not decision.should_alert:
+                    updated_candidates.append(tracked)
+                    continue
+
+                top_summaries: list[CompetingOrderSummary] = []
+                for row in top_rows:
+                    row_diff = (
+                        (row.unit_price - tracked.my_price)
+                        if tracked.auction_type == "request"
+                        else (tracked.my_price - row.unit_price)
+                    )
+                    top_summaries.append(
+                        CompetingOrderSummary(
+                            order_id=row.order_id,
+                            unit_price=row.unit_price,
+                            amount=row.amount,
+                            quality=row.quality,
+                            diff=max(row_diff, 1),
+                            updated_at=row.updated_at,
+                        )
+                    )
+                best_competitor_price = top_summaries[0].unit_price
+                best_competitor_amount = top_summaries[0].amount
+                best_competitor_order_id = top_summaries[0].order_id
+                best_diff = top_summaries[0].diff
+
+                new_outbid_count = await repo.mark_outbid_notified(
+                    tracked_id=tracked.id,
+                    competitor_order_id=top.order_id,
+                    competitor_price=top.unit_price,
+                    competitor_amount=top.amount,
+                    notified_at=check_time,
+                    expected_my_price=tracked.my_price,
+                    auction_type=tracked.auction_type,
+                    best_price=best_competitor_price,
+                )
+                if new_outbid_count is None:
+                    cache_dirty = True
+                    continue
+
+                cache_dirty = True
+                seen_map = dict(tracked.seen_competitors)
+                seen_map[top.order_id] = top.unit_price
+                updated_candidates.append(
+                    TrackedOrderSnapshot(
+                        id=tracked.id,
+                        item_id=tracked.item_id,
+                        location_id=tracked.location_id,
+                        quality=tracked.quality,
+                        auction_type=tracked.auction_type,
+                        my_price=tracked.my_price,
+                        my_order_id=tracked.my_order_id,
+                        status="outbid",
+                        last_notified_price=best_competitor_price,
+                        muted_until=tracked.muted_until,
+                        character_name=tracked.character_name,
+                        outbid_count=new_outbid_count,
+                        seen_competitors=tuple(sorted(seen_map.items())),
+                    )
+                )
+                alerts.append(
+                    OutbidAlertEvent(
+                        tracked_order_id=tracked.id,
+                        item_id=tracked.item_id,
+                        location_id=tracked.location_id,
+                        quality=tracked.quality,
+                        auction_type=tracked.auction_type,
+                        character_name=tracked.character_name,
+                        my_price=tracked.my_price,
+                        competitor_price=best_competitor_price,
+                        competitor_amount=best_competitor_amount,
+                        competitor_order_id=best_competitor_order_id,
+                        diff=best_diff,
+                        outbid_count=new_outbid_count,
+                        total_competitors_count=db_count,
+                        total_competitors_amount=db_amount,
+                        competitors=top_summaries,
+                        source=source_literal,
+                        detected_at=check_time,
+                    )
+                )
+
+            if cache_dirty:
+                pending_updates.append(PendingCacheUpdate(key=key, snapshots=updated_candidates))
+
+        return alerts, pending_updates
 
     async def publish_alerts(self, alerts: Sequence[OutbidAlertEvent]) -> None:
         """Publish persisted outbid alerts to ``albion.alert.outbid``."""

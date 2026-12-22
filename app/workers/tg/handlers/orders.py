@@ -25,6 +25,7 @@ from app.core.tg_formatting import (
     ROYAL_CITIES,
     FormattedTrackedOrder,
     format_ignored_list,
+    format_order_button_label,
     format_order_detail,
     format_orders_page,
     format_silver,
@@ -40,6 +41,7 @@ from app.schemas.tracking import IgnoredItemCreate, TrackedOrderCreate, TrackedO
 from app.services.market_service import MarketService
 from app.services.order_watcher_service import TrackedOrderService
 from app.workers.tg.callbacks import IgnoredCB, OrderItemCB, OrdersNavCB, WatchCB
+from app.workers.tg.fsm import clear_input_state
 from app.workers.tg.keyboards import (
     build_ignored_keyboard,
     build_order_detail_keyboard,
@@ -53,6 +55,7 @@ from app.workers.tg.keyboards import (
 
 PAGE_SIZE = 8
 _MAX_PG_INT64 = 9_223_372_036_854_775_807
+_STATUS_SORT_ORDER: dict[str, int] = {"outbid": 0, "active": 1, "paused": 2, "ignored": 3}
 
 
 async def _safe_edit(
@@ -60,16 +63,27 @@ async def _safe_edit(
     text: str,
     *,
     reply_markup: InlineKeyboardMarkup | None = None,
-) -> None:
-    if not isinstance(callback.message, Message):
-        return
-    try:
-        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
-    except TelegramBadRequest as exc:
-        err = str(exc).lower()
-        if "message is not modified" in err or "message to edit not found" in err:
-            return
-        raise
+) -> bool:
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+            return True
+        except TelegramBadRequest as exc:
+            err = str(exc).lower()
+            if "message is not modified" in err:
+                return True
+            if "message to edit not found" in err:
+                if callback.bot is not None:
+                    await callback.bot.send_message(
+                        callback.message.chat.id, text, parse_mode="HTML", reply_markup=reply_markup
+                    )
+                    return True
+                return False
+            raise
+    if callback.message is not None and callback.bot is not None:
+        await callback.bot.send_message(callback.message.chat.id, text, parse_mode="HTML", reply_markup=reply_markup)
+        return True
+    return False
 
 
 class WatchState(StatesGroup):
@@ -160,12 +174,14 @@ def build_orders_router(
         return result
 
     @router.message(Command("orders"))
-    async def cmd_orders(message: Message) -> None:
+    async def cmd_orders(message: Message, state: FSMContext) -> None:
+        await clear_input_state(state)
         text, kb = await _render_menu_data()
         await message.answer(text, parse_mode="HTML", reply_markup=kb)
 
     @router.message(Command("ignored"))
     async def cmd_ignored(message: Message, state: FSMContext) -> None:
+        await clear_input_state(state)
         text, kb = await _render_ignored_view(state)
         await message.answer(text, parse_mode="HTML", reply_markup=kb)
 
@@ -180,14 +196,18 @@ def build_orders_router(
         async with session_factory() as session:
             service = TrackedOrderService(TrackingRepository(session), event_bus)
             try:
-                await service.remove_ignored_item(item_id=item_id, location_id=location_id)
+                reactivated = await service.remove_ignored_item(item_id=item_id, location_id=location_id)
             except AppException as exc:
                 await callback.answer(str(exc)[:180], show_alert=True)
                 return
             await session.commit()
+        await service.notify_changed("ignored_item_removed")
         text, kb = await _render_ignored_view(state)
         await _safe_edit(callback, text, reply_markup=kb)
-        await callback.answer("✅ Убрано из чёрного списка")
+        if reactivated > 0:
+            await callback.answer(f"✅ Убрано из ЧС (возвращено ордеров: {reactivated})")
+        else:
+            await callback.answer("✅ Убрано из чёрного списка")
 
     @router.callback_query(OrdersNavCB.filter(F.view == "menu"))
     async def on_menu(callback: CallbackQuery) -> None:
@@ -207,6 +227,7 @@ def build_orders_router(
             else:
                 all_city = await repo.list_orders(location_id=callback_data.loc)
                 rows = [r for r in all_city if r.status != "done"]
+                rows.sort(key=lambda r: (_STATUS_SORT_ORDER.get(r.status, 9), r.item_id, r.auction_type, r.id))
                 loc_row = await CatalogRepository(session).get_location_by_id(callback_data.loc)
                 city_label = resolve_city_name(callback_data.loc, loc_row.name if loc_row else None)
                 title = f"📍 {city_label} ({len(rows)})"
@@ -225,7 +246,15 @@ def build_orders_router(
             group_by_city=group_by_city,
         )
         btn_items = [
-            (r.id, f"{'BUY' if r.auction_type == 'request' else 'SELL'} {f.item_label} ({format_silver(r.my_price)})")
+            (
+                r.id,
+                format_order_button_label(
+                    status=r.status,
+                    auction_type=r.auction_type,
+                    item_label=f.item_label,
+                    my_price=r.my_price,
+                ),
+            )
             for r, f in zip(page_rows, formatted, strict=True)
         ]
         kb = build_orders_list_keyboard(
@@ -268,27 +297,52 @@ def build_orders_router(
 
         resolved_events: list[TrackedResolvedEvent] = []
         answer_msg = "Готово"
+        show_alert = False
         async with session_factory() as session:
             repo = TrackingRepository(session)
+            row = await repo.get_by_id_for_update(tracked_id)
+            if row is None:
+                await callback.answer("Ордер не найден", show_alert=True)
+                return
             service = TrackedOrderService(repo, event_bus)
             try:
                 if callback_data.action == "ig":
+                    if row.status in ("done", "ignored"):
+                        await callback.answer("Ордер уже закрыт или игнорируется", show_alert=True)
+                        return
                     updated, resolved = await service.update_order(tracked_id, TrackedOrderUpdate(status="ignored"))
                     if resolved:
                         resolved_events.append(resolved)
                     answer_msg = "🚫 Выкинут из отслежки"
                 elif callback_data.action == "unig":
-                    updated, _ = await service.update_order(tracked_id, TrackedOrderUpdate(status="active"))
-                    answer_msg = "▶️ Возвращён в отслежку"
+                    if row.status == "done":
+                        await callback.answer("Ордер уже завершён — нельзя вернуть", show_alert=True)
+                        return
+                    if row.status == "active":
+                        await callback.answer("Ордер уже активен")
+                        return
+                    if row.status == "outbid":
+                        await callback.answer("Ордер уже отслеживается (перебит)", show_alert=True)
+                        return
+                    updated, resolved = await service.update_order(tracked_id, TrackedOrderUpdate(status="active"))
+                    if resolved:
+                        resolved_events.append(resolved)
+                    if await repo.is_item_ignored(item_id=row.item_id, location_id=row.location_id):
+                        answer_msg = "▶️ Возвращён, но предмет всё ещё в /ignored — после перестановки в игре снова станет ignored"
+                        show_alert = True
+                    else:
+                        answer_msg = "▶️ Возвращён в отслежку"
                 elif callback_data.action == "igi":
-                    existing = await service.get_order(tracked_id)
                     _, cascade_resolved = await service.add_ignored_item(
-                        IgnoredItemCreate(item_id=existing.item_id, location_id="")
+                        IgnoredItemCreate(item_id=row.item_id, location_id="")
                     )
                     resolved_events.extend(cascade_resolved)
                     updated = await service.get_order(tracked_id)
                     answer_msg = "🚫 Предмет добавлен в чёрный список"
                 else:
+                    if row.status == "done":
+                        await callback.answer("Ордер уже завершён", show_alert=True)
+                        return
                     updated, resolved = await service.update_order(tracked_id, TrackedOrderUpdate(status="done"))
                     if resolved:
                         resolved_events.append(resolved)
@@ -298,19 +352,19 @@ def build_orders_router(
                 return
 
             await session.commit()
-            row = await repo.get_by_id(updated.id)
-            formatted = (await _to_formatted(session, [row]))[0] if row is not None else None
+            refreshed = await repo.get_by_id(updated.id)
+            formatted = (await _to_formatted(session, [refreshed]))[0] if refreshed is not None else None
 
-        await service.notify_changed(f"tg_{callback_data.action}")
         if resolved_events:
             await service.notify_resolved(resolved_events)
+        await service.notify_changed(f"tg_{callback_data.action}")
         if formatted is not None:
             await _safe_edit(
                 callback,
                 format_order_detail(formatted),
                 reply_markup=build_order_detail_keyboard(tracked_id=updated.id, status=updated.status),
             )
-        await callback.answer(answer_msg)
+        await callback.answer(answer_msg, show_alert=show_alert)
 
     # --- Manual /watch fallback ---
 
@@ -328,7 +382,7 @@ def build_orders_router(
         if not items:
             await message.answer("Ничего не нашёл в справочнике предметов.")
             return
-        await state.clear()
+        await clear_input_state(state)
         await state.update_data(watch_candidates=[it.unique_name for it in items])
         btn_items = [
             (str(idx), resolve_item_label(it.unique_name, it.name_ru, it.name_en)) for idx, it in enumerate(items)
@@ -414,16 +468,19 @@ def build_orders_router(
             sell_s = format_silver(book.best_sell) if book.best_sell is not None else "—"
             hint = f"\nСейчас в БД: Buy <code>{buy_s}</code> / Sell <code>{sell_s}</code>"
         q_name = QUALITY_NAMES.get(quality, str(quality))
-        await state.set_state(WatchState.waiting_price)
-        await _safe_edit(
+        sent_ok = await _safe_edit(
             callback,
             f"Введи свою цену (качество <b>{html.escape(q_name)}</b>, целое число, /cancel для отмены):{hint}",
         )
+        if not sent_ok:
+            await callback.answer("Сессия устарела, повтори /watch", show_alert=True)
+            return
+        await state.set_state(WatchState.waiting_price)
         await callback.answer()
 
     @router.message(WatchState.waiting_price, F.text.casefold().in_(("/cancel", "отмена")))
     async def on_watch_cancel(message: Message, state: FSMContext) -> None:
-        await state.clear()
+        await clear_input_state(state)
         await message.answer("Отменено.")
 
     @router.message(WatchState.waiting_price, ~F.text.startswith("/"))
@@ -439,7 +496,7 @@ def build_orders_router(
             return
 
         data = await state.get_data()
-        await state.clear()
+        await clear_input_state(state)
         item_id = str(data.get("item_id", ""))
         loc_id = str(data.get("location_id", ""))
         auction_type = str(data.get("auction_type", "request"))

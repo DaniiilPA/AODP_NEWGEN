@@ -103,3 +103,4 @@ class TrackedResolvedEvent(BaseModel):
     reason: ResolvedReason
     new_price: int | None = None
     resolved_at: datetime
+    alert_targets: list[tuple[int, int]] = Field(default_factory=list)

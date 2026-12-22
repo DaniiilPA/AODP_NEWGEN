@@ -20,6 +20,7 @@ from app.schemas.events import (
     SUBJECT_ORDER_UPSERTED,
     SUBJECT_TRACKED_CHANGED,
     OrderUpsertedEvent,
+    OutbidAlertEvent,
     TrackedChangedEvent,
 )
 from app.services.order_watcher_service import OrderWatcherService
@@ -46,11 +47,25 @@ class OrderWatcherWorker:
         self._lock = asyncio.Lock()
         self._watcher = OrderWatcherService(event_bus)
 
-    async def reload_cache(self) -> int:
-        """Reload tracked orders cache from PostgreSQL under lock."""
+    async def reload_cache(self, *, recheck: bool = False) -> int:
+        """Reload tracked orders cache from PostgreSQL and optionally recheck active orders."""
+        alerts: list[OutbidAlertEvent] = []
         async with self._lock:
             async with self._session_factory() as session:
-                return await self._watcher.reload_cache(TrackingRepository(session))
+                tracking_repo = TrackingRepository(session)
+                count = await self._watcher.reload_cache(tracking_repo)
+                if recheck:
+                    alerts, pending_updates = await self._watcher.recheck_active_orders_against_market(
+                        repo=tracking_repo,
+                        market_repo=MarketRepository(session),
+                    )
+                    if alerts:
+                        await session.commit()
+                    for upd in pending_updates:
+                        self._watcher.apply_cache_update(upd)
+        if alerts:
+            await self._watcher.publish_alerts(alerts)
+        return count
 
     async def handle_order_event_bytes(self, raw: bytes) -> int:
         """Decode ``OrderUpsertedEvent``, evaluate undercuts, commit, update cache, and publish."""
@@ -79,12 +94,12 @@ class OrderWatcherWorker:
         return len(alerts)
 
     async def handle_tracked_changed_bytes(self, raw: bytes) -> int:
-        """Validate ``TrackedChangedEvent`` and reload tracked orders cache."""
+        """Validate ``TrackedChangedEvent``, reload cache, and recheck active orders against market."""
         try:
             TrackedChangedEvent.model_validate_json(raw)
         except ValidationError as exc:
             logger.warning("Malformed TrackedChangedEvent (%d error(s)); reloading anyway.", exc.error_count())
-        return await self.reload_cache()
+        return await self.reload_cache(recheck=True)
 
     async def _periodic_refresh_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
@@ -93,7 +108,7 @@ class OrderWatcherWorker:
             if stop_event.is_set():
                 break
             try:
-                await self.reload_cache()
+                await self.reload_cache(recheck=True)
                 if self._event_bus.is_connected:
                     touch_heartbeat(self._heartbeat_path)
             except Exception:
@@ -114,7 +129,7 @@ class OrderWatcherWorker:
             # Subscribe BEFORE warming cache so changes occurring during load are not missed.
             await self._event_bus.subscribe(SUBJECT_ORDER_UPSERTED, _on_order)
             await self._event_bus.subscribe(SUBJECT_TRACKED_CHANGED, _on_changed)
-            await self.reload_cache()
+            await self.reload_cache(recheck=True)
             touch_heartbeat(self._heartbeat_path)
             refresh_task = asyncio.create_task(self._periodic_refresh_loop(stop_event))
             await stop_event.wait()
@@ -136,7 +151,7 @@ async def _run_main() -> None:
 
     async def _on_reconnect() -> None:
         if worker_ref:
-            await worker_ref[0].reload_cache()
+            await worker_ref[0].reload_cache(recheck=True)
 
     worker = OrderWatcherWorker(
         session_factory=get_session_factory(),

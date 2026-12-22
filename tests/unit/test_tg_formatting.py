@@ -8,6 +8,7 @@ from app.core.tg_formatting import (
     FormattedHeartbeat,
     FormattedTrackedOrder,
     clamp_message,
+    format_order_button_label,
     format_order_detail,
     format_orderbook_card,
     format_orders_page,
@@ -19,7 +20,7 @@ from app.core.tg_formatting import (
     resolve_item_label,
 )
 from app.workers.tg.callbacks import AlertActionCB, OrderItemCB, OrdersNavCB
-from app.workers.tg.keyboards import build_outbid_keyboard
+from app.workers.tg.keyboards import build_order_detail_keyboard, build_outbid_keyboard
 
 
 def test_format_silver_and_resolvers() -> None:
@@ -205,3 +206,52 @@ def test_outbid_keyboard_has_no_mute_button_and_compact_callbacks() -> None:
     assert len(AlertActionCB(action="r1", tid=tid.hex, price=999_999_999).pack().encode("utf-8")) <= 64
     assert len(OrdersNavCB(view="city", loc="3008", page=99).pack().encode("utf-8")) <= 64
     assert len(OrderItemCB(action="igi", tid=tid.hex).pack().encode("utf-8")) <= 64
+
+
+def test_order_button_label_age_and_detail_keyboard_by_status() -> None:
+    btn = format_order_button_label(
+        status="outbid",
+        auction_type="request",
+        item_label="Очень длинное название редкого артефакта (T8_ARTIFACT_LONG)",
+        my_price=1234567,
+        max_len=40,
+    )
+    assert len(btn) <= 40
+    assert btn.startswith("🔴 BUY ")
+    assert btn.endswith("(1 234 567)")
+
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    book = format_orderbook_card(
+        item_label="T6_RUNE",
+        rows=[
+            FormattedBookRow(
+                location_name="Martlock [все кач.]",
+                best_buy=1000,
+                best_sell=1200,
+                spread=200,
+                updated_at=now - timedelta(minutes=5),
+            )
+        ],
+        now=now,
+    )
+    assert "Martlock [все кач.]" in book and "5м назад" in book
+
+    tid = uuid.uuid4()
+    done_btns = [
+        b.text for row in build_order_detail_keyboard(tracked_id=tid, status="done").inline_keyboard for b in row
+    ]
+    assert done_btns == ["⬅️ К списку"]
+
+    ig_btns = [
+        b.text for row in build_order_detail_keyboard(tracked_id=tid, status="ignored").inline_keyboard for b in row
+    ]
+    assert "▶️ Вернуть в отслежку" in ig_btns
+    assert "✏️ Изменить цену" not in ig_btns
+    assert "❌ Не отслеживать" not in ig_btns
+
+    act_btns = [
+        b.text for row in build_order_detail_keyboard(tracked_id=tid, status="active").inline_keyboard for b in row
+    ]
+    assert "✏️ Изменить цену" in act_btns
+    assert "❌ Не отслеживать" in act_btns
+    assert "▶️ Вернуть в отслежку" not in act_btns

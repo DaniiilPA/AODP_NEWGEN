@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from aiogram import Router
@@ -24,8 +25,10 @@ from app.infra.nats_bus import EventBus
 from app.repositories.catalog_repo import CatalogRepository
 from app.repositories.market_repo import MarketRepository
 from app.repositories.tracking_repo import TrackingRepository
+from app.schemas.market import OrderBookEntry
 from app.services.market_service import MarketService
 from app.workers.tg.callbacks import BookCB
+from app.workers.tg.fsm import clear_input_state
 from app.workers.tg.keyboards import build_book_items_keyboard
 
 HELP_TEXT = (
@@ -41,6 +44,16 @@ HELP_TEXT = (
 )
 
 ALL_BOOK_CITIES: tuple[tuple[str, str], ...] = (*ROYAL_CITIES, *EXTRA_CITIES)
+_MAX_BOOK_PICKERS = 10
+
+
+def _latest_order_ts(buy_orders: Sequence[OrderBookEntry], sell_orders: Sequence[OrderBookEntry]) -> datetime | None:
+    timestamps: list[datetime] = []
+    if buy_orders:
+        timestamps.append(buy_orders[0].updated_at)
+    if sell_orders:
+        timestamps.append(sell_orders[0].updated_at)
+    return max(timestamps) if timestamps else None
 
 
 def build_market_router(
@@ -52,42 +65,33 @@ def build_market_router(
     router = Router(name="market")
 
     async def _render_book_text(item_id: str, item_label: str) -> str:
+        now = datetime.now(UTC)
         async with session_factory() as session:
             market_service = MarketService(MarketRepository(session))
             rows: list[FormattedBookRow] = []
-            has_any_order = False
             for loc_id, city_name in ALL_BOOK_CITIES:
-                book = await market_service.get_orderbook(item_id=item_id, location_id=loc_id, quality=1, limit=5)
-                if book.best_buy is not None or book.best_sell is not None:
-                    has_any_order = True
+                book = await market_service.get_orderbook(
+                    item_id=item_id, location_id=loc_id, quality=1, limit=5, now=now
+                )
+                label = city_name
+                if book.best_buy is None and book.best_sell is None:
+                    fallback_book = await market_service.get_orderbook(
+                        item_id=item_id, location_id=loc_id, quality=None, limit=5, now=now
+                    )
+                    if fallback_book.best_buy is not None or fallback_book.best_sell is not None:
+                        book = fallback_book
+                        label = f"{city_name} [все кач.]"
+                updated_at = _latest_order_ts(book.buy_orders, book.sell_orders)
                 rows.append(
                     FormattedBookRow(
-                        location_name=city_name,
+                        location_name=label,
                         best_buy=book.best_buy,
                         best_sell=book.best_sell,
                         spread=book.spread,
-                        updated_at=None,
+                        updated_at=updated_at,
                     )
                 )
-            display_label = item_label
-            if not has_any_order:
-                fallback_rows: list[FormattedBookRow] = []
-                for loc_id, city_name in ALL_BOOK_CITIES:
-                    book = await market_service.get_orderbook(
-                        item_id=item_id, location_id=loc_id, quality=None, limit=5
-                    )
-                    fallback_rows.append(
-                        FormattedBookRow(
-                            location_name=city_name,
-                            best_buy=book.best_buy,
-                            best_sell=book.best_sell,
-                            spread=book.spread,
-                            updated_at=None,
-                        )
-                    )
-                rows = fallback_rows
-                display_label = f"{item_label} (все качества)"
-        return format_orderbook_card(item_label=display_label, rows=rows)
+        return format_orderbook_card(item_label=item_label, rows=rows, now=now)
 
     @router.message(Command("start", "help"))
     async def cmd_help(message: Message) -> None:
@@ -110,7 +114,8 @@ def build_market_router(
         await message.answer("🔔 Уведомления для этого чата снова включены.")
 
     @router.message(Command("status"))
-    async def cmd_status(message: Message) -> None:
+    async def cmd_status(message: Message, state: FSMContext) -> None:
+        await clear_input_state(state)
         now = datetime.now(UTC)
         since_5m = now - timedelta(minutes=5)
         since_60m = now - timedelta(minutes=60)
@@ -155,6 +160,7 @@ def build_market_router(
 
     @router.message(Command("book"))
     async def cmd_book(message: Message, state: FSMContext) -> None:
+        await clear_input_state(state)
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
             await message.answer(
@@ -174,11 +180,21 @@ def build_market_router(
 
         if len(items) > 1:
             candidates = [(it.unique_name, resolve_item_label(it.unique_name, it.name_ru, it.name_en)) for it in items]
-            await state.update_data(book_candidates=candidates)
-            await message.answer(
+            sent = await message.answer(
                 "Нашёл несколько предметов, выбери нужный:",
                 reply_markup=build_book_items_keyboard([(idx, label) for idx, (_, label) in enumerate(candidates)]),
             )
+            data = await state.get_data()
+            by_msg: dict[str, list[tuple[str, str]]] = {
+                str(k): [tuple(p) for p in v] for k, v in dict(data.get("book_candidates_by_msg", {})).items()
+            }
+            sent_msg_id = getattr(sent, "message_id", None)
+            if isinstance(sent_msg_id, int):
+                by_msg[str(sent_msg_id)] = candidates
+                while len(by_msg) > _MAX_BOOK_PICKERS:
+                    oldest_key = next(iter(by_msg))
+                    by_msg.pop(oldest_key, None)
+            await state.update_data(book_candidates=candidates, book_candidates_by_msg=by_msg)
             return
 
         if items:
@@ -192,7 +208,13 @@ def build_market_router(
     @router.callback_query(BookCB.filter())
     async def on_book_select(callback: CallbackQuery, callback_data: BookCB, state: FSMContext) -> None:
         data = await state.get_data()
-        candidates: list[tuple[str, str]] = [tuple(pair) for pair in data.get("book_candidates", [])]
+        by_msg = dict(data.get("book_candidates_by_msg", {}))
+        raw_candidates = None
+        if callback.message is not None:
+            raw_candidates = by_msg.get(str(callback.message.message_id))
+        if raw_candidates is None and not by_msg:
+            raw_candidates = data.get("book_candidates", [])
+        candidates: list[tuple[str, str]] = [tuple(pair) for pair in (raw_candidates or [])]
         if not (0 <= callback_data.idx < len(candidates)):
             await callback.answer("Список устарел, повтори /book", show_alert=True)
             return
@@ -205,6 +227,8 @@ def build_market_router(
                 err = str(exc).lower()
                 if "message is not modified" not in err and "message to edit not found" not in err:
                     raise
+        elif callback.message is not None and callback.bot is not None:
+            await callback.bot.send_message(callback.message.chat.id, text, parse_mode="HTML")
         await callback.answer()
 
     return router

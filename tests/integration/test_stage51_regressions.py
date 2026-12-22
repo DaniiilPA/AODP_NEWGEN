@@ -255,7 +255,7 @@ async def test_sync_my_orders_safety_manual_adoption_and_closed_cleanup(
     assert res_adopt.synced == 1 and res_adopt.snapshot_applied is True
     all_t4 = await tracking_repo.list_orders(location_id="0007")
     assert len(all_t4) == 1
-    assert all_t4[0].id == manual.id and all_t4[0].my_order_id == 3001 and all_t4[0].origin == "manual"
+    assert all_t4[0].id == manual.id and all_t4[0].my_order_id == 3001 and all_t4[0].origin == "auto_sync"
 
     # 2. Seed two auto_sync orders (one active in market_orders, one ignored).
     await svc.sync_my_orders(

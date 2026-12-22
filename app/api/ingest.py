@@ -178,7 +178,7 @@ async def ingest_my_orders(
     )
     await tracked_service.record_client_heartbeat(client_label=client_label, endpoint="myorders.ingest")
     await session.commit()
-    await tracked_service.notify_changed("myorders_synced")
     if resolved_events:
         await tracked_service.notify_resolved(resolved_events)
+    await tracked_service.notify_changed("myorders_synced")
     return result

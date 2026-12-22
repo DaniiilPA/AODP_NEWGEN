@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from app.repositories.tracking_repo import TrackingRepository
 from app.schemas.tracking import TrackedOrderUpdate
 from app.services.order_watcher_service import TrackedOrderService
 from app.workers.tg.callbacks import AlertActionCB
+from app.workers.tg.fsm import clear_input_state
 
 logger = logging.getLogger(__name__)
 _MAX_PG_INT64 = 9_223_372_036_854_775_807
@@ -68,7 +70,8 @@ def build_alerts_router(
         return None
 
     @router.callback_query(AlertActionCB.filter(F.action == "r1"))
-    async def on_reprice_plus_one(callback: CallbackQuery, callback_data: AlertActionCB) -> None:
+    async def on_reprice_plus_one(callback: CallbackQuery, callback_data: AlertActionCB, state: FSMContext) -> None:
+        await clear_input_state(state)
         if callback_data.price <= 0 or callback_data.price > _MAX_PG_INT64:
             await callback.answer("Некорректная цена", show_alert=True)
             return
@@ -114,9 +117,9 @@ def build_alerts_router(
                 exclude_order_ids=own_ids,
             )
 
-        await service.notify_changed("tg_reprice")
         if resolved is not None:
             await service.notify_resolved([resolved])
+        await service.notify_changed("tg_reprice")
 
         if beaten_by is not None:
             await callback.answer(
@@ -147,22 +150,25 @@ def build_alerts_router(
             side = "BUY" if row.auction_type == "request" else "SELL"
             current_price = row.my_price
 
+        prompt_text = (
+            f"✏️ Введи новую цену для <b>{html.escape(city_name)} · {side}</b> "
+            f"<code>{html.escape(item_label)}</code>\n"
+            f"Текущая цена: <code>{format_silver(current_price)}</code> (/cancel для отмены):"
+        )
+        if isinstance(callback.message, Message):
+            await callback.message.answer(prompt_text, parse_mode="HTML")
+        elif callback.message is not None and callback.bot is not None:
+            await callback.bot.send_message(callback.message.chat.id, prompt_text, parse_mode="HTML")
+        else:
+            await callback.answer("Не удалось открыть ввод цены. Используй /orders.", show_alert=True)
+            return
         await state.set_state(RepriceState.waiting_price)
         await state.update_data(tracked_id=callback_data.tid)
-        if isinstance(callback.message, Message):
-            import html
-
-            await callback.message.answer(
-                f"✏️ Введи новую цену для <b>{html.escape(city_name)} · {side}</b> "
-                f"<code>{html.escape(item_label)}</code>\n"
-                f"Текущая цена: <code>{format_silver(current_price)}</code> (/cancel для отмены):",
-                parse_mode="HTML",
-            )
         await callback.answer()
 
     @router.message(RepriceState.waiting_price, F.text.casefold().in_(("/cancel", "отмена")))
     async def on_reprice_cancel(message: Message, state: FSMContext) -> None:
-        await state.clear()
+        await clear_input_state(state)
         await message.answer("Отменено.")
 
     @router.message(RepriceState.waiting_price, ~F.text.startswith("/"))
@@ -179,7 +185,7 @@ def build_alerts_router(
 
         data: dict[str, Any] = await state.get_data()
         tid_hex = str(data.get("tracked_id", ""))
-        await state.clear()
+        await clear_input_state(state)
         try:
             tracked_id = uuid.UUID(hex=tid_hex)
         except ValueError:
@@ -189,7 +195,7 @@ def build_alerts_router(
         beaten_by: int | None = None
         async with session_factory() as session:
             repo = TrackingRepository(session)
-            row = await repo.get_by_id(tracked_id)
+            row = await repo.get_by_id_for_update(tracked_id)
             if row is None or row.status in ("done", "ignored"):
                 await message.answer("Ордер уже закрыт или игнорируется тиммейтом.")
                 return
@@ -214,9 +220,9 @@ def build_alerts_router(
                 exclude_order_ids=own_ids,
             )
 
-        await service.notify_changed("tg_reprice_custom")
         if resolved is not None:
             await service.notify_resolved([resolved])
+        await service.notify_changed("tg_reprice_custom")
 
         if beaten_by is not None:
             await message.answer(
@@ -247,9 +253,9 @@ def build_alerts_router(
                 await callback.answer(str(exc)[:180], show_alert=True)
                 return
             await session.commit()
-        await service.notify_changed("tg_ignore")
         if resolved is not None:
             await service.notify_resolved([resolved])
+        await service.notify_changed("tg_ignore")
         await callback.answer("🚫 Выкинут из отслежки")
 
     @router.callback_query(AlertActionCB.filter(F.action == "dn"))
@@ -272,9 +278,9 @@ def build_alerts_router(
                 await callback.answer(str(exc)[:180], show_alert=True)
                 return
             await session.commit()
-        await service.notify_changed("tg_done")
         if resolved is not None:
             await service.notify_resolved([resolved])
+        await service.notify_changed("tg_done")
         await callback.answer("🗑 Ордер завершён")
 
     return router

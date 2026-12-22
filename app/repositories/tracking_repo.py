@@ -202,11 +202,25 @@ class TrackingRepository:
         await self._session.refresh(row)
         return row, price_changed, resolved
 
-    async def delete_order(self, tracked_id: uuid.UUID) -> bool:
-        """Delete a tracked order by UUID (cascading competitors and alert links)."""
-        result = await self._session.execute(delete(TrackedOrder).where(TrackedOrder.id == tracked_id))
+    async def delete_order(self, tracked_id: uuid.UUID) -> tuple[bool, list[tuple[int, int]]]:
+        """Delete a tracked order by UUID and return pre-cascade ``(chat_id, message_id)`` targets."""
+        locked_id = (
+            await self._session.execute(select(TrackedOrder.id).where(TrackedOrder.id == tracked_id).with_for_update())
+        ).scalar_one_or_none()
+        if locked_id is None:
+            return False, []
+        alert_rows = (
+            await self._session.execute(
+                select(TrackedOrderAlert.chat_id, TrackedOrderAlert.message_id).where(
+                    TrackedOrderAlert.tracked_order_id == locked_id
+                )
+            )
+        ).all()
+        alert_targets = [(int(cid), int(mid)) for cid, mid in alert_rows]
+        result = await self._session.execute(delete(TrackedOrder).where(TrackedOrder.id == locked_id))
         await self._session.flush()
-        return bool(result.rowcount and result.rowcount > 0)  # type: ignore[attr-defined]
+        deleted = bool(result.rowcount and result.rowcount > 0)  # type: ignore[attr-defined]
+        return deleted, alert_targets if deleted else []
 
     async def list_competitors_for_tracked_ids(
         self,
@@ -246,19 +260,25 @@ class TrackingRepository:
         notified_at: datetime,
         expected_my_price: int | None = None,
         auction_type: AuctionType = "request",
+        best_price: int | None = None,
     ) -> int | None:
         """Record competing order and increment ``outbid_count`` only if order is still eligible.
 
         Updates ``tracked_orders`` BEFORE inserting into FK-constrained ``tracked_order_competitors``
         so concurrent deletions, reprices (when ``expected_my_price`` is given), or transitions to
         ``ignored``/``paused``/``done`` never raise FK errors or emit ghost alerts.
-        Uses ``GREATEST``/``LEAST`` so ``last_notified_price`` always retains the best competitor price.
+        When ``best_price`` is supplied it is persisted directly so ``last_notified_price`` matches
+        the live alert card; otherwise ``GREATEST``/``LEAST`` retains the best seen competitor price.
         Returns ``None`` if the row is no longer eligible.
         """
         last_price_expr = (
-            func.greatest(func.coalesce(TrackedOrder.last_notified_price, competitor_price), competitor_price)
-            if auction_type == "request"
-            else func.least(func.coalesce(TrackedOrder.last_notified_price, competitor_price), competitor_price)
+            best_price
+            if best_price is not None
+            else (
+                func.greatest(func.coalesce(TrackedOrder.last_notified_price, competitor_price), competitor_price)
+                if auction_type == "request"
+                else func.least(func.coalesce(TrackedOrder.last_notified_price, competitor_price), competitor_price)
+            )
         )
         filters = [TrackedOrder.id == tracked_id, TrackedOrder.status.in_(("active", "outbid"))]
         if expected_my_price is not None:
@@ -317,12 +337,13 @@ class TrackingRepository:
 
         - Respects ``status='ignored'`` (never reactivates ignored orders).
         - Respects ``ignored_items`` blacklist (new matching orders start as ``ignored``).
-        - Adopts matching ``origin='manual'`` rows without ``my_order_id`` to prevent duplicates.
+        - Adopts matching ``origin='manual'`` rows without ``my_order_id`` and promotes them to
+          ``origin='auto_sync'`` so future in-game reprices/fills close them cleanly without zombies.
         - Purges newly synced own ``my_order_id`` values from ``tracked_order_competitors``.
         - When ``is_full_snapshot`` is ``True`` with valid scope, closes missing ``auto_sync``
           ``active``/``outbid`` orders (emitting resolved events) AND missing ``ignored``/``paused``
           orders to ``done``, and deletes closed own orders from ``market_orders``.
-        - Manually created orders (``origin='manual'``) are NEVER auto-closed.
+        - Unadopted manually created orders (``origin='manual'``) are NEVER auto-closed.
         """
         norm_char = _normalize_character_name(character_name)
         filtered = sorted(
@@ -434,6 +455,7 @@ class TrackingRepository:
                         adopted = manual_candidates.pop(0)
                         adopted.my_order_id = order.order_id
                         adopted.my_amount = order.amount
+                        adopted.origin = "auto_sync"
                         if norm_char is not None:
                             adopted.character_name = norm_char
                         adopted.updated_at = now
@@ -585,10 +607,10 @@ class TrackingRepository:
         location_id: str,
         now: datetime,
     ) -> list[TrackedResolvedEvent]:
-        """Transition all matching ``active``/``outbid`` orders to ``ignored`` and return resolved events."""
+        """Transition all matching ``active``/``outbid``/``paused`` orders to ``ignored`` and return resolved events."""
         filters = [
             TrackedOrder.item_id == item_id,
-            TrackedOrder.status.in_(("active", "outbid")),
+            TrackedOrder.status.in_(("active", "outbid", "paused")),
         ]
         if location_id:
             filters.append(TrackedOrder.location_id == location_id)
@@ -639,6 +661,44 @@ class TrackingRepository:
         )
         await self._session.flush()
         return bool(result.rowcount and result.rowcount > 0)  # type: ignore[attr-defined]
+
+    async def reactivate_ignored_orders_for_item(
+        self,
+        *,
+        item_id: str,
+        location_id: str,
+        now: datetime,
+    ) -> int:
+        """Transition ``ignored`` orders back to ``active`` when no remaining blacklist rule covers them."""
+        remaining_locs = list(
+            (
+                await self._session.execute(select(IgnoredItem.location_id).where(IgnoredItem.item_id == item_id))
+            ).scalars()
+        )
+        if "" in remaining_locs:
+            return 0
+        filters = [
+            TrackedOrder.item_id == item_id,
+            TrackedOrder.status == "ignored",
+        ]
+        if location_id:
+            filters.append(TrackedOrder.location_id == location_id)
+        if remaining_locs:
+            filters.append(TrackedOrder.location_id.notin_(remaining_locs))
+        stmt = (
+            update(TrackedOrder)
+            .where(*filters)
+            .values(
+                status="active",
+                outbid_count=0,
+                last_notified_price=None,
+                last_notified_at=None,
+                updated_at=now,
+            )
+        )
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
     async def is_item_ignored(self, *, item_id: str, location_id: str) -> bool:
         """Check whether an item is blacklisted globally or for ``location_id``."""
@@ -702,6 +762,51 @@ class TrackingRepository:
             )
         )
         await self._session.flush()
+
+    async def list_stale_alerts(self) -> list[tuple[uuid.UUID, int, int, str]]:
+        """Return ``(tracked_order_id, chat_id, message_id, status)`` for alerts whose order is no longer outbid."""
+        stmt = (
+            select(
+                TrackedOrderAlert.tracked_order_id,
+                TrackedOrderAlert.chat_id,
+                TrackedOrderAlert.message_id,
+                TrackedOrder.status,
+            )
+            .join(TrackedOrder, TrackedOrder.id == TrackedOrderAlert.tracked_order_id)
+            .where(TrackedOrder.status != "outbid")
+        )
+        rows = (await self._session.execute(stmt)).all()
+        return [(row[0], int(row[1]), int(row[2]), str(row[3])) for row in rows]
+
+    async def list_outbid_orders_for_reconcile(self) -> list[TrackedOrder]:
+        """Return all tracked orders currently in ``outbid`` status for alert reconciliation."""
+        stmt = select(TrackedOrder).where(TrackedOrder.status == "outbid")
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def list_alerts_for_orders(
+        self,
+        tracked_ids: Sequence[uuid.UUID],
+    ) -> dict[uuid.UUID, list[TrackedOrderAlert]]:
+        """Batch-fetch active Telegram alert references grouped by ``tracked_order_id``."""
+        if not tracked_ids:
+            return {}
+        grouped: dict[uuid.UUID, list[TrackedOrderAlert]] = defaultdict(list)
+        for start in range(0, len(tracked_ids), _CHUNK_SIZE):
+            chunk = tracked_ids[start : start + _CHUNK_SIZE]
+            rows = (
+                (
+                    await self._session.execute(
+                        select(TrackedOrderAlert)
+                        .where(TrackedOrderAlert.tracked_order_id.in_(chunk))
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for row in rows:
+                grouped[row.tracked_order_id].append(row)
+        return grouped
 
     # --- Client heartbeats ---
 

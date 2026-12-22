@@ -40,6 +40,7 @@ async def test_order_watcher_worker_handles_malformed_and_dispatches_alerts() ->
 
     watcher_mock = AsyncMock()
     watcher_mock.reload_cache.return_value = 1
+    watcher_mock.recheck_active_orders_against_market.return_value = ([], [])
     watcher_mock.apply_cache_update = lambda _upd: None
     watcher_mock.handle_order_upserted.return_value = ([fake_alert], object())
 

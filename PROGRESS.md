@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. Этапы 0–5.3 завершены (полный харденинг перед VPS пройден, `mypy app` 0 ошибок, `133 passed`). Следующий шаг — **Этап 6** (отдельный мини-форк `albiondata-client` на Go под `POST /<token>/myorders.ingest`).
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. Этапы 0–5.4 завершены и запушены в `origin/dev` — платформа полностью готова к деплою на VPS и дальнейшему **Этапу 6** (Go мини-форк `albiondata-client`). Дополнительные аудиты не запускать.
 
 ---
 
@@ -30,6 +30,7 @@
 | 2026-12-22 | **Скоуп снапшота `myorders.ingest`:** строго `(character_name, location_id, auction_type)` включая пустой `Orders: []` | Обход 5 городов и нескольких аккаунтов не закрывает ордера других городов/персонажей |
 | 2026-12-22 | **TTL-чистка диска + защита VPS:** `market_orders` 48ч, `market_histories` 14д (1h/6h) / 60д (24h), `gold_prices` 90д, `done` ордера 30д, ротация Docker-логов; Caddy пускает наружу только `/*.ingest` и `/health` | Стабильный размер диска и отсутствие открытого API/Swagger в интернете |
 | 2026-12-22 | **Харденинг перед VPS (Этапы 5.1–5.3):** закрытие доменных, кодовых и SRE-дыр 3-стороннего аудита до деплоя и Этапа 6 | Исключает ложные алерты от мёртвых/просроченных ордеров, гонки кэша/тиммейтов, тихое падение в `NullEventBus`, исчерпание пула Postgres (120>100) и переполнение диска |
+| 2026-12-22 | **Финальная точка харденинга (Этап 5.4):** закрытие 5 логических дыр игрового пайплайна + 4 UX-ловушек одним проходом без дальнейшего перфекционизма | Гарантирует бесперебойный цикл «5 городов → перебитие → перестановка → игнор/возврат → рестарт»; дальше — сразу деплой и Этап 6 |
 
 ---
 
@@ -187,6 +188,22 @@
 - [x] **Расширение Quality Gate и приёмка:**
   - `mypy app` — **0 ошибок во всех 55 файлах `app/`**; обновлены команды в `GEMINI.md` и `.agents/skills/dev-step-gate/SKILL.md`.
   - Реальный NATS smoke-тест (`tests/integration/test_nats_smoke.py`) + регрессии `tests/integration/test_stage53_regressions.py` (`133 passed`, **80%** покрытие `app/`), обратимость Alembic + `Stage 5.3 Code Reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
+
+---
+
+### Этап 5.4 — Финальный фикс логики игрового пайплайна — Готово ✅
+- [x] **Усыновление `/watch` без зомби (`app/repositories/tracking_repo.py`):** при привязке `my_order_id` к ручному ордеру в `sync_my_orders` переводить `adopted.origin = "auto_sync"`, чтобы перестановка/закрытие в игре закрывали его full-snapshot'ом без двойных алертов.
+- [x] **Перепроверка свежих конкурентов после репрайса / `/watch` / `unig` (`order_watcher_service.py`, `order_watcher.py`):** добавлен `recheck_active_orders_against_market()` (при `reload_cache` / `albion.tracked.changed` / старте / реконнекте / каждые 60с по окну `COMPETITOR_FRESHNESS_MINUTES`), чтобы уже перебитый ордер сразу получал живую карточку в обоих чатах, с синхронизацией `last_notified_price` с `best_competitor_price` из `get_competing_orders()` и bounded-проверкой некэшированных своих ордеров.
+- [x] **Удаление карточек при `DELETE` и самовосстановление `tg_notifier`:**
+  - В `TrackingRepository.delete_order` добавлена блокировка `FOR UPDATE` родительской строки до чтения `(chat_id, message_id)` и каскадного `DELETE` + передача `alert_targets` в `TrackedResolvedEvent` (плюс закрытие всех отправленных в цикле чатов при `IntegrityError` в `handle_outbid_event_bytes` и защита от out-of-order `resolved` по `last_notified_at > resolved_at` и timestamp в `_pending_events`).
+  - В `TgNotifierService` добавлен `reconcile_alerts()` (при старте, на `on_reconnect` и раз в 60с): закрытие висячих записей `tracked_order_alerts` для `status != 'outbid'` и досылка пропущенных карточек для `status == 'outbid'` (с корректным `order_sent` при `IntegrityError`).
+- [x] **Синхронизация `/ignored` ↔ `status='ignored'` (`tracking_repo.py`, `order_watcher_service.py`, `orders.py`):** при удалении предмета из `/ignored` непокрытые `ignored`-ордера возвращаются в `active` (+ `notify_changed`); в `unig` предупреждение с `show_alert=True`, если предмет всё ещё в `/ignored` (и отказ для `done`/`active`/`outbid`); в `ignore_orders_for_item` также переводятся `paused` → `ignored`; порядок публикации `notify_resolved` до `notify_changed` во всех роутерах и хэндлерах.
+- [x] **Чистые FSM и мелкий UX бота (`app/workers/tg/fsm.py`, `alerts.py`, `orders.py`, `market.py`, `keyboards.py`, `tg_formatting.py`):**
+  - Выделен `clear_input_state()` без `state.clear()` поверх `book_candidates`/`ignored_candidates` (сброс активного ввода на `/orders`, `/book`, `/ignored`, `/status`, `r1`, `/cancel`); `book_candidates_by_msg` по `message_id` (макс. 10, устаревшие пикеры безопасно возвращают «Список устарел»).
+  - Безопасная обработка `InaccessibleMessage` (>48ч) в `rc` / `on_watch_qual` / `_safe_edit` / `on_book_select`.
+  - В `/book`: вывод реального возраста (`updated_at`) лучшего ордера и per-city fallback на все качества с пометкой `[все кач.]`, если Q1 пуст.
+  - В `/orders`: сортировка `outbid → active → paused → ignored`, `format_order_button_label` с иконкой статуса и видимой ценой (≤40 символов), `FOR UPDATE` + запрет воскрешения `done` в `ig`/`unig`/`rc`, скрытие лишних кнопок для `done`/`ignored` в детальной карточке.
+- [x] **Тесты и приёмка:** добавлен `tests/integration/test_stage54_regressions.py` + юнит-тесты в `test_tg_formatting.py`, обновлены `test_stage51_regressions.py` и `test_order_watcher_worker.py`; прогнаны `ruff check`, `ruff format --check`, `mypy app` (56 файлов, 0 ошибок), `pytest --cov=app` (`140 passed`, **79%** покрытие), `Stage 5.4 Code Reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
 
 ---
 

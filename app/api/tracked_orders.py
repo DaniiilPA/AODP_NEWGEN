@@ -69,9 +69,9 @@ async def add_ignored_item(
     """Add an item (or item+city) to the team ignore blacklist and silence matching orders."""
     entry, resolved_events = await service.add_ignored_item(payload)
     await session.commit()
-    await service.notify_changed("ignored_item_added")
     if resolved_events:
         await service.notify_resolved(resolved_events)
+    await service.notify_changed("ignored_item_added")
     return entry
 
 
@@ -82,9 +82,10 @@ async def remove_ignored_item(
     session: AsyncSession = Depends(get_db_session),
     service: TrackedOrderService = Depends(get_tracked_order_service),
 ) -> Response:
-    """Remove an item (or item+city) from the team ignore blacklist."""
+    """Remove an item (or item+city) from the team ignore blacklist and reactivate uncovered orders."""
     await service.remove_ignored_item(item_id=item_id, location_id=location_id)
     await session.commit()
+    await service.notify_changed("ignored_item_removed")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -107,9 +108,9 @@ async def update_tracked_order(
     """Update price, status, order ID, character, or mute window for a tracked order."""
     updated, resolved_event = await service.update_order(tracked_id, payload)
     await session.commit()
-    await service.notify_changed("updated")
     if resolved_event is not None:
         await service.notify_resolved([resolved_event])
+    await service.notify_changed("updated")
     return updated
 
 
@@ -122,6 +123,6 @@ async def delete_tracked_order(
     """Delete a tracked order and notify ``order-watcher`` and ``tg-notifier``."""
     resolved_event = await service.delete_order(tracked_id)
     await session.commit()
-    await service.notify_changed("deleted")
     await service.notify_resolved([resolved_event])
+    await service.notify_changed("deleted")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
