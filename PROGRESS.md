@@ -243,6 +243,6 @@
 ---
 
 ### Этап 6 — Мини-форк `albiondata-client` (отдельный репо)
-- [ ] Небольшой форк `ao-data/albiondata-client` (~50 строк Go) для перехвата `opAuctionGetMyOpenRequests`, `opAuctionGetMyOpenOffers`, `opAuctionGetMyOpenAuctions`, а также `opAuctionCreateRequest` / `opAuctionCreateOffer` / `opAuctionModifyAuction` (`IsFullSnapshot=False`, чтобы новые `OrderId` попадали в `own_order_ids` до `marketorders.ingest`).
-- [ ] Отправка снапшотов с `CharacterName`, `LocationId`, `AuctionType`, `IsFullSnapshot=True` и `Orders` в `POST /<token>/myorders.ingest`.
-- [ ] Живая проверка на обоих ПК (обход 5 городов и нескольких общих/разных аккаунтов).
+- [x] Форк `ao-data/albiondata-client` → `https://github.com/DaniiilPA/albiondata-client` (`master`, коммит `55b1760`, локально в `c:\Users\daniil\Desktop\projects\albiondata-client`): перехват `opAuctionGetMyOpenRequests`, `opAuctionGetMyOpenOffers`, `opAuctionGetMyOpenAuctions`, а также `opAuctionCreateRequest` / `opAuctionCreateOffer` / `opAuctionModifyAuction` (`IsFullSnapshot=False`, если в ответе есть JSON ордера).
+- [x] Отправка снапшотов с `CharacterName`, `LocationId`, `AuctionType`, `IsFullSnapshot` и `Orders` (включая `[]`) в `POST /<token>/myorders.ingest` строго на приватные HTTP/HTTPS URL (без утечки в `pow.*`/`albion-online-data.com` и с редакцией токена в логах/ошибках), защита `listener.onResponse` от перезаписи опкода в `opAuctionGetOffers` и от `returnCode != 0`, `UpdateGithubOwner="DaniiilPA"`, Docker-тесты `go vet` / `go test` PASS, собран Windows `.exe` (17.3 MB), `Stage 6 Go Code Reviewer` (`VERDICT: APPROVE`).
+- [ ] Живая проверка на обоих ПК (обход 5 городов и нескольких общих/разных аккаунтов, сверка реальных Photon-ответов `opAuctionGetMyOpen*` / `Create*` / `Modify*` с `-debug`).
