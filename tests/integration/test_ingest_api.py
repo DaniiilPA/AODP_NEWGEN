@@ -105,48 +105,51 @@ async def test_ingest_real_http_fixtures_and_gold(db_session: AsyncSession, fake
     db_session.add(Item(unique_name="T6_ARMOR_PLATE_HELL@3", albion_index=3787, name_en="Master's Demon Armor"))
     await db_session.flush()
 
+    from freezegun import freeze_time
+
     orders_fixture = json.loads((FIXTURES_DIR / "http_marketorders_ingest.json").read_text(encoding="utf-8"))
     history_fixture = json.loads((FIXTURES_DIR / "http_markethistories_ingest.json").read_text(encoding="utf-8"))
 
-    async with await _make_client(db_session, fake_event_bus) as client:
-        r_orders = await client.post(f"/{settings.INGEST_SECRET}/marketorders.ingest", json=orders_fixture)
-        assert r_orders.status_code == 200
-        body = r_orders.json()
-        assert body["accepted"] == len(orders_fixture["Orders"])
-        assert body["skipped"] == 0
+    with freeze_time("2026-12-21T20:00:00Z"):
+        async with await _make_client(db_session, fake_event_bus) as client:
+            r_orders = await client.post(f"/{settings.INGEST_SECRET}/marketorders.ingest", json=orders_fixture)
+            assert r_orders.status_code == 200
+            body = r_orders.json()
+            assert body["accepted"] == len(orders_fixture["Orders"])
+            assert body["skipped"] == 0
 
-        stored = await db_session.get(MarketOrder, orders_fixture["Orders"][0]["Id"])
-        assert stored is not None
-        assert stored.unit_price == 738_769
-        assert stored.source == "my_client"
-        assert stored.location_id == "1002"
-        assert any(subj == SUBJECT_ORDER_UPSERTED for subj, _ in fake_event_bus.published)
+            stored = await db_session.get(MarketOrder, orders_fixture["Orders"][0]["Id"])
+            assert stored is not None
+            assert stored.unit_price == 738_769
+            assert stored.source == "my_client"
+            assert stored.location_id == "1002"
+            assert any(subj == SUBJECT_ORDER_UPSERTED for subj, _ in fake_event_bus.published)
 
-        r_hist = await client.post(f"/{settings.INGEST_SECRET}/markethistories.ingest", json=history_fixture)
-        assert r_hist.status_code == 200
-        assert r_hist.json()["accepted"] == 9
-        assert any(subj == SUBJECT_HISTORY_UPSERTED for subj, _ in fake_event_bus.published)
+            r_hist = await client.post(f"/{settings.INGEST_SECRET}/markethistories.ingest", json=history_fixture)
+            assert r_hist.status_code == 200
+            assert r_hist.json()["accepted"] == 9
+            assert any(subj == SUBJECT_HISTORY_UPSERTED for subj, _ in fake_event_bus.published)
 
-        # Unresolved AlbionId skips gracefully without crashing HTTP ingest.
-        unresolved = {**history_fixture, "AlbionId": 999999}
-        r_unresolved = await client.post(f"/{settings.INGEST_SECRET}/markethistories.ingest", json=unresolved)
-        assert r_unresolved.status_code == 200
-        assert r_unresolved.json()["accepted"] == 0
-        assert r_unresolved.json()["skipped"] == 1
+            # Unresolved AlbionId skips gracefully without crashing HTTP ingest.
+            unresolved = {**history_fixture, "AlbionId": 999999}
+            r_unresolved = await client.post(f"/{settings.INGEST_SECRET}/markethistories.ingest", json=unresolved)
+            assert r_unresolved.status_code == 200
+            assert r_unresolved.json()["accepted"] == 0
+            assert r_unresolved.json()["skipped"] == 1
 
-        r_gold = await client.post(
-            f"/{settings.INGEST_SECRET}/goldprices.ingest",
-            json={"Price": 7555, "Timestamp": "2026-12-21T19:00:00Z"},
-        )
-        assert r_gold.status_code == 200
-        assert r_gold.json()["accepted"] == 1
+            r_gold = await client.post(
+                f"/{settings.INGEST_SECRET}/goldprices.ingest",
+                json={"Price": 7555, "Timestamp": "2026-12-21T19:00:00Z"},
+            )
+            assert r_gold.status_code == 200
+            assert r_gold.json()["accepted"] == 1
 
-        # Gold price UPSERT idempotency updates price in place.
-        r_gold_upd = await client.post(
-            f"/{settings.INGEST_SECRET}/goldprices.ingest",
-            json={"Price": 7600, "Timestamp": "2026-12-21T19:00:00Z"},
-        )
-        assert r_gold_upd.status_code == 200
+            # Gold price UPSERT idempotency updates price in place.
+            r_gold_upd = await client.post(
+                f"/{settings.INGEST_SECRET}/goldprices.ingest",
+                json={"Price": 7600, "Timestamp": "2026-12-21T19:00:00Z"},
+            )
+            assert r_gold_upd.status_code == 200
 
     # Verify history row persisted cleanly with 5-column PK including timescale=0.
     hist_row = await db_session.get(

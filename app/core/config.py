@@ -6,7 +6,7 @@ FastAPI, SQLAlchemy, NATS, or any upper application layer.
 
 from typing import Literal
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AlbionServer = Literal["europe", "west", "east"]
@@ -115,6 +115,15 @@ class Settings(BaseSettings):
     TELEGRAM_ALLOWED_CHAT_IDS: str = ""
 
     LOG_LEVEL: str = "INFO"
+
+    @field_validator("TELEGRAM_ALLOWED_CHAT_ID", mode="before")
+    @classmethod
+    def _empty_chat_id_to_none(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @model_validator(mode="after")
     def _validate_multi_values(self) -> "Settings":

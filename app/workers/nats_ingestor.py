@@ -141,7 +141,12 @@ class NatsIngestorWorker:
     async def _persist_history_batch(self, batch: list[RawMarketHistoryPayload]) -> int:
         async with self._session_factory() as session:
             service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
-            stats, persisted = await service.ingest_histories(batch, source="aodp_nats")
+            stats, persisted = await service.ingest_histories(
+                batch,
+                source="aodp_nats",
+                intraday_ttl_days=self._history_ttl_days_intraday,
+                daily_ttl_days=self._history_ttl_days_daily,
+            )
             await session.commit()
         if self._publish_history_events:
             await service.publish_histories(persisted)
@@ -154,27 +159,49 @@ class NatsIngestorWorker:
             await service.ingest_gold_prices(payload)
             await session.commit()
 
-    async def run_cleanup(self) -> int:
-        """Delete stale/expired market orders according to ``order_ttl_hours``."""
-        async with self._session_factory() as session:
-            service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
-            deleted = await service.cleanup_stale_orders(ttl_hours=self._order_ttl_hours)
-            await session.commit()
-        if deleted:
-            logger.info("TTL cleanup removed %d stale/expired market orders.", deleted)
-        return deleted
+    async def run_cleanup(self, *, batch_size: int = 5000) -> int:
+        """Delete stale/expired market orders, committing after each bounded batch."""
+        total_deleted = 0
+        ts = datetime.now(UTC)
+        while True:
+            async with self._session_factory() as session:
+                service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
+                deleted = await service.cleanup_stale_orders(
+                    ttl_hours=self._order_ttl_hours,
+                    now=ts,
+                    batch_size=batch_size,
+                    single_batch=True,
+                )
+                await session.commit()
+            total_deleted += deleted
+            if deleted < batch_size:
+                break
+        if total_deleted:
+            logger.info("TTL cleanup removed %d stale/expired market orders.", total_deleted)
+        return total_deleted
 
-    async def run_daily_cleanup(self, *, now: datetime | None = None) -> tuple[int, int, int]:
-        """Delete old histories, gold prices, and old ``done`` tracked orders."""
+    async def run_daily_cleanup(self, *, now: datetime | None = None, batch_size: int = 5000) -> tuple[int, int, int]:
+        """Delete old histories (per-batch commits), gold prices, and old ``done`` tracked orders."""
         ts = now or datetime.now(UTC)
+        hist_deleted = 0
+        while True:
+            async with self._session_factory() as session:
+                service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
+                batch_deleted = await service.cleanup_stale_histories(
+                    intraday_ttl_days=self._history_ttl_days_intraday,
+                    daily_ttl_days=self._history_ttl_days_daily,
+                    now=ts,
+                    batch_size=batch_size,
+                    single_batch=True,
+                )
+                await session.commit()
+            hist_deleted += batch_deleted
+            if batch_deleted < batch_size:
+                break
+
         async with self._session_factory() as session:
             service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
-            hist_deleted, gold_deleted = await service.cleanup_daily_retention(
-                intraday_ttl_days=self._history_ttl_days_intraday,
-                daily_ttl_days=self._history_ttl_days_daily,
-                gold_ttl_days=self._gold_ttl_days,
-                now=ts,
-            )
+            gold_deleted = await service.cleanup_stale_gold_prices(gold_ttl_days=self._gold_ttl_days, now=ts)
             done_deleted = await TrackingRepository(session).cleanup_old_done_orders(
                 ttl_days=self._done_order_ttl_days,
                 now=ts,

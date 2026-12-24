@@ -21,11 +21,11 @@ class RawMarketOrderPayload(BaseModel):
     ItemTypeId: str
     ItemGroupTypeId: str | None = None
     LocationId: str | int
-    QualityLevel: int = Field(ge=1, le=5)
+    QualityLevel: int
     EnchantmentLevel: int = Field(default=0, ge=0)
     UnitPriceSilver: int
     Amount: int
-    AuctionType: Literal["request", "offer"]
+    AuctionType: str
     Expires: str
 
 
@@ -55,7 +55,7 @@ class RawMarketHistoryPayload(BaseModel):
     AlbionId: int
     AlbionIdString: str | None = None
     LocationId: str | int
-    QualityLevel: int = Field(default=1, ge=1, le=5)
+    QualityLevel: int = Field(default=1, ge=0, le=5)
     Timescale: int = 0
     MarketHistories: list[RawMarketHistoryEntry] = Field(default_factory=list)
 
@@ -67,8 +67,8 @@ class RawGoldPricePayload(BaseModel):
 
     Price: int | None = None
     Timestamp: str | int | None = None
-    Prices: list[int] = Field(default_factory=list)
-    Timestamps: list[str | int] = Field(default_factory=list)
+    Prices: list[int] | None = None
+    Timestamps: list[str | int] | None = None
 
 
 class MyOrdersIngestPayload(BaseModel):

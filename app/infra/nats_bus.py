@@ -10,6 +10,8 @@ from typing import Any, Protocol
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
+_SUB_PENDING_MSGS_LIMIT = 4096
+_SUB_PENDING_BYTES_LIMIT = 8 * 1024 * 1024
 
 EventHandler = Callable[[bytes], Awaitable[None]]
 ReconnectCallback = Callable[[], Awaitable[None]]
@@ -166,4 +168,9 @@ class NatsEventBus:
             except Exception:
                 logger.exception("Unhandled error in NATS handler for subject '%s'.", subject)
 
-        await self._client.subscribe(subject, cb=_dispatch)
+        await self._client.subscribe(
+            subject,
+            cb=_dispatch,
+            pending_msgs_limit=_SUB_PENDING_MSGS_LIMIT,
+            pending_bytes_limit=_SUB_PENDING_BYTES_LIMIT,
+        )

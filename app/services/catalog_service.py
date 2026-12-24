@@ -31,12 +31,14 @@ class CatalogService:
         self._fetcher = fetcher
 
     async def sync_all(self) -> CatalogSyncResult:
-        """Fetch, parse, and upsert both items and locations."""
+        """Fetch, parse, and upsert both items and locations with bounded peak RAM."""
         raw_items = await self._fetcher.fetch_items_json()
-        raw_world = await self._fetcher.fetch_world_txt()
-
         items = parse_items_json(raw_items)
+        del raw_items
+
+        raw_world = await self._fetcher.fetch_world_txt()
         locations = parse_world_txt(raw_world)
+        del raw_world
 
         items_count = await self._repo.upsert_items(items)
         locations_count = await self._repo.upsert_locations(locations)

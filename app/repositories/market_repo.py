@@ -200,21 +200,37 @@ class MarketRepository:
         ttl_hours: int,
         now: datetime,
         batch_size: int = DEFAULT_DELETE_BATCH_SIZE,
+        single_batch: bool = False,
     ) -> int:
-        """Delete expired or stale market orders in bounded PK-ordered batches."""
+        """Delete expired or stale market orders in bounded ``ctid`` chunks."""
         cutoff = now - timedelta(hours=ttl_hours)
         total_deleted = 0
-        for condition in (MarketOrder.updated_at < cutoff, MarketOrder.expires_at <= now):
+        batches = (
+            (
+                text(
+                    "DELETE FROM market_orders WHERE ctid IN ("
+                    "SELECT ctid FROM market_orders WHERE updated_at < :cutoff LIMIT :limit)"
+                ),
+                {"cutoff": cutoff},
+            ),
+            (
+                text(
+                    "DELETE FROM market_orders WHERE ctid IN ("
+                    "SELECT ctid FROM market_orders WHERE expires_at <= :now LIMIT :limit)"
+                ),
+                {"now": now},
+            ),
+        )
+        for stmt, params in batches:
             while True:
-                subq = (
-                    select(MarketOrder.order_id).where(condition).order_by(MarketOrder.order_id.asc()).limit(batch_size)
-                )
-                stmt = delete(MarketOrder).where(MarketOrder.order_id.in_(subq))
-                result = await self._session.execute(stmt)
+                remaining = (batch_size - total_deleted) if single_batch else batch_size
+                if remaining <= 0:
+                    return total_deleted
+                result = await self._session.execute(stmt, {**params, "limit": remaining})
                 deleted = int(result.rowcount or 0)  # type: ignore[attr-defined]
                 total_deleted += deleted
                 await self._session.flush()
-                if deleted < batch_size:
+                if single_batch or deleted < remaining:
                     break
         return total_deleted
 
@@ -225,6 +241,7 @@ class MarketRepository:
         daily_ttl_days: int,
         now: datetime,
         batch_size: int = DEFAULT_DELETE_BATCH_SIZE,
+        single_batch: bool = False,
     ) -> int:
         """Delete old history buckets in bounded sargable chunks via ``ctid``."""
         intraday_cutoff = now - timedelta(days=intraday_ttl_days)
@@ -259,11 +276,14 @@ class MarketRepository:
         )
         for stmt, cutoff in batches:
             while True:
-                result = await self._session.execute(stmt, {"cutoff": cutoff, "limit": batch_size})
+                remaining = (batch_size - total_deleted) if single_batch else batch_size
+                if remaining <= 0:
+                    return total_deleted
+                result = await self._session.execute(stmt, {"cutoff": cutoff, "limit": remaining})
                 deleted = int(result.rowcount or 0)  # type: ignore[attr-defined]
                 total_deleted += deleted
                 await self._session.flush()
-                if deleted < batch_size:
+                if single_batch or deleted < remaining:
                     break
         return total_deleted
 

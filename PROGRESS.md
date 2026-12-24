@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. Этапы 0–5.4 завершены и запушены в `origin/dev` — платформа полностью готова к деплою на VPS и дальнейшему **Этапу 6** (Go мини-форк `albiondata-client`). Дополнительные аудиты не запускать.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. Этапы 0–5.4 и базовый тюнинг под 1 GB / 10–15 GB VPS (`3ddc8c8`) завершены и запушены в `origin/dev`. Остались финальные пред-деплойные **Этап 5.5** (выживаемость на 1 GB VPS / SSD 10–15 GB и живой ингест `-i`) и **Этап 5.6** (живой рынок без призраков и командный Telegram UX) перед боевым запуском на VPS и **Этапом 6** (Go мини-форк `albiondata-client`).
 
 ---
 
@@ -31,6 +31,7 @@
 | 2026-12-22 | **TTL-чистка диска + защита VPS:** `market_orders` 48ч, `market_histories` 14д (1h/6h) / 60д (24h), `gold_prices` 90д, `done` ордера 30д, ротация Docker-логов; Caddy пускает наружу только `/*.ingest` и `/health` | Стабильный размер диска и отсутствие открытого API/Swagger в интернете |
 | 2026-12-22 | **Харденинг перед VPS (Этапы 5.1–5.3):** закрытие доменных, кодовых и SRE-дыр 3-стороннего аудита до деплоя и Этапа 6 | Исключает ложные алерты от мёртвых/просроченных ордеров, гонки кэша/тиммейтов, тихое падение в `NullEventBus`, исчерпание пула Postgres (120>100) и переполнение диска |
 | 2026-12-22 | **Финальная точка харденинга (Этап 5.4):** закрытие 5 логических дыр игрового пайплайна + 4 UX-ловушек одним проходом без дальнейшего перфекционизма | Гарантирует бесперебойный цикл «5 городов → перебитие → перестановка → игнор/возврат → рестарт»; дальше — сразу деплой и Этап 6 |
+| 2026-12-24 | **Этапы 5.5–5.6 (Pre-Deploy & Real-Play Fixes):** закрытие реальных блокеров 1-го дня на 1 GB RAM / 10–15 GB SSD VPS, призраков/слепоты рынка и поиска/кнопок зачарованных предметов в Telegram | Исключает падение первого деплоя (`TELEGRAM_ALLOWED_CHAT_ID=""`, OOM `notifier`/`sync_catalog`), ложные 30-мин перебития и нечитаемые кнопки `.0`–`.4` перед боевым деплоем |
 
 ---
 
@@ -207,7 +208,41 @@
 
 ---
 
+### Этап 5.5 — Выживаемость на 1 GB VPS, SSD 10–15 GB и живой ингест (`-i`) — Готово ✅
+- [x] **Старт на 1 GB RAM без падений (`config.py`, `.env.example`, `docker-compose.yml`, `dumps_fetcher.py`, `catalog_service.py`, `README.md`):**
+  - В `app/core/config.py`: принимать пустую строку `TELEGRAM_ALLOWED_CHAT_ID=""` как `None` (`@field_validator(mode="before")`).
+  - В `.env.example`: закомментировать `# TELEGRAM_ALLOWED_CHAT_ID=` и оставить `AODP_NATS_URL=` пустым (чтобы не перебивал `ALBION_SERVER=west|east`).
+  - Перебалансированы `mem_limit` под реальные RSS (`notifier: 256m` под `aiogram 3.34`, `watcher: 128m`, `migrate: 256m`, `postgres: 256m` с `shared_buffers=96MB`, `maintenance_work_mem=24MB`, `autovacuum_work_mem=16MB`, `autovacuum_max_workers=2`, `max_parallel_workers_per_gather=0`).
+  - Заменён `python -c` в `x-worker-healthcheck` на shell-проверку `test -n "$(find /tmp/healthy -mmin -2 2>/dev/null)"` (<2 MB RAM), увеличен `api` healthcheck `interval: 30s`; ограничены буферы `nats-py` (`pending_msgs_limit=4096`, `pending_bytes_limit=8 * 1024 * 1024`) в `aodp_nats_client.py` и `nats_bus.py`.
+  - Снижен пик RAM `sync_catalog`: `json.loads(response.content)` в `dumps_fetcher.py`, `del raw_items`/`del raw_world` до `upsert_items` в `catalog_service.py`, в `README.md` запуск через `docker compose run --rm --no-deps migrate python -m scripts.sync_catalog`; также поправлены `https+pow://`, предупреждение про отсутствие `/` в конце URL и буквенно-цифровой `POSTGRES_PASSWORD`.
+- [x] **SSD 10–15 GB и безопасная TTL-чистка (`ingest_service.py`, `market_repo.py`, `nats_ingestor.py`, Alembic):**
+  - В `IngestService.ingest_histories`: отбрасываются бакеты старше `HISTORY_TTL_DAYS_INTRADAY` (`timescale IN (0, 2)`) / `HISTORY_TTL_DAYS_DAILY` (`timescale = 1` / `> 2`) до `UPSERT`.
+  - В `cleanup_stale_orders` / `cleanup_stale_histories`: `ctid`-удаления с `single_batch=True` и `commit()` после каждого батча по 5000 в `NatsIngestorWorker`.
+  - Обратимая миграция Alembic `b7e2f4c1a9d0`: `autovacuum_vacuum_scale_factor=0.05`, `autovacuum_analyze_scale_factor=0.02` для `market_histories` (обратимость `upgrade -> downgrade -1 -> upgrade` проверена на `albion_db_test`).
+- [x] **Совместимость с живым `albiondata-client -i` (`app/schemas/aodp.py`, `app/core/normalization.py`):**
+  - Ослаблены входные схемы (`RawMarketOrderPayload.QualityLevel: int`, `AuctionType: str`; `RawMarketHistoryPayload.QualityLevel: ge=0, le=5` с пропуском `0` как `skipped`; `RawGoldPricePayload.Prices/Timestamps: list[...] | None = None`), чтобы битая строка, фильтр «Все качества» (`0`) или пустое золото возвращали `200` со `skipped` и записывали heartbeat вместо `422`.
+- [x] **Тесты и приёмка:** добавлен `tests/integration/test_stage55_regressions.py` + юнит-тесты (`config`, `nats-py` limits), `freezegun` в `test_ingest_api.py` и `now=` в `test_stage2_regressions.py`, `docker compose --profile prod config --quiet`, обратимость Alembic на `albion_db_test`, `ruff check`, `ruff format --check`, `mypy app` (56 файлов, 0 ошибок), `pytest --cov=app` (`144 passed`, **80%** покрытие), `Stage 5.5 Code Reviewer` (`VERDICT: APPROVE`), коммит и пуш в `origin/dev`.
+
+---
+
+### Этап 5.6 — Живой рынок без призраков и командный Telegram UX
+- [ ] **Живой рынок без призраков, слепоты и ложных `×N` (`ingest_service.py`, `market_repo.py`, `tracking_repo.py`, `order_watcher_service.py`):**
+  - При `IngestService.ingest_orders(..., source="my_client")` для непустого батча одного `(item_id, location_id, auction_type)` подчищать пропавшие ордера-призраки через `MarketRepository.prune_vanished_orders(...)` (с учётом качества и защитного окна `updated_at < now - 15s`, чтобы листание страниц 1→2 не удаляло страницу 1).
+  - В `MarketRepository.upsert_orders`: разрешить `aodp_nats` обновлять свежий `my_client`, если `excluded.expires_at > MarketOrder.expires_at` или (`excluded.expires_at == MarketOrder.expires_at` и `excluded.amount < MarketOrder.amount`) — без 10-минутной слепоты в живой `+1` войне.
+  - В `TrackingRepository.sync_my_orders`: при удалении командных `my_order_id` из `tracked_order_competitors` возвращать `tracked_order_id` и авто-сбрасывать `outbid` → `active` + `TrackedResolvedEvent`, если чужих конкурентов не осталось; в `update_order(status="done")` также удалять `row.my_order_id` из `market_orders`.
+  - В `OrderWatcherService` (`handle_order_upserted` и `recheck_active_orders_against_market`): записывать все показанные на карточке `top_rows` в `tracked_order_competitors` / `seen_competitors` (инкремент `outbid_count` остаётся `+1`), исключая ложную накрутку `Перебито уже 2, 3, 4 раз`.
+- [ ] **Поиск зачарованных предметов (`6.2`, `4.3`, `@2`) и читаемые кнопки (`catalog_parser.py`, `catalog_repo.py`, `tg_formatting.py`, `keyboards.py`, `orders.py`, `market.py`):**
+  - Чистый парсер тира/зачара (`6.2`, `T6.2`, `@2`, `T6`) + пословный `ILIKE` в `CatalogRepository.search_items`; `limit=9` в `/book` и `/watch` с подсказкой при усечении `>8`; в `/book` фоллбэк на raw `item_id` только для ASCII-ID (`[A-Za-z0-9_@]+`).
+  - Префикс тира/зачара (`T6.3 ...`) в начале кнопок `/watch`, `/book`, `/orders`, `/ignored` через `parse_item_metadata`; вывод `[Q2..Q5]` в `format_orders_page`.
+- [ ] **Командный Telegram UX и устойчивость (`alerts.py`, `orders.py`, `market.py`, `keyboards.py`, `sender.py`, `tg_notifier.py`):**
+  - `alerts.py`: сохранять `original_price` в FSM `[✏️ Своя цена]` и не откатывать новую цену тиммейта под `FOR UPDATE`; парсить цену с пробелами/запятыми (`re.sub(r"[\s_,]+", "", ...)`).
+  - `sender.py` + `tg_notifier.py`: обрабатывать `TelegramForbiddenError` / `chat not found` (чистить БД-строку при закрытии + 15-мин cooldown на отправку без шторма каждые 60с); в `reconcile_alerts()` фоллбэк >30 мин брать из `tracked_order_competitors` вместо фейковых `1 шт. · 1 ед.`; guard `event.outbid_count < order_row.outbid_count`; запускать реконсиляцию на `on_reconnect` через `asyncio.Event`; вызывать `bot.set_my_commands(...)` на старте; в `/resume` сообщать о количестве текущих перебитых ордеров.
+  - `orders.py` + `market.py` + `keyboards.py`: единый глобальный `/cancel` + `clear_input_state` в `ig`/`dn`/`/pause`/`/resume`/`/help`/`/watch`; проверка протухшей сессии на каждом шаге `/watch` (и пропуск пикера при 1 точном совпадении); `⬅️ К списку` возвращает на текущую страницу города; `/ignored` по `message_id` + пагинация + кнопка `🚫 Игнорить в городе` (`igc`) рядом с `🚫 Игнорить везде` (`igi`) с числом скрытых ордеров; `/book` добирает пустую сторону (Buy или Sell) через `quality=None` и показывает возраст `min(timestamps)`.
+- [ ] **Тесты и приёмка:** добавить `tests/integration/test_stage56_regressions.py` + юнит-тесты (`test_catalog_parsing.py`, `test_tg_formatting.py`, `test_tg_sender_and_middleware.py`), полный Quality Gate + read-only `code-reviewer` (`VERDICT: APPROVE`), обновить `PROGRESS.md`, коммит и пуш в `origin/dev`.
+
+---
+
 ### Этап 6 — Мини-форк `albiondata-client` (отдельный репо)
-- [ ] Небольшой форк `ao-data/albiondata-client` (~50 строк Go) для перехвата `opAuctionGetMyOpenRequests`, `opAuctionGetMyOpenOffers`, `opAuctionGetMyOpenAuctions`.
+- [ ] Небольшой форк `ao-data/albiondata-client` (~50 строк Go) для перехвата `opAuctionGetMyOpenRequests`, `opAuctionGetMyOpenOffers`, `opAuctionGetMyOpenAuctions`, а также `opAuctionCreateRequest` / `opAuctionCreateOffer` / `opAuctionModifyAuction` (`IsFullSnapshot=False`, чтобы новые `OrderId` попадали в `own_order_ids` до `marketorders.ingest`).
 - [ ] Отправка снапшотов с `CharacterName`, `LocationId`, `AuctionType`, `IsFullSnapshot=True` и `Orders` в `POST /<token>/myorders.ingest`.
 - [ ] Живая проверка на обоих ПК (обход 5 городов и нескольких общих/разных аккаунтов).

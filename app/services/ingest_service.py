@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from app.core.config import settings
 from app.core.normalization import (
@@ -131,8 +131,17 @@ class IngestService:
         raw_histories: Sequence[RawMarketHistoryPayload],
         *,
         source: MarketSource,
+        now: datetime | None = None,
+        intraday_ttl_days: int | None = None,
+        daily_ttl_days: int | None = None,
     ) -> tuple[IngestStats, list[NormalizedMarketHistory]]:
-        """Normalize (resolving ``AlbionId`` via catalog when needed) and upsert histories."""
+        """Normalize (resolving ``AlbionId`` via catalog), drop past-TTL buckets, and upsert histories."""
+        ts = now or datetime.now(UTC)
+        intra_days = intraday_ttl_days if intraday_ttl_days is not None else settings.HISTORY_TTL_DAYS_INTRADAY
+        daily_days = daily_ttl_days if daily_ttl_days is not None else settings.HISTORY_TTL_DAYS_DAILY
+        intraday_cutoff = ts - timedelta(days=intra_days)
+        daily_cutoff = ts - timedelta(days=daily_days)
+
         missing_indices = [
             h.AlbionId
             for h in raw_histories
@@ -168,7 +177,10 @@ class IngestService:
                     raw.Timescale,
                     source,
                 )
-            normalized.extend(buckets)
+                continue
+            cutoff = intraday_cutoff if raw.Timescale in (0, 2) else daily_cutoff
+            fresh_buckets = [b for b in buckets if b.bucket_timestamp >= cutoff]
+            normalized.extend(fresh_buckets)
 
         persisted = await self._market_repo.upsert_histories(normalized)
         stats = IngestStats(
@@ -194,15 +206,17 @@ class IngestService:
 
     async def ingest_gold_prices(self, raw_payload: RawGoldPricePayload) -> IngestStats:
         """Normalize and upsert gold price observations."""
+        prices = raw_payload.Prices or []
+        timestamps = raw_payload.Timestamps or []
         normalized = normalize_gold_prices(
             price=raw_payload.Price,
             timestamp=raw_payload.Timestamp,
-            prices=raw_payload.Prices,
-            timestamps=raw_payload.Timestamps,
+            prices=prices,
+            timestamps=timestamps,
         )
         accepted = await self._market_repo.upsert_gold_prices(normalized)
         total_raw = (1 if raw_payload.Price is not None and raw_payload.Timestamp is not None else 0) + min(
-            len(raw_payload.Prices), len(raw_payload.Timestamps)
+            len(prices), len(timestamps)
         )
         return IngestStats(
             received=total_raw,
@@ -210,9 +224,46 @@ class IngestService:
             skipped=max(total_raw - len(normalized), 0),
         )
 
-    async def cleanup_stale_orders(self, *, ttl_hours: int, now: datetime | None = None) -> int:
+    async def cleanup_stale_orders(
+        self,
+        *,
+        ttl_hours: int,
+        now: datetime | None = None,
+        batch_size: int = 5000,
+        single_batch: bool = False,
+    ) -> int:
         """Delete expired or stale orders older than ``ttl_hours``."""
-        return await self._market_repo.cleanup_stale_orders(ttl_hours=ttl_hours, now=now or datetime.now(UTC))
+        return await self._market_repo.cleanup_stale_orders(
+            ttl_hours=ttl_hours,
+            now=now or datetime.now(UTC),
+            batch_size=batch_size,
+            single_batch=single_batch,
+        )
+
+    async def cleanup_stale_histories(
+        self,
+        *,
+        intraday_ttl_days: int,
+        daily_ttl_days: int,
+        now: datetime | None = None,
+        batch_size: int = 5000,
+        single_batch: bool = False,
+    ) -> int:
+        """Delete old market history buckets in bounded batches."""
+        return await self._market_repo.cleanup_stale_histories(
+            intraday_ttl_days=intraday_ttl_days,
+            daily_ttl_days=daily_ttl_days,
+            now=now or datetime.now(UTC),
+            batch_size=batch_size,
+            single_batch=single_batch,
+        )
+
+    async def cleanup_stale_gold_prices(self, *, gold_ttl_days: int, now: datetime | None = None) -> int:
+        """Delete gold price observations older than ``gold_ttl_days``."""
+        return await self._market_repo.cleanup_stale_gold_prices(
+            ttl_days=gold_ttl_days,
+            now=now or datetime.now(UTC),
+        )
 
     async def cleanup_daily_retention(
         self,

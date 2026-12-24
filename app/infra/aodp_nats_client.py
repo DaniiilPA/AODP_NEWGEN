@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 SUBJECT_MARKET_ORDERS = "marketorders.deduped"
 SUBJECT_MARKET_HISTORIES = "markethistories.deduped"
 SUBJECT_GOLD_PRICES = "goldprices.deduped"
+_SUB_PENDING_MSGS_LIMIT = 4096
+_SUB_PENDING_BYTES_LIMIT = 8 * 1024 * 1024
 
 OrderCallback = Callable[[RawMarketOrderPayload], Awaitable[None]]
 HistoryCallback = Callable[[RawMarketHistoryPayload], Awaitable[None]]
@@ -155,9 +157,24 @@ class AodpNatsClient:
         if self._client is None:
             assert last_exc is not None
             raise last_exc
-        await self._client.subscribe(SUBJECT_MARKET_ORDERS, cb=_handle_order)
-        await self._client.subscribe(SUBJECT_MARKET_HISTORIES, cb=_handle_history)
-        await self._client.subscribe(SUBJECT_GOLD_PRICES, cb=_handle_gold)
+        await self._client.subscribe(
+            SUBJECT_MARKET_ORDERS,
+            cb=_handle_order,
+            pending_msgs_limit=_SUB_PENDING_MSGS_LIMIT,
+            pending_bytes_limit=_SUB_PENDING_BYTES_LIMIT,
+        )
+        await self._client.subscribe(
+            SUBJECT_MARKET_HISTORIES,
+            cb=_handle_history,
+            pending_msgs_limit=_SUB_PENDING_MSGS_LIMIT,
+            pending_bytes_limit=_SUB_PENDING_BYTES_LIMIT,
+        )
+        await self._client.subscribe(
+            SUBJECT_GOLD_PRICES,
+            cb=_handle_gold,
+            pending_msgs_limit=_SUB_PENDING_MSGS_LIMIT,
+            pending_bytes_limit=_SUB_PENDING_BYTES_LIMIT,
+        )
 
     async def close(self) -> None:
         """Drain and close the AODP NATS connection."""

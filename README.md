@@ -47,7 +47,7 @@ $env:ALEMBIC_DATABASE_URL = "postgresql+asyncpg://postgres:postgrespassword@loca
 
 ## Деплой на VPS (Ubuntu / Docker Compose, профиль 1 GB RAM / 10–15 GB SSD)
 
-Конфиги настроены под VPS **1 GB RAM / 10–15 GB SSD**: в обычном режиме стек занимает `~650 MB` RSS (жёсткий суммарный потолок `mem_limit` — `976 MB`), максимум соединений к БД — `14` (при `max_connections=30`), ориентир по диску с ОС, swap, Docker и БД — `~5–5.5 GB`.
+Конфиги настроены под VPS **1 GB RAM / 10–15 GB SSD** (при обязательном `1 GB swap`): `notifier: 256m` (под `aiogram 3.x`), `postgres: 256m`, `migrate: 256m`, `api: 160m`, `ingestor: 144m`, `watcher: 128m`, `caddy: 64m`, `nats: 48m`; максимум соединений к БД — `14` (при `max_connections=30`), ориентир по диску с ОС, swap, Docker и БД — `~5–5.5 GB`.
 
 ### 0. Swap 1 GB (обязательно для 1 GB RAM)
 Нужен как страховка при `docker compose build` и пиковых скачках памяти, не съедая лишнее место на 10 GB SSD:
@@ -68,7 +68,7 @@ nano .env
 - `ENV=prod` *(отключает `/docs`, `/redoc`, `/openapi.json`)*
 - `ALBION_DOMAIN=market.yourdomain.com` *(A-запись должна указывать на IP VPS)*
 - `ALBION_SERVER=europe` *(или `west` / `east`)*
-- `POSTGRES_PASSWORD=<сильный пароль>` *(автоматически подставляется в `DATABASE_URL` в `docker-compose.yml`; значение `postgrespassword` запрещено в `ENV=prod`)*
+- `POSTGRES_PASSWORD=<сильный пароль>` *(только буквы/цифры, напр. `openssl rand -hex 24`, без `@:/#?%`; подставляется в `DATABASE_URL` в `docker-compose.yml`; значение `postgrespassword` запрещено в `ENV=prod`)*
 - `INGEST_SECRET=<случайная строка 32+ символа>` *(необязательна, если задан `INGEST_SECRETS`)*
 - `INGEST_SECRETS=daniil:<токен_1_32+>,friend:<токен_2_32+>` *(раздельные токены для 2 ПК; активность видна в `/status`)*
 - `TELEGRAM_BOT_TOKEN=<токен от @BotFather>`
@@ -78,22 +78,22 @@ nano .env
 ```bash
 docker compose --profile prod up -d --build
 docker builder prune -af
-docker compose run --rm --no-deps api python -m scripts.sync_catalog
+docker compose run --rm --no-deps migrate python -m scripts.sync_catalog
 ```
-*(Одноразовый init-контейнер `migrate` автоматически выполняет `alembic upgrade head` перед стартом `api` и воркеров. `sync_catalog` запускается в отдельном временном контейнере, чтобы разбор `items.json` не упёрся в `mem_limit` работающего `api`.)*
+*(Одноразовый init-контейнер `migrate` автоматически выполняет `alembic upgrade head` перед стартом `api` и воркеров. `sync_catalog` запускается через профиль `migrate` с лимитом `256m`, чтобы разбор 24 MB `items.json` не упёрся в `mem_limit` работающего `api`.)*
 Проверка:
 - `curl https://market.yourdomain.com/health` → `{"status":"ok"}`
 - `curl -i https://market.yourdomain.com/api/v1/market/stats` → **`404`** (закрыто снаружи)
 - `curl -i https://market.yourdomain.com/docs` → **`404`** (закрыто снаружи)
 
 ### 3. Подключение 2 клиентов `albiondata-client`
-На каждом ПК запускать клиент с его личным токеном из `INGEST_SECRETS`:
+На каждом ПК запускать клиент с его личным токеном из `INGEST_SECRETS` (**без `/` в конце URL**):
 ```powershell
 # ПК 1 (только на свой сервер)
 albiondata-client.exe -i "https://market.yourdomain.com/<токен_1>"
 
 # ПК 2 (или с дублированием в публичный AODP через запятую)
-albiondata-client.exe -i "https://market.yourdomain.com/<токен_2>,http+pow://pow.europe.albion-online-data.com"
+albiondata-client.exe -i "https://market.yourdomain.com/<токен_2>,https+pow://pow.europe.albion-online-data.com"
 ```
 
 ---

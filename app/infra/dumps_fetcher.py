@@ -1,5 +1,6 @@
 """HTTP client for downloading official ``ao-bin-dumps`` catalog files."""
 
+import json
 from typing import Any
 
 import httpx
@@ -23,11 +24,11 @@ class DumpsFetcher:
         self._timeout = timeout_seconds
 
     async def fetch_items_json(self) -> list[dict[str, Any]]:
-        """Download and decode ``formatted/items.json``."""
+        """Download and decode ``formatted/items.json`` without caching ``response._text``."""
         async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=True) as client:
             response = await client.get(self._items_url)
             response.raise_for_status()
-            payload = response.json()
+            payload = json.loads(response.content)
         if not isinstance(payload, list):
             raise ValueError("Expected JSON list from ao-bin-dumps items.json")
         return [item for item in payload if isinstance(item, dict)]

@@ -25,11 +25,12 @@ async def test_nats_ingestion_upsert_idempotency_and_ttl_cleanup(
     market_repo = MarketRepository(db_session)
     service = IngestService(market_repo, CatalogRepository(db_session), fake_event_bus)
 
+    now = datetime(2026, 12, 21, 20, 0, tzinfo=UTC)
     raw_orders = [
         RawMarketOrderPayload.model_validate(item)
         for item in json.loads((FIXTURES_DIR / "nats_marketorders_deduped.json").read_text(encoding="utf-8"))
     ]
-    stats1, persisted1 = await service.ingest_orders(raw_orders, source="aodp_nats")
+    stats1, persisted1 = await service.ingest_orders(raw_orders, source="aodp_nats", now=now)
     await service.publish_orders(persisted1)
 
     assert stats1.received == 3
@@ -39,14 +40,13 @@ async def test_nats_ingestion_upsert_idempotency_and_ttl_cleanup(
 
     # Re-ingesting the same order_id with updated price must update in place.
     updated_order = raw_orders[0].model_copy(update={"UnitPriceSilver": 125})
-    stats2, _ = await service.ingest_orders([updated_order], source="aodp_nats")
+    stats2, _ = await service.ingest_orders([updated_order], source="aodp_nats", now=now)
     assert stats2.accepted == 1
     row = await db_session.get(MarketOrder, updated_order.Id)
     assert row is not None
     assert row.unit_price == 125
 
     # Insert an already-expired order and verify TTL cleanup removes only expired/stale orders.
-    now = datetime(2026, 12, 21, 20, 0, tzinfo=UTC)
     expired = NormalizedMarketOrder(
         order_id=987654321,
         item_id="T4_EXPIRED",
@@ -69,7 +69,7 @@ async def test_nats_ingestion_upsert_idempotency_and_ttl_cleanup(
         RawMarketHistoryPayload.model_validate(item)
         for item in json.loads((FIXTURES_DIR / "nats_markethistories_deduped.json").read_text(encoding="utf-8"))
     ]
-    h_stats, h_persisted = await service.ingest_histories(raw_histories[:1], source="aodp_nats")
+    h_stats, h_persisted = await service.ingest_histories(raw_histories[:1], source="aodp_nats", now=now)
     assert h_stats.accepted == len(h_persisted) > 0
 
     # Verify Timescale=0 (1h) and Timescale=2 (6h) coexist on the exact same bucket_timestamp.
@@ -82,8 +82,8 @@ async def test_nats_ingestion_upsert_idempotency_and_ttl_cleanup(
         MarketHistories=[raw_histories[0].MarketHistories[0]],
     )
     same_ts_payload_6h = same_ts_payload_1h.model_copy(update={"Timescale": 2})
-    h1, _ = await service.ingest_histories([same_ts_payload_1h], source="aodp_nats")
-    h6, _ = await service.ingest_histories([same_ts_payload_6h], source="aodp_nats")
+    h1, _ = await service.ingest_histories([same_ts_payload_1h], source="aodp_nats", now=now)
+    h6, _ = await service.ingest_histories([same_ts_payload_6h], source="aodp_nats", now=now)
     assert h1.accepted == 1 and h6.accepted == 1
 
     # Verify stale cleanup via updated_at < cutoff removes stale non-expired order.

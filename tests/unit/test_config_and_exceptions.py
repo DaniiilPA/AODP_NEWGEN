@@ -53,6 +53,14 @@ def test_ingest_secrets_and_telegram_chat_ids_parsing() -> None:
     assert fallback.resolved_ingest_secrets() == {"default": "fallback-secret-at-least-16-chars"}
     assert fallback.resolved_telegram_chat_ids() == [111]
 
+    empty_chat = Settings(
+        INGEST_SECRET="fallback-secret-at-least-16-chars",
+        TELEGRAM_ALLOWED_CHAT_ID="",  # type: ignore[arg-type]
+        TELEGRAM_ALLOWED_CHAT_IDS="222",
+    )
+    assert empty_chat.TELEGRAM_ALLOWED_CHAT_ID is None
+    assert empty_chat.resolved_telegram_chat_ids() == [222]
+
     multi = Settings(
         INGEST_SECRET="fallback-secret-at-least-16-chars",
         INGEST_SECRETS="pc1:secret-one-at-least-16-chars, pc2:secret-two-at-least-16-chars",

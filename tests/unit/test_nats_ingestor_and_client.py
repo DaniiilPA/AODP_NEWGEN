@@ -35,7 +35,9 @@ async def test_aodp_nats_client_isolates_malformed_and_callback_errors(
             self.is_connected = True
             self.drained = False
 
-        async def subscribe(self, subject: str, cb: Callable[[Any], Awaitable[None]]) -> None:
+        async def subscribe(self, subject: str, cb: Callable[[Any], Awaitable[None]], **kwargs: Any) -> None:
+            assert kwargs.get("pending_msgs_limit") == 4096
+            assert kwargs.get("pending_bytes_limit") == 8 * 1024 * 1024
             handlers[subject] = cb
 
         async def drain(self) -> None:
@@ -147,7 +149,9 @@ async def test_nats_event_bus_handles_publish_failure_and_null_bus(monkeypatch: 
         async def publish(self, subject: str, payload: bytes) -> None:
             raise ConnectionError("transient disconnect")
 
-        async def subscribe(self, subject: str, cb: Callable[[Any], Awaitable[None]]) -> None:
+        async def subscribe(self, subject: str, cb: Callable[[Any], Awaitable[None]], **kwargs: Any) -> None:
+            assert kwargs.get("pending_msgs_limit") == 4096
+            assert kwargs.get("pending_bytes_limit") == 8 * 1024 * 1024
             self.cb = cb
 
         async def drain(self) -> None:

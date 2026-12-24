@@ -5,13 +5,7 @@ x-logging: &default-logging
     max-file: "2"
 
 x-worker-healthcheck: &worker-healthcheck
-  test:
-    [
-      "CMD",
-      "python",
-      "-c",
-      "import os,sys,time; p='/tmp/healthy'; sys.exit(0 if os.path.exists(p) and (time.time()-os.path.getmtime(p))<120 else 1)",
-    ]
+  test: ["CMD-SHELL", 'test -n "$(find /tmp/healthy -mmin -2 2>/dev/null)"']
   interval: 30s
   timeout: 5s
   retries: 3
@@ -22,19 +16,25 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     logging: *default-logging
-    mem_limit: 320m
+    mem_limit: 256m
     command:
       - "postgres"
       - "-c"
-      - "shared_buffers=128MB"
+      - "shared_buffers=96MB"
       - "-c"
       - "effective_cache_size=256MB"
       - "-c"
       - "work_mem=4MB"
       - "-c"
-      - "maintenance_work_mem=32MB"
+      - "maintenance_work_mem=24MB"
+      - "-c"
+      - "autovacuum_work_mem=16MB"
       - "-c"
       - "max_connections=30"
+      - "-c"
+      - "autovacuum_max_workers=2"
+      - "-c"
+      - "max_parallel_workers_per_gather=0"
       - "-c"
       - "checkpoint_completion_target=0.9"
       - "-c"
@@ -77,7 +77,7 @@ services:
     build: .
     restart: "no"
     logging: *default-logging
-    mem_limit: 160m
+    mem_limit: 256m
     command: ["alembic", "upgrade", "head"]
     env_file:
       - path: .env
@@ -112,7 +112,7 @@ services:
           "-c",
           "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).status==200 else 1)",
         ]
-      interval: 15s
+      interval: 30s
       timeout: 5s
       retries: 5
       start_period: 15s
@@ -153,7 +153,7 @@ services:
     build: .
     restart: unless-stopped
     logging: *default-logging
-    mem_limit: 112m
+    mem_limit: 128m
     command: ["python", "-m", "app.workers.order_watcher"]
     env_file:
       - path: .env
@@ -177,7 +177,7 @@ services:
     build: .
     restart: unless-stopped
     logging: *default-logging
-    mem_limit: 128m
+    mem_limit: 256m
     command: ["python", "-m", "app.workers.tg_notifier"]
     env_file:
       - path: .env
