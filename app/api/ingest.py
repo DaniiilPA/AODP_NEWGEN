@@ -87,6 +87,35 @@ async def ingest_market_orders(
     stats, persisted = await service.ingest_orders(payload.Orders, source="my_client")
     await tracked_service.record_client_heartbeat(client_label=client_label, endpoint="marketorders.ingest")
     await session.commit()
+
+    # Run outbid clearing in a separate transaction after releasing market_orders locks
+    # to prevent AB-BA deadlocks (40P01) with myorders.ingest / PATCH status='done'.
+    resolved_events = []
+    if stats.verified_scope is not None:
+        try:
+            resolved_events = await tracked_service.resolve_cleared_outbids(
+                item_id=stats.verified_scope.item_id,
+                location_id=stats.verified_scope.location_id,
+                auction_type=stats.verified_scope.auction_type,
+                observed_qualities=stats.verified_scope.observed_qualities,
+            )
+            if resolved_events:
+                await session.commit()
+            else:
+                await session.rollback()
+        except Exception:
+            await session.rollback()
+            logger.exception(
+                "Failed resolving cleared outbids after marketorders.ingest (item=%s, location=%s, side=%s).",
+                stats.verified_scope.item_id,
+                stats.verified_scope.location_id,
+                stats.verified_scope.auction_type,
+            )
+            resolved_events = []
+
+    if resolved_events:
+        await tracked_service.notify_resolved(resolved_events)
+        await tracked_service.notify_changed("competitors_cleared")
     await service.publish_orders(persisted)
 
     return {

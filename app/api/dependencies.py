@@ -45,4 +45,8 @@ def get_tracked_order_service(
     event_bus: EventBus = Depends(get_event_bus),
 ) -> TrackedOrderService:
     """Construct a ``TrackedOrderService`` scoped to the current request session."""
-    return TrackedOrderService(repo=TrackingRepository(session), event_bus=event_bus)
+    return TrackedOrderService(
+        repo=TrackingRepository(session),
+        event_bus=event_bus,
+        market_repo=MarketRepository(session),
+    )

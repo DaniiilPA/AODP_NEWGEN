@@ -22,6 +22,7 @@ from app.schemas.events import (
     SUBJECT_ALERT_OUTBID,
     SUBJECT_TRACKED_CHANGED,
     SUBJECT_TRACKED_RESOLVED,
+    AuctionType,
     CompetingOrderSummary,
     MarketSource,
     OrderUpsertedEvent,
@@ -56,9 +57,16 @@ class PendingCacheUpdate:
 class TrackedOrderService:
     """CRUD, blacklist, heartbeats, and ``myorders.ingest`` sync use-cases."""
 
-    def __init__(self, repo: TrackingRepository, event_bus: EventBus) -> None:
+    def __init__(
+        self,
+        repo: TrackingRepository,
+        event_bus: EventBus,
+        *,
+        market_repo: MarketRepository | None = None,
+    ) -> None:
         self._repo = repo
         self._event_bus = event_bus
+        self._market_repo = market_repo
 
     async def list_orders(
         self,
@@ -251,6 +259,59 @@ class TrackedOrderService:
             ),
             resolved_events,
         )
+
+    async def resolve_cleared_outbids(
+        self,
+        *,
+        item_id: str,
+        location_id: str,
+        auction_type: AuctionType,
+        observed_qualities: Sequence[int],
+        now: datetime | None = None,
+        market_repo: MarketRepository | None = None,
+    ) -> list[TrackedResolvedEvent]:
+        """Reset ``outbid`` orders to ``active`` when a trusted market scan leaves zero live competitors.
+
+        Trade-off: checks fresh cross-quality competitors already present in ``market_orders``
+        (``<= quality`` for buy, ``>= quality`` for sell); if a lower/higher-quality competitor
+        aged past ``COMPETITOR_FRESHNESS_MINUTES`` and was excluded from a quality-filtered scan,
+        it will not block reset.
+        """
+        effective_market_repo = market_repo or self._market_repo
+        if effective_market_repo is None or not observed_qualities:
+            return []
+
+        candidates = await self._repo.list_outbid_for_scope_for_update(
+            item_id=item_id,
+            location_id=location_id,
+            auction_type=auction_type,
+            qualities=observed_qualities,
+        )
+        if not candidates:
+            return []
+
+        ts = now or datetime.now(UTC)
+        own_ids = await self._repo.list_all_own_order_ids(recent_done_hours=settings.ORDER_TTL_HOURS, now=ts)
+        cleared_rows = []
+        for row in candidates:
+            exclude_ids = list(own_ids | ({row.my_order_id} if row.my_order_id is not None else set()))
+            _, total_count, _ = await effective_market_repo.get_competing_orders(
+                item_id=row.item_id,
+                location_id=row.location_id,
+                auction_type=row.auction_type,
+                tracked_quality=row.quality,
+                my_price=row.my_price,
+                exclude_order_ids=exclude_ids,
+                now=ts,
+                limit=1,
+                freshness_minutes=settings.COMPETITOR_FRESHNESS_MINUTES,
+            )
+            if total_count == 0:
+                cleared_rows.append(row)
+
+        if not cleared_rows:
+            return []
+        return await self._repo.reset_outbid_orders_to_active(cleared_rows, now=ts)
 
     # --- Ignored items ---
 

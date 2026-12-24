@@ -15,6 +15,7 @@ from app.core.exceptions import AppException, ConflictError, NotFoundError, Unau
 )
 def test_resolved_aodp_nats_url_by_region(server: str, expected_port: str) -> None:
     cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         ALBION_SERVER=server,  # type: ignore[arg-type]
         AODP_NATS_URL="",
         INGEST_SECRET="test-secret-value-at-least-16-chars",
@@ -25,6 +26,7 @@ def test_resolved_aodp_nats_url_by_region(server: str, expected_port: str) -> No
 def test_resolved_aodp_nats_url_explicit_override() -> None:
     custom = "nats://custom:secret@127.0.0.1:4222"
     cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         ALBION_SERVER="europe",
         AODP_NATS_URL=custom,
         INGEST_SECRET="test-secret-value-at-least-16-chars",
@@ -33,7 +35,10 @@ def test_resolved_aodp_nats_url_explicit_override() -> None:
 
 
 def test_settings_defaults_and_secret_min_length() -> None:
-    cfg = Settings(INGEST_SECRET="test-secret-value-at-least-16-chars")
+    cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        INGEST_SECRET="test-secret-value-at-least-16-chars",
+    )
     assert cfg.ALBION_SERVER == "europe"
     assert cfg.ORDER_TTL_HOURS == 48
     assert cfg.INGEST_MAX_BODY_BYTES == 5 * 1024 * 1024
@@ -45,15 +50,20 @@ def test_settings_defaults_and_secret_min_length() -> None:
     assert cfg.DONE_ORDER_TTL_DAYS == 30
 
     with pytest.raises(PydanticValidationError):
-        Settings(INGEST_SECRET="too-short")
+        Settings(_env_file=None, INGEST_SECRET="too-short")  # type: ignore[call-arg]
 
 
 def test_ingest_secrets_and_telegram_chat_ids_parsing() -> None:
-    fallback = Settings(INGEST_SECRET="fallback-secret-at-least-16-chars", TELEGRAM_ALLOWED_CHAT_ID=111)
+    fallback = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        INGEST_SECRET="fallback-secret-at-least-16-chars",
+        TELEGRAM_ALLOWED_CHAT_ID=111,
+    )
     assert fallback.resolved_ingest_secrets() == {"default": "fallback-secret-at-least-16-chars"}
     assert fallback.resolved_telegram_chat_ids() == [111]
 
     empty_chat = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         INGEST_SECRET="fallback-secret-at-least-16-chars",
         TELEGRAM_ALLOWED_CHAT_ID="",  # type: ignore[arg-type]
         TELEGRAM_ALLOWED_CHAT_IDS="222",
@@ -62,6 +72,7 @@ def test_ingest_secrets_and_telegram_chat_ids_parsing() -> None:
     assert empty_chat.resolved_telegram_chat_ids() == [222]
 
     multi = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         INGEST_SECRET="fallback-secret-at-least-16-chars",
         INGEST_SECRETS="pc1:secret-one-at-least-16-chars, pc2:secret-two-at-least-16-chars",
         TELEGRAM_ALLOWED_CHAT_ID=111,
@@ -74,6 +85,7 @@ def test_ingest_secrets_and_telegram_chat_ids_parsing() -> None:
     assert multi.resolved_telegram_chat_ids() == [111, 222, -100333]
 
     bare = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         INGEST_SECRET="fallback-secret-at-least-16-chars",
         INGEST_SECRETS="bare-secret-one-16chars, bare-secret-two-16chars",
     )
@@ -83,16 +95,29 @@ def test_ingest_secrets_and_telegram_chat_ids_parsing() -> None:
     }
 
     with pytest.raises(PydanticValidationError):
-        Settings(INGEST_SECRET="fallback-secret-at-least-16-chars", INGEST_SECRETS="pc1:short")
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            INGEST_SECRET="fallback-secret-at-least-16-chars",
+            INGEST_SECRETS="pc1:short",
+        )
     with pytest.raises(PydanticValidationError):
         Settings(
+            _env_file=None,  # type: ignore[call-arg]
             INGEST_SECRET="fallback-secret-at-least-16-chars",
             INGEST_SECRETS="pc1:secret-one-at-least-16-chars,pc1:secret-two-at-least-16-chars",
         )
     with pytest.raises(PydanticValidationError):
-        Settings(INGEST_SECRET="fallback-secret-at-least-16-chars", INGEST_SECRETS=":secret-one-at-least-16-chars")
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            INGEST_SECRET="fallback-secret-at-least-16-chars",
+            INGEST_SECRETS=":secret-one-at-least-16-chars",
+        )
     with pytest.raises(PydanticValidationError):
-        Settings(INGEST_SECRET="fallback-secret-at-least-16-chars", TELEGRAM_ALLOWED_CHAT_IDS="123,notanint")
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            INGEST_SECRET="fallback-secret-at-least-16-chars",
+            TELEGRAM_ALLOWED_CHAT_IDS="123,notanint",
+        )
 
 
 def test_app_exception_overrides() -> None:

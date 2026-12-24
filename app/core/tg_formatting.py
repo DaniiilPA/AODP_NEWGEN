@@ -289,6 +289,8 @@ def format_resolved_fallback(*, reason: str, new_price: int | None = None) -> st
         return "🚫 Выкинут из отслежки"
     if reason == "deleted":
         return "🗑 Удалён"
+    if reason == "competitor_gone":
+        return "✅ Конкурент исчез — ты снова топ-1"
     return "✅ Закрыто"
 
 

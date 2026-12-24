@@ -254,6 +254,65 @@ class TrackingRepository:
         )
         await self._session.flush()
 
+    async def list_outbid_for_scope_for_update(
+        self,
+        *,
+        item_id: str,
+        location_id: str,
+        auction_type: str,
+        qualities: Sequence[int],
+    ) -> list[TrackedOrder]:
+        """Lock and return ``outbid`` tracked orders matching a verified market scan scope."""
+        if not qualities:
+            return []
+        stmt = (
+            select(TrackedOrder)
+            .where(
+                TrackedOrder.item_id == item_id,
+                TrackedOrder.location_id == location_id,
+                TrackedOrder.auction_type == auction_type,
+                TrackedOrder.status == "outbid",
+                TrackedOrder.quality.in_(qualities),
+            )
+            .order_by(TrackedOrder.id.asc())
+            .with_for_update(skip_locked=True)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def reset_outbid_orders_to_active(
+        self,
+        rows: Sequence[TrackedOrder],
+        *,
+        now: datetime,
+    ) -> list[TrackedResolvedEvent]:
+        """Reset ``outbid`` tracked orders back to ``active`` and clear their recorded competitors."""
+        if not rows:
+            return []
+        cleared_ids: list[uuid.UUID] = []
+        events: list[TrackedResolvedEvent] = []
+        for row in rows:
+            row.status = "active"
+            row.outbid_count = 0
+            row.last_notified_price = None
+            row.last_notified_at = None
+            row.updated_at = now
+            cleared_ids.append(row.id)
+            events.append(
+                TrackedResolvedEvent(
+                    tracked_order_id=row.id,
+                    reason="competitor_gone",
+                    new_price=None,
+                    resolved_at=now,
+                )
+            )
+        for start in range(0, len(cleared_ids), _CHUNK_SIZE):
+            chunk = cleared_ids[start : start + _CHUNK_SIZE]
+            await self._session.execute(
+                delete(TrackedOrderCompetitor).where(TrackedOrderCompetitor.tracked_order_id.in_(chunk))
+            )
+        await self._session.flush()
+        return events
+
     async def mark_outbid_notified(
         self,
         *,

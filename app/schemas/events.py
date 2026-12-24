@@ -14,7 +14,7 @@ SUBJECT_ALERT_OUTBID = "albion.alert.outbid"
 
 MarketSource = Literal["aodp_nats", "my_client"]
 AuctionType = Literal["request", "offer"]
-ResolvedReason = Literal["repriced", "closed", "ignored", "deleted"]
+ResolvedReason = Literal["repriced", "closed", "ignored", "deleted", "competitor_gone"]
 
 
 class OrderUpsertedEvent(BaseModel):

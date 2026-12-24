@@ -7,11 +7,14 @@ from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-# Ensure valid INGEST_SECRET exists even in environments without a .env file.
+# Ensure valid INGEST_SECRET exists even in environments without a .env file,
+# and isolate tests from any developer-local INGEST_SECRETS / ENV in .env.
 os.environ.setdefault(
     "INGEST_SECRET",
     "pytest-ephemeral-ingest-secret-at-least-32-chars-000000",
 )
+os.environ.setdefault("INGEST_SECRETS", "")
+os.environ.setdefault("ENV", "dev")
 
 import pytest
 import pytest_asyncio

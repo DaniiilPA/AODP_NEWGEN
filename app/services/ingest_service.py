@@ -23,11 +23,23 @@ from app.schemas.aodp import RawGoldPricePayload, RawMarketHistoryPayload, RawMa
 from app.schemas.events import (
     SUBJECT_HISTORY_UPSERTED,
     SUBJECT_ORDER_UPSERTED,
+    AuctionType,
     HistoryUpsertedEvent,
     OrderUpsertedEvent,
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedMarketScope:
+    """Single-scope ``my_client`` market scan metadata when pruning was not skipped by pagination."""
+
+    item_id: str
+    location_id: str
+    auction_type: AuctionType
+    observed_qualities: tuple[int, ...]
+    pruned_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +49,7 @@ class IngestStats:
     received: int
     accepted: int
     skipped: int
+    verified_scope: VerifiedMarketScope | None = None
 
 
 class IngestService:
@@ -96,24 +109,35 @@ class IngestService:
             my_client_priority_minutes=priority_minutes,
             now=ts,
         )
+        verified_scope: VerifiedMarketScope | None = None
         if source == "my_client" and normalized and len(raw_orders) == len(normalized):
             scopes = {(o.item_id, o.location_id, o.auction_type) for o in normalized}
             if len(scopes) == 1:
                 scope_item, scope_loc, scope_type = next(iter(scopes))
-                await self._market_repo.prune_vanished_orders(
+                qualities = tuple(sorted({o.quality for o in normalized}))
+                prune_res = await self._market_repo.prune_vanished_orders(
                     item_id=scope_item,
                     location_id=scope_loc,
                     auction_type=scope_type,
                     keep_order_ids=[o.order_id for o in normalized],
-                    observed_qualities=[o.quality for o in normalized],
+                    observed_qualities=qualities,
                     observed_prices=[o.unit_price for o in normalized],
                     stale_before=ts - timedelta(seconds=15),
                     now=ts,
                 )
+                if prune_res.trusted:
+                    verified_scope = VerifiedMarketScope(
+                        item_id=scope_item,
+                        location_id=scope_loc,
+                        auction_type=scope_type,
+                        observed_qualities=qualities,
+                        pruned_count=prune_res.deleted,
+                    )
         stats = IngestStats(
             received=len(raw_orders),
             accepted=len(persisted),
             skipped=len(raw_orders) - len(normalized),
+            verified_scope=verified_scope,
         )
         return stats, persisted
 

@@ -115,6 +115,7 @@ def test_resolved_fallback_and_auxiliary_cards() -> None:
     assert "2 466" in format_resolved_fallback(reason="repriced", new_price=2466)
     assert "Выкинут" in format_resolved_fallback(reason="ignored")
     assert "Удалён" in format_resolved_fallback(reason="deleted")
+    assert "Конкурент исчез" in format_resolved_fallback(reason="competitor_gone")
     assert "Закрыто" in format_resolved_fallback(reason="closed")
 
     sample = FormattedTrackedOrder(

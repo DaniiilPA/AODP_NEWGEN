@@ -18,6 +18,14 @@ _RELTUPLES_FAST_THRESHOLD = 10_000
 
 
 @dataclass(frozen=True, slots=True)
+class PruneResult:
+    """Result of ``prune_vanished_orders`` distinguishing trusted scans from paginated skips."""
+
+    deleted: int
+    trusted: bool
+
+
+@dataclass(frozen=True, slots=True)
 class FastStatusStatsRow:
     """Lightweight stats for interactive Telegram ``/status`` (never scans ``market_histories``)."""
 
@@ -210,13 +218,14 @@ class MarketRepository:
         observed_prices: Sequence[int] = (),
         stale_before: datetime,
         now: datetime | None = None,
-    ) -> int:
+    ) -> PruneResult:
         """Delete ghost market orders absent from a fresh single-scope ``my_client`` scan.
 
-        Guards against paginated (page 2+) and exact-quality-filter scans wiping live orders.
+        Guards against paginated (page 2+) and exact-quality-filter scans wiping live orders
+        and emitting false ``verified_scope`` resets (``better_recent >= 10`` within 5m).
         """
         if not keep_order_ids or not observed_qualities:
-            return 0
+            return PruneResult(deleted=0, trusted=False)
         qualities = sorted(set(observed_qualities))
         if observed_prices:
             best_price = max(observed_prices) if auction_type == "request" else min(observed_prices)
@@ -245,7 +254,7 @@ class MarketRepository:
                 ).scalar_one()
             )
             if better_recent >= 10:
-                return 0
+                return PruneResult(deleted=0, trusted=False)
         else:
             worst_price = None
 
@@ -265,7 +274,7 @@ class MarketRepository:
             )
         result = await self._session.execute(delete(MarketOrder).where(*filters))
         await self._session.flush()
-        return int(result.rowcount or 0)  # type: ignore[attr-defined]
+        return PruneResult(deleted=int(result.rowcount or 0), trusted=True)  # type: ignore[attr-defined]
 
     async def cleanup_stale_orders(
         self,
