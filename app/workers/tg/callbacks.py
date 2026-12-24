@@ -22,7 +22,7 @@ class OrdersNavCB(CallbackData, prefix="on"):
 class OrderItemCB(CallbackData, prefix="oi"):
     """Actions on an individual tracked order inside ``/orders``."""
 
-    action: str  # "view" | "ig" | "unig" | "igi" (ignore item) | "dn"
+    action: str  # "view" | "ig" | "unig" | "igi" (ignore all cities) | "igc" (ignore city) | "dn"
     tid: str
 
 
@@ -34,10 +34,11 @@ class WatchCB(CallbackData, prefix="wt"):
 
 
 class IgnoredCB(CallbackData, prefix="ig"):
-    """Remove action inside the ``/ignored`` blacklist manager."""
+    """Remove and pagination actions inside the ``/ignored`` blacklist manager."""
 
-    action: str  # "rm"
-    idx: int
+    action: str  # "rm" | "pg"
+    idx: int = 0
+    page: int = 0
 
 
 class BookCB(CallbackData, prefix="bk"):

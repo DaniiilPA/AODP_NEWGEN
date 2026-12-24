@@ -10,9 +10,50 @@ from dataclasses import dataclass
 from typing import Any
 
 _TIER_PREFIX_RE = re.compile(r"^T([1-8])_(.+)$")
+_QUERY_TIER_ENCHANT_RE = re.compile(r"^T?([1-8])(?:\.|@)([0-4])$", re.IGNORECASE)
+_QUERY_TIER_ONLY_RE = re.compile(r"^T([1-8])$", re.IGNORECASE)
+_QUERY_ENCHANT_ONLY_RE = re.compile(r"^@([0-4])$")
 _MAX_PG_SMALLINT = 32_767
 _MAX_PG_INTEGER = 2_147_483_647
 BLACK_MARKET_LOCATION_ID = "3003"
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedItemQuery:
+    """Structured search query extracted from free-form player input."""
+
+    words: tuple[str, ...]
+    tier: int | None = None
+    enchant: int | None = None
+
+
+def parse_item_search_query(query: str) -> ParsedItemQuery:
+    """Extract optional tier/enchant tokens (``6.2``, ``T6.2``, ``@2``, ``T6``) from a search query.
+
+    Raw Albion IDs containing ``_`` (e.g., ``T6_ARMOR_PLATE_HELL@3``) are kept verbatim in ``words``.
+    """
+    words: list[str] = []
+    tier: int | None = None
+    enchant: int | None = None
+    for token in query.strip().split():
+        if "_" in token:
+            words.append(token)
+            continue
+        m_both = _QUERY_TIER_ENCHANT_RE.match(token)
+        if m_both:
+            tier = int(m_both.group(1))
+            enchant = int(m_both.group(2))
+            continue
+        m_tier = _QUERY_TIER_ONLY_RE.match(token)
+        if m_tier:
+            tier = int(m_tier.group(1))
+            continue
+        m_ench = _QUERY_ENCHANT_ONLY_RE.match(token)
+        if m_ench:
+            enchant = int(m_ench.group(1))
+            continue
+        words.append(token)
+    return ParsedItemQuery(words=tuple(words), tier=tier, enchant=enchant)
 
 
 @dataclass(frozen=True, slots=True)

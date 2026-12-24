@@ -569,7 +569,11 @@ async def test_ignored_sync_paused_cascade_reactivation_and_unig_guards(
         now=now,
     )
     await dp.feed_update(bot, _msg_update(3, 111, "/ignored", now))  # type: ignore[arg-type]
-    await dp.feed_update(bot, _cb_update(4, 111, IgnoredCB(action="rm", idx=0).pack(), now))  # type: ignore[arg-type]
+    ig_msg_id = bot.sent[-1][1]
+    await dp.feed_update(
+        bot,
+        _cb_update(4, 111, IgnoredCB(action="rm", idx=0).pack(), now, message_id=ig_msg_id),  # type: ignore[arg-type]
+    )
     assert (await tracking.get_by_id(o_bw.id)).status == "active"  # type: ignore[union-attr]
     assert any(subj == SUBJECT_TRACKED_CHANGED for subj, _ in fake_event_bus.published)
 

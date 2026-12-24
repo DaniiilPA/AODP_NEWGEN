@@ -126,15 +126,21 @@ def build_orders_list_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_order_detail_keyboard(*, tracked_id: uuid.UUID, status: str) -> InlineKeyboardMarkup:
+def build_order_detail_keyboard(
+    *,
+    tracked_id: uuid.UUID,
+    status: str,
+    back_view: str = "menu",
+    back_loc: str = "",
+    back_page: int = 0,
+) -> InlineKeyboardMarkup:
     """Build management buttons appropriate for a single tracked order's current status."""
     tid_hex = tracked_id.hex
-    back_row = [
-        InlineKeyboardButton(
-            text="⬅️ К списку",
-            callback_data=OrdersNavCB(view="menu", loc="", page=0).pack(),
-        )
-    ]
+    try:
+        back_cb = OrdersNavCB(view=back_view, loc=back_loc, page=back_page).pack()
+    except ValueError:
+        back_cb = OrdersNavCB(view="menu", loc="", page=0).pack()
+    back_row = [InlineKeyboardButton(text="⬅️ К списку", callback_data=back_cb)]
     if status == "done":
         return InlineKeyboardMarkup(inline_keyboard=[back_row])
 
@@ -153,9 +159,13 @@ def build_order_detail_keyboard(*, tracked_id: uuid.UUID, status: str) -> Inline
                 ],
                 [
                     InlineKeyboardButton(
-                        text="🚫 Игнорить предмет",
+                        text="🚫 Игнорить в городе",
+                        callback_data=OrderItemCB(action="igc", tid=tid_hex).pack(),
+                    ),
+                    InlineKeyboardButton(
+                        text="🚫 Игнорить везде",
                         callback_data=OrderItemCB(action="igi", tid=tid_hex).pack(),
-                    )
+                    ),
                 ],
                 back_row,
             ]
@@ -175,9 +185,15 @@ def build_order_detail_keyboard(*, tracked_id: uuid.UUID, status: str) -> Inline
             ],
             [
                 InlineKeyboardButton(
-                    text="🚫 Игнорить предмет",
+                    text="🚫 Игнорить в городе",
+                    callback_data=OrderItemCB(action="igc", tid=tid_hex).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="🚫 Игнорить везде",
                     callback_data=OrderItemCB(action="igi", tid=tid_hex).pack(),
                 ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="🗑 Завершить",
                     callback_data=OrderItemCB(action="dn", tid=tid_hex).pack(),
@@ -235,19 +251,39 @@ def build_watch_quality_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_ignored_keyboard(items: Sequence[tuple[int, str]]) -> InlineKeyboardMarkup:
-    """Build remove buttons for the ``/ignored`` blacklist manager."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=f"❌ {label[:38]}",
-                    callback_data=IgnoredCB(action="rm", idx=idx).pack(),
-                )
-            ]
-            for idx, label in items
+def build_ignored_keyboard(
+    items: Sequence[tuple[int, str]],
+    *,
+    page: int = 0,
+    total_pages: int = 1,
+) -> InlineKeyboardMarkup:
+    """Build paginated remove buttons for the ``/ignored`` blacklist manager."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"❌ {label[:38]}",
+                callback_data=IgnoredCB(action="rm", idx=idx, page=page).pack(),
+            )
         ]
-    )
+        for idx, label in items
+    ]
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(
+                InlineKeyboardButton(text="⬅️", callback_data=IgnoredCB(action="pg", idx=0, page=page - 1).pack())
+            )
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"{page + 1}/{total_pages}", callback_data=IgnoredCB(action="pg", idx=0, page=page).pack()
+            )
+        )
+        if page + 1 < total_pages:
+            nav_row.append(
+                InlineKeyboardButton(text="➡️", callback_data=IgnoredCB(action="pg", idx=0, page=page + 1).pack())
+            )
+        rows.append(nav_row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_book_items_keyboard(items: Sequence[tuple[int, str]]) -> InlineKeyboardMarkup:

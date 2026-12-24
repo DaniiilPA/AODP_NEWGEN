@@ -3,6 +3,7 @@ import pytest
 from app.core.catalog_parser import (
     BLACK_MARKET_LOCATION_ID,
     parse_item_metadata,
+    parse_item_search_query,
     parse_items_json,
     parse_world_txt,
 )
@@ -106,3 +107,20 @@ def test_parse_world_txt_preserves_leading_zeros_and_duplicate_names() -> None:
     assert by_id["3013-Auction2"].name == "Caerleon Market"
     assert by_id["CrystalRealm-CrystalLeague-NonLethal"].name == "Crystal Arena"
     assert len(locations) == 6
+
+
+def test_parse_item_search_query() -> None:
+    p1 = parse_item_search_query("лук 6.2")
+    assert p1.words == ("лук",) and p1.tier == 6 and p1.enchant == 2
+
+    p2 = parse_item_search_query("куртка убийцы @3")
+    assert p2.words == ("куртка", "убийцы") and p2.tier is None and p2.enchant == 3
+
+    p3 = parse_item_search_query("броня T7")
+    assert p3.words == ("броня",) and p3.tier == 7 and p3.enchant is None
+
+    p4 = parse_item_search_query("T6_ARMOR_PLATE_HELL@3")
+    assert p4.words == ("T6_ARMOR_PLATE_HELL@3",) and p4.tier is None and p4.enchant is None
+
+    p5 = parse_item_search_query("t4@1 сумка")
+    assert p5.words == ("сумка",) and p5.tier == 4 and p5.enchant == 1

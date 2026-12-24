@@ -13,7 +13,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BotCommand
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -48,6 +50,11 @@ from app.workers.tg.sender import ThrottledTelegramSender
 
 logger = logging.getLogger("tg_notifier")
 _MAX_PG_INT64 = 9_223_372_036_854_775_807
+_UNREACHABLE_COOLDOWN_SECONDS = 900.0
+
+
+def _is_chat_not_found_error(exc: Exception) -> bool:
+    return isinstance(exc, TelegramBadRequest) and "chat not found" in str(exc).lower()
 
 
 @dataclass(slots=True)
@@ -75,6 +82,25 @@ class TgNotifierService:
         self._pending_events: dict[uuid.UUID, tuple[datetime, bytes]] = {}
         self._debounce_tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._inflight_tasks: set[asyncio.Task[None]] = set()
+        self._unreachable_until: dict[int, float] = {}
+
+    def _is_chat_unreachable(self, chat_id: int) -> bool:
+        until = self._unreachable_until.get(chat_id)
+        if until is None:
+            return False
+        if asyncio.get_running_loop().time() >= until:
+            self._unreachable_until.pop(chat_id, None)
+            return False
+        return True
+
+    def _mark_chat_unreachable(self, chat_id: int, exc: Exception) -> None:
+        self._unreachable_until[chat_id] = asyncio.get_running_loop().time() + _UNREACHABLE_COOLDOWN_SECONDS
+        logger.warning(
+            "Chat %s is unreachable (%s); suppressing outbound sends for %.0fs.",
+            chat_id,
+            exc,
+            _UNREACHABLE_COOLDOWN_SECONDS,
+        )
 
     @asynccontextmanager
     async def _acquire_order_lock(self, tracked_order_id: uuid.UUID) -> AsyncIterator[None]:
@@ -165,7 +191,12 @@ class TgNotifierService:
                 catalog = CatalogRepository(session)
                 tracking = TrackingRepository(session)
                 order_row = await tracking.get_by_id(event.tracked_order_id)
-                if order_row is None or order_row.status != "outbid" or order_row.my_price != event.my_price:
+                if (
+                    order_row is None
+                    or order_row.status != "outbid"
+                    or order_row.my_price != event.my_price
+                    or event.outbid_count < order_row.outbid_count
+                ):
                     return 0
                 item = await catalog.get_item_by_unique_name(event.item_id)
                 loc = await catalog.get_location_by_id(event.location_id)
@@ -219,6 +250,8 @@ class TgNotifierService:
             sent_in_loop: list[tuple[int, int]] = []
 
             for chat_id in self._allowed_chat_ids:
+                if self._is_chat_unreachable(chat_id):
+                    continue
                 existing_msg_id = msg_by_chat.get(chat_id)
                 is_paused = chat_id in paused_chats
                 if is_paused and existing_msg_id is None:
@@ -242,7 +275,13 @@ class TgNotifierService:
                             text=text,
                             reply_markup=keyboard,
                         )
-                except Exception:
+                except TelegramForbiddenError as exc:
+                    self._mark_chat_unreachable(chat_id, exc)
+                    continue
+                except Exception as exc:
+                    if _is_chat_not_found_error(exc):
+                        self._mark_chat_unreachable(chat_id, exc)
+                        continue
                     logger.exception("Failed delivering outbid alert to chat_id=%s.", chat_id)
                     continue
 
@@ -408,7 +447,9 @@ class TgNotifierService:
             paused_chats = await tracking.list_paused_chat_ids()
             alerts_by_order = await tracking.list_alerts_for_orders([o.id for o in outbid_orders])
 
-        target_chats = [cid for cid in self._allowed_chat_ids if cid not in paused_chats]
+        target_chats = [
+            cid for cid in self._allowed_chat_ids if cid not in paused_chats and not self._is_chat_unreachable(cid)
+        ]
         if not target_chats:
             return closed_count, sent_count
 
@@ -429,7 +470,9 @@ class TgNotifierService:
                     still_missing = [
                         cid
                         for cid in self._allowed_chat_ids
-                        if cid not in current_paused and cid not in current_chat_ids
+                        if cid not in current_paused
+                        and cid not in current_chat_ids
+                        and not self._is_chat_unreachable(cid)
                     ]
                     if not still_missing:
                         continue
@@ -452,6 +495,11 @@ class TgNotifierService:
                         limit=5,
                         freshness_minutes=settings.COMPETITOR_FRESHNESS_MINUTES,
                     )
+                    stored_comps = (
+                        (await tracking.list_competitors_for_tracked_ids([order_row.id])).get(order_row.id, [])
+                        if (total_count == 0 or not top_rows)
+                        else []
+                    )
 
                     item_label = resolve_item_label(
                         order_row.item_id,
@@ -467,6 +515,7 @@ class TgNotifierService:
                     my_price = order_row.my_price
                     outbid_count = max(order_row.outbid_count, 1)
                     last_notified_price = order_row.last_notified_price
+                    last_notified_at = order_row.last_notified_at
 
                 competitors: list[FormattedCompetitor] = []
                 best_comp_price: int | None = None
@@ -487,29 +536,61 @@ class TgNotifierService:
                         )
                     best_comp_price = int(top_rows[0].unit_price)
                     source = "my_client" if top_rows[0].source == "my_client" else "aodp_nats"
-                elif last_notified_price is not None and (
-                    (auction_type == "request" and last_notified_price > my_price)
-                    or (auction_type == "offer" and last_notified_price < my_price)
-                ):
-                    diff = (
-                        (last_notified_price - my_price)
-                        if auction_type == "request"
-                        else (my_price - last_notified_price)
-                    )
-                    competitors = [
-                        FormattedCompetitor(
-                            unit_price=last_notified_price,
-                            amount=1,
-                            diff=max(diff, 1),
-                            quality=quality,
-                            updated_at=None,
+                elif stored_comps:
+                    beating = [
+                        c
+                        for c in stored_comps
+                        if c.competitor_order_id not in own_ids
+                        and (
+                            (auction_type == "request" and c.unit_price > my_price)
+                            or (auction_type == "offer" and c.unit_price < my_price)
                         )
                     ]
-                    best_comp_price = last_notified_price
-                    total_count = 1
-                    total_amount = 1
-                else:
-                    continue
+                    if beating:
+                        beating.sort(key=lambda c: c.unit_price, reverse=(auction_type == "request"))
+                        for comp_row in beating[:5]:
+                            row_diff = (
+                                (comp_row.unit_price - my_price)
+                                if auction_type == "request"
+                                else (my_price - comp_row.unit_price)
+                            )
+                            competitors.append(
+                                FormattedCompetitor(
+                                    unit_price=comp_row.unit_price,
+                                    amount=comp_row.amount,
+                                    diff=max(row_diff, 1),
+                                    quality=quality,
+                                    updated_at=comp_row.last_seen_at,
+                                )
+                            )
+                        best_comp_price = int(beating[0].unit_price)
+                        total_count = len(beating)
+                        total_amount = sum(int(c.amount) for c in beating)
+
+                if best_comp_price is None:
+                    if last_notified_price is not None and (
+                        (auction_type == "request" and last_notified_price > my_price)
+                        or (auction_type == "offer" and last_notified_price < my_price)
+                    ):
+                        diff = (
+                            (last_notified_price - my_price)
+                            if auction_type == "request"
+                            else (my_price - last_notified_price)
+                        )
+                        competitors = [
+                            FormattedCompetitor(
+                                unit_price=last_notified_price,
+                                amount=1,
+                                diff=max(diff, 1),
+                                quality=quality,
+                                updated_at=last_notified_at,
+                            )
+                        ]
+                        best_comp_price = last_notified_price
+                        total_count = 1
+                        total_amount = 1
+                    else:
+                        continue
 
                 suggested_reprice = (
                     min(best_comp_price + 1, _MAX_PG_INT64)
@@ -547,7 +628,13 @@ class TgNotifierService:
                             text=text,
                             reply_markup=keyboard,
                         )
-                    except Exception:
+                    except TelegramForbiddenError as exc:
+                        self._mark_chat_unreachable(chat_id, exc)
+                        continue
+                    except Exception as exc:
+                        if _is_chat_not_found_error(exc):
+                            self._mark_chat_unreachable(chat_id, exc)
+                            continue
                         logger.exception("Reconcile failed sending missing alert to chat_id=%s.", chat_id)
                         continue
                     try:
@@ -609,14 +696,10 @@ async def _run_main() -> None:
         with suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
 
-    notifier_ref: list[TgNotifierService] = []
+    reconcile_trigger = asyncio.Event()
 
     async def _on_reconnect() -> None:
-        if notifier_ref:
-            try:
-                await notifier_ref[0].reconcile_alerts()
-            except Exception:
-                logger.exception("Error reconciling Telegram alerts after NATS reconnect.")
+        reconcile_trigger.set()
 
     session_factory = get_session_factory()
     event_bus = NatsEventBus(settings.LOCAL_NATS_URL, on_reconnect=_on_reconnect)
@@ -628,7 +711,6 @@ async def _run_main() -> None:
         allowed_chat_ids=allowed_chat_ids,
         debounce_seconds=0.35,
     )
-    notifier_ref.append(notifier)
     dp = build_dispatcher(
         session_factory=session_factory,
         event_bus=event_bus,
@@ -652,10 +734,27 @@ async def _run_main() -> None:
 
     async def _reconcile_loop() -> None:
         while not stop_event.is_set():
-            with suppress(TimeoutError):
-                await asyncio.wait_for(stop_event.wait(), timeout=60.0)
-            if stop_event.is_set():
-                break
+            trigger_wait = asyncio.create_task(reconcile_trigger.wait())
+            stop_wait = asyncio.create_task(stop_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {trigger_wait, stop_wait},
+                    timeout=60.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if stop_event.is_set():
+                    break
+                if trigger_wait in done:
+                    reconcile_trigger.clear()
+            except asyncio.CancelledError:
+                for task in (trigger_wait, stop_wait):
+                    task.cancel()
+                await asyncio.gather(trigger_wait, stop_wait, return_exceptions=True)
+                raise
             try:
                 await notifier.reconcile_alerts()
             except Exception:
@@ -669,6 +768,23 @@ async def _run_main() -> None:
         await event_bus.connect()
         await event_bus.subscribe(SUBJECT_ALERT_OUTBID, _on_outbid)
         await event_bus.subscribe(SUBJECT_TRACKED_RESOLVED, _on_resolved)
+
+        try:
+            await bot.set_my_commands(
+                [
+                    BotCommand(command="orders", description="Управление ордерами"),
+                    BotCommand(command="ignored", description="Чёрный список предметов"),
+                    BotCommand(command="book", description="Быстрый стакан по городам"),
+                    BotCommand(command="watch", description="Вручную добавить ордер"),
+                    BotCommand(command="status", description="Статус NATS, БД и клиентов"),
+                    BotCommand(command="pause", description="Тихий режим (только твой чат)"),
+                    BotCommand(command="resume", description="Включить уведомления обратно"),
+                    BotCommand(command="cancel", description="Отменить текущий ввод"),
+                    BotCommand(command="help", description="Справка по командам"),
+                ]
+            )
+        except Exception:
+            logger.warning("Failed to register Telegram bot command menu; continuing startup.")
 
         try:
             await notifier.reconcile_alerts()

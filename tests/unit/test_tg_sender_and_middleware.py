@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import DeleteMessage, EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, Chat, InaccessibleMessage, Message
 
@@ -74,3 +74,9 @@ async def test_sender_retries_on_429_network_and_handles_bad_requests() -> None:
     bot.edit_message_text.return_value = True
     await sender.delete_or_close(chat_id=101, message_id=42, fallback_text="✅ Закрыто")
     assert bot.edit_message_text.await_count >= 3
+
+    # TelegramForbiddenError and "chat not found" on delete_or_close return cleanly without raising.
+    bot.delete_message.side_effect = TelegramForbiddenError(method=del_method, message="Forbidden: bot was blocked")
+    await sender.delete_or_close(chat_id=101, message_id=42, fallback_text="✅ Закрыто")
+    bot.delete_message.side_effect = TelegramBadRequest(method=del_method, message="Bad Request: chat not found")
+    await sender.delete_or_close(chat_id=101, message_id=42, fallback_text="✅ Закрыто")

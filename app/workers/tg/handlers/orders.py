@@ -25,6 +25,7 @@ from app.core.tg_formatting import (
     ROYAL_CITIES,
     FormattedTrackedOrder,
     format_ignored_list,
+    format_item_button_label,
     format_order_button_label,
     format_order_detail,
     format_orders_page,
@@ -41,7 +42,7 @@ from app.schemas.tracking import IgnoredItemCreate, TrackedOrderCreate, TrackedO
 from app.services.market_service import MarketService
 from app.services.order_watcher_service import TrackedOrderService
 from app.workers.tg.callbacks import IgnoredCB, OrderItemCB, OrdersNavCB, WatchCB
-from app.workers.tg.fsm import clear_input_state
+from app.workers.tg.fsm import clear_input_state, parse_silver_input
 from app.workers.tg.keyboards import (
     build_ignored_keyboard,
     build_order_detail_keyboard,
@@ -54,8 +55,16 @@ from app.workers.tg.keyboards import (
 )
 
 PAGE_SIZE = 8
-_MAX_PG_INT64 = 9_223_372_036_854_775_807
+_MAX_IGNORED_PICKERS = 10
 _STATUS_SORT_ORDER: dict[str, int] = {"outbid": 0, "active": 1, "paused": 2, "ignored": 3}
+
+
+def _unpack_orders_back(raw: object) -> tuple[str, str, int]:
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        view, loc, page = raw
+        if isinstance(view, str) and isinstance(loc, str) and isinstance(page, int):
+            return view, loc, page
+    return "menu", "", 0
 
 
 async def _safe_edit(
@@ -120,7 +129,10 @@ def build_orders_router(
         )
         return text, build_orders_menu_keyboard(outbid_count=outbid_count, extra_locations=extra_locations)
 
-    async def _render_ignored_view(state: FSMContext) -> tuple[str, InlineKeyboardMarkup | None]:
+    async def _render_ignored_view(
+        *,
+        page: int = 0,
+    ) -> tuple[str, InlineKeyboardMarkup | None, list[tuple[str, str]]]:
         async with session_factory() as session:
             repo = TrackingRepository(session)
             rows = await repo.list_ignored_items()
@@ -130,10 +142,15 @@ def build_orders_router(
             locs_map = await catalog.get_locations_by_ids(loc_ids) if loc_ids else {}
 
         candidates = [(r.item_id, r.location_id) for r in rows]
-        await state.update_data(ignored_candidates=candidates)
+        total_pages = max(1, math.ceil(len(rows) / PAGE_SIZE))
+        safe_page = min(max(0, page), total_pages - 1)
+        start = safe_page * PAGE_SIZE
+        page_rows = rows[start : start + PAGE_SIZE]
+
         formatted: list[tuple[str, str, str]] = []
         buttons: list[tuple[int, str]] = []
-        for idx, r in enumerate(rows):
+        for offset, r in enumerate(page_rows):
+            idx = start + offset
             it = items_map.get(r.item_id)
             item_label = resolve_item_label(r.item_id, it.name_ru if it else None, it.name_en if it else None)
             loc_name = (
@@ -143,10 +160,35 @@ def build_orders_router(
             )
             formatted.append((item_label, loc_name, r.item_id))
             short_loc = loc_name if loc_name else "Все"
-            buttons.append((idx, f"{item_label} ({short_loc})"))
+            suffix = f" ({short_loc})"
+            btn_name = format_item_button_label(
+                r.item_id,
+                it.name_ru if it else None,
+                it.name_en if it else None,
+                max_len=max(10, 38 - len(suffix)),
+            )
+            buttons.append((idx, f"{btn_name}{suffix}"))
         text = format_ignored_list(formatted)
-        kb = build_ignored_keyboard(buttons) if buttons else None
-        return text, kb
+        if total_pages > 1:
+            text += f"\n\n<i>Стр. {safe_page + 1} / {total_pages}</i>"
+        kb = build_ignored_keyboard(buttons, page=safe_page, total_pages=total_pages) if buttons else None
+        return text, kb, candidates
+
+    async def _store_ignored_candidates(
+        state: FSMContext,
+        candidates: list[tuple[str, str]],
+        message_id: int | None,
+    ) -> None:
+        data = await state.get_data()
+        by_msg: dict[str, list[tuple[str, str]]] = {
+            str(k): [tuple(p) for p in v] for k, v in dict(data.get("ignored_candidates_by_msg", {})).items()
+        }
+        if isinstance(message_id, int):
+            by_msg[str(message_id)] = candidates
+            while len(by_msg) > _MAX_IGNORED_PICKERS:
+                oldest_key = next(iter(by_msg))
+                by_msg.pop(oldest_key, None)
+        await state.update_data(ignored_candidates=candidates, ignored_candidates_by_msg=by_msg)
 
     async def _to_formatted(session: AsyncSession, rows: list[Any]) -> list[FormattedTrackedOrder]:
         catalog = CatalogRepository(session)
@@ -173,6 +215,26 @@ def build_orders_router(
             )
         return result
 
+    @router.message(Command("cancel"))
+    @router.message(F.text.casefold() == "отмена")
+    async def cmd_cancel(message: Message, state: FSMContext) -> None:
+        current_state = await state.get_state()
+        data = await state.get_data()
+        had_active = current_state is not None or any(
+            k in data
+            for k in (
+                "tracked_id",
+                "original_price",
+                "watch_candidates",
+                "item_id",
+                "location_id",
+                "auction_type",
+                "quality",
+            )
+        )
+        await clear_input_state(state)
+        await message.answer("Отменено." if had_active else "Нет активного ввода.")
+
     @router.message(Command("orders"))
     async def cmd_orders(message: Message, state: FSMContext) -> None:
         await clear_input_state(state)
@@ -182,13 +244,29 @@ def build_orders_router(
     @router.message(Command("ignored"))
     async def cmd_ignored(message: Message, state: FSMContext) -> None:
         await clear_input_state(state)
-        text, kb = await _render_ignored_view(state)
-        await message.answer(text, parse_mode="HTML", reply_markup=kb)
+        text, kb, candidates = await _render_ignored_view(page=0)
+        sent = await message.answer(text, parse_mode="HTML", reply_markup=kb)
+        await _store_ignored_candidates(state, candidates, getattr(sent, "message_id", None))
+
+    @router.callback_query(IgnoredCB.filter(F.action == "pg"))
+    async def on_ignored_page(callback: CallbackQuery, callback_data: IgnoredCB, state: FSMContext) -> None:
+        text, kb, candidates = await _render_ignored_view(page=callback_data.page)
+        await _safe_edit(callback, text, reply_markup=kb)
+        msg_id = callback.message.message_id if callback.message is not None else None
+        await _store_ignored_candidates(state, candidates, msg_id)
+        await callback.answer()
 
     @router.callback_query(IgnoredCB.filter(F.action == "rm"))
     async def on_ignored_remove(callback: CallbackQuery, callback_data: IgnoredCB, state: FSMContext) -> None:
         data = await state.get_data()
-        candidates: list[tuple[str, str]] = [tuple(pair) for pair in data.get("ignored_candidates", [])]
+        by_msg = dict(data.get("ignored_candidates_by_msg", {}))
+        raw_candidates = None
+        msg_id = callback.message.message_id if callback.message is not None else None
+        if msg_id is not None:
+            raw_candidates = by_msg.get(str(msg_id))
+        if raw_candidates is None and not by_msg:
+            raw_candidates = data.get("ignored_candidates", [])
+        candidates: list[tuple[str, str]] = [tuple(pair) for pair in (raw_candidates or [])]
         if not (0 <= callback_data.idx < len(candidates)):
             await callback.answer("Список устарел, повтори /ignored", show_alert=True)
             return
@@ -202,21 +280,24 @@ def build_orders_router(
                 return
             await session.commit()
         await service.notify_changed("ignored_item_removed")
-        text, kb = await _render_ignored_view(state)
+        text, kb, new_candidates = await _render_ignored_view(page=callback_data.page)
         await _safe_edit(callback, text, reply_markup=kb)
+        await _store_ignored_candidates(state, new_candidates, msg_id)
         if reactivated > 0:
             await callback.answer(f"✅ Убрано из ЧС (возвращено ордеров: {reactivated})")
         else:
             await callback.answer("✅ Убрано из чёрного списка")
 
     @router.callback_query(OrdersNavCB.filter(F.view == "menu"))
-    async def on_menu(callback: CallbackQuery) -> None:
+    async def on_menu(callback: CallbackQuery, state: FSMContext) -> None:
+        await clear_input_state(state)
         text, kb = await _render_menu_data()
         await _safe_edit(callback, text, reply_markup=kb)
         await callback.answer()
 
     @router.callback_query(OrdersNavCB.filter(F.view.in_(("outbid", "city"))))
-    async def on_list(callback: CallbackQuery, callback_data: OrdersNavCB) -> None:
+    async def on_list(callback: CallbackQuery, callback_data: OrdersNavCB, state: FSMContext) -> None:
+        await clear_input_state(state)
         async with session_factory() as session:
             repo = TrackingRepository(session)
             if callback_data.view == "outbid":
@@ -238,6 +319,7 @@ def build_orders_router(
             page_rows = rows[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
             formatted = await _to_formatted(session, page_rows)
 
+        await state.update_data(orders_back=(callback_data.view, callback_data.loc, page))
         text = format_orders_page(
             title=title,
             orders=formatted,
@@ -253,6 +335,7 @@ def build_orders_router(
                     auction_type=r.auction_type,
                     item_label=f.item_label,
                     my_price=r.my_price,
+                    item_id=r.item_id,
                 ),
             )
             for r, f in zip(page_rows, formatted, strict=True)
@@ -268,7 +351,7 @@ def build_orders_router(
         await callback.answer()
 
     @router.callback_query(OrderItemCB.filter(F.action == "view"))
-    async def on_order_view(callback: CallbackQuery, callback_data: OrderItemCB) -> None:
+    async def on_order_view(callback: CallbackQuery, callback_data: OrderItemCB, state: FSMContext) -> None:
         try:
             tracked_id = uuid.UUID(hex=callback_data.tid)
         except ValueError:
@@ -280,15 +363,23 @@ def build_orders_router(
                 await callback.answer("Ордер не найден", show_alert=True)
                 return
             formatted = (await _to_formatted(session, [row]))[0]
+        back_view, back_loc, back_page = _unpack_orders_back((await state.get_data()).get("orders_back"))
         await _safe_edit(
             callback,
             format_order_detail(formatted),
-            reply_markup=build_order_detail_keyboard(tracked_id=row.id, status=row.status),
+            reply_markup=build_order_detail_keyboard(
+                tracked_id=row.id,
+                status=row.status,
+                back_view=back_view,
+                back_loc=back_loc,
+                back_page=back_page,
+            ),
         )
         await callback.answer()
 
-    @router.callback_query(OrderItemCB.filter(F.action.in_(("ig", "unig", "igi", "dn"))))
-    async def on_order_action(callback: CallbackQuery, callback_data: OrderItemCB) -> None:
+    @router.callback_query(OrderItemCB.filter(F.action.in_(("ig", "unig", "igi", "igc", "dn"))))
+    async def on_order_action(callback: CallbackQuery, callback_data: OrderItemCB, state: FSMContext) -> None:
+        await clear_input_state(state)
         try:
             tracked_id = uuid.UUID(hex=callback_data.tid)
         except ValueError:
@@ -332,13 +423,20 @@ def build_orders_router(
                         show_alert = True
                     else:
                         answer_msg = "▶️ Возвращён в отслежку"
+                elif callback_data.action == "igc":
+                    _, cascade_resolved = await service.add_ignored_item(
+                        IgnoredItemCreate(item_id=row.item_id, location_id=row.location_id)
+                    )
+                    resolved_events.extend(cascade_resolved)
+                    updated = await service.get_order(tracked_id)
+                    answer_msg = f"🚫 Предмет в ЧС для этого города (скрыто: {len(cascade_resolved)})"
                 elif callback_data.action == "igi":
                     _, cascade_resolved = await service.add_ignored_item(
                         IgnoredItemCreate(item_id=row.item_id, location_id="")
                     )
                     resolved_events.extend(cascade_resolved)
                     updated = await service.get_order(tracked_id)
-                    answer_msg = "🚫 Предмет добавлен в чёрный список"
+                    answer_msg = f"🚫 Предмет добавлен в ЧС везде (скрыто: {len(cascade_resolved)})"
                 else:
                     if row.status == "done":
                         await callback.answer("Ордер уже завершён", show_alert=True)
@@ -359,10 +457,17 @@ def build_orders_router(
             await service.notify_resolved(resolved_events)
         await service.notify_changed(f"tg_{callback_data.action}")
         if formatted is not None:
+            back_view, back_loc, back_page = _unpack_orders_back((await state.get_data()).get("orders_back"))
             await _safe_edit(
                 callback,
                 format_order_detail(formatted),
-                reply_markup=build_order_detail_keyboard(tracked_id=updated.id, status=updated.status),
+                reply_markup=build_order_detail_keyboard(
+                    tracked_id=updated.id,
+                    status=updated.status,
+                    back_view=back_view,
+                    back_loc=back_loc,
+                    back_page=back_page,
+                ),
             )
         await callback.answer(answer_msg, show_alert=show_alert)
 
@@ -370,25 +475,41 @@ def build_orders_router(
 
     @router.message(Command("watch"))
     async def cmd_watch(message: Message, state: FSMContext) -> None:
+        await clear_input_state(state)
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
             await message.answer(
-                "Использование: <code>/watch T5_RELIC</code> или <code>/watch руна</code>", parse_mode="HTML"
+                "Использование: <code>/watch T5_RELIC</code> или <code>/watch куртка 6.3</code>", parse_mode="HTML"
             )
             return
         query = parts[1].strip()
         async with session_factory() as session:
-            items = await CatalogRepository(session).search_items(query, limit=8)
+            items = await CatalogRepository(session).search_items(query, limit=9)
         if not items:
             await message.answer("Ничего не нашёл в справочнике предметов.")
             return
-        await clear_input_state(state)
-        await state.update_data(watch_candidates=[it.unique_name for it in items])
+        if len(items) == 1:
+            single = items[0]
+            await state.update_data(item_id=single.unique_name)
+            await message.answer(
+                f"Предмет: <code>{html.escape(single.unique_name)}</code>\nВыбери город:",
+                parse_mode="HTML",
+                reply_markup=build_watch_cities_keyboard(),
+            )
+            return
+        truncated = len(items) > 8
+        display_items = items[:8]
+        await state.update_data(watch_candidates=[it.unique_name for it in display_items])
         btn_items = [
-            (str(idx), resolve_item_label(it.unique_name, it.name_ru, it.name_en)) for idx, it in enumerate(items)
+            (str(idx), format_item_button_label(it.unique_name, it.name_ru, it.name_en))
+            for idx, it in enumerate(display_items)
         ]
+        prompt = "Выбери предмет:"
+        if truncated:
+            prompt += "\n<i>Показаны первые 8 — уточни запрос (напр. 6.2)</i>"
         await message.answer(
-            "Выбери предмет:",
+            prompt,
+            parse_mode="HTML",
             reply_markup=build_watch_items_keyboard(btn_items),
         )
 
@@ -415,6 +536,10 @@ def build_orders_router(
 
     @router.callback_query(WatchCB.filter(F.step == "loc"))
     async def on_watch_loc(callback: CallbackQuery, callback_data: WatchCB, state: FSMContext) -> None:
+        data = await state.get_data()
+        if not data.get("item_id"):
+            await callback.answer("Сессия /watch устарела, повтори /watch", show_alert=True)
+            return
         norm_loc = normalize_location_id(callback_data.val)
         if norm_loc is None:
             await callback.answer("Некорректный город", show_alert=True)
@@ -429,6 +554,10 @@ def build_orders_router(
 
     @router.callback_query(WatchCB.filter(F.step == "side"))
     async def on_watch_side(callback: CallbackQuery, callback_data: WatchCB, state: FSMContext) -> None:
+        data = await state.get_data()
+        if not data.get("item_id") or not data.get("location_id"):
+            await callback.answer("Сессия /watch устарела, повтори /watch", show_alert=True)
+            return
         if callback_data.val not in ("request", "offer"):
             await callback.answer("Некорректный тип ордера", show_alert=True)
             return
@@ -443,6 +572,13 @@ def build_orders_router(
 
     @router.callback_query(WatchCB.filter(F.step == "qual"))
     async def on_watch_qual(callback: CallbackQuery, callback_data: WatchCB, state: FSMContext) -> None:
+        data = await state.get_data()
+        item_id = str(data.get("item_id", ""))
+        loc_id = str(data.get("location_id", ""))
+        auction_type = str(data.get("auction_type", ""))
+        if not item_id or not loc_id or auction_type not in ("request", "offer"):
+            await callback.answer("Сессия /watch устарела, повтори /watch", show_alert=True)
+            return
         try:
             quality = int(callback_data.val)
         except ValueError:
@@ -452,24 +588,22 @@ def build_orders_router(
             await callback.answer("Качество должно быть 1..5", show_alert=True)
             return
         await state.update_data(quality=quality)
-        data = await state.get_data()
-        item_id = str(data.get("item_id", ""))
-        loc_id = str(data.get("location_id", ""))
         hint = ""
-        if item_id and loc_id:
-            async with session_factory() as session:
-                book = await MarketService(MarketRepository(session)).get_orderbook(
-                    item_id=item_id,
-                    location_id=loc_id,
-                    quality=quality,
-                    limit=5,
-                )
-            buy_s = format_silver(book.best_buy) if book.best_buy is not None else "—"
-            sell_s = format_silver(book.best_sell) if book.best_sell is not None else "—"
-            hint = f"\nСейчас в БД: Buy <code>{buy_s}</code> / Sell <code>{sell_s}</code>"
+        async with session_factory() as session:
+            book = await MarketService(MarketRepository(session)).get_orderbook(
+                item_id=item_id,
+                location_id=loc_id,
+                quality=quality,
+                limit=5,
+            )
+        buy_s = format_silver(book.best_buy) if book.best_buy is not None else "—"
+        sell_s = format_silver(book.best_sell) if book.best_sell is not None else "—"
+        hint = f"\nСейчас в БД: Buy <code>{buy_s}</code> / Sell <code>{sell_s}</code>"
         q_name = QUALITY_NAMES.get(quality, str(quality))
+        side_s = "BUY" if auction_type == "request" else "SELL"
         sent_ok = await _safe_edit(
             callback,
+            f"<b>{html.escape(resolve_city_name(loc_id))} · {side_s}</b> <code>{html.escape(item_id)}</code>\n"
             f"Введи свою цену (качество <b>{html.escape(q_name)}</b>, целое число, /cancel для отмены):{hint}",
         )
         if not sent_ok:
@@ -478,21 +612,11 @@ def build_orders_router(
         await state.set_state(WatchState.waiting_price)
         await callback.answer()
 
-    @router.message(WatchState.waiting_price, F.text.casefold().in_(("/cancel", "отмена")))
-    async def on_watch_cancel(message: Message, state: FSMContext) -> None:
-        await clear_input_state(state)
-        await message.answer("Отменено.")
-
     @router.message(WatchState.waiting_price, ~F.text.startswith("/"))
     async def on_watch_price(message: Message, state: FSMContext) -> None:
-        raw = (message.text or "").replace(" ", "").replace("_", "").strip()
-        try:
-            my_price = int(raw)
-        except ValueError:
-            await message.answer("Введи целое число > 0 или /cancel.")
-            return
-        if my_price <= 0 or my_price > _MAX_PG_INT64:
-            await message.answer("Цена должна быть от 1 до 9 223 372 036 854 775 807.")
+        my_price = parse_silver_input(message.text or "")
+        if my_price is None:
+            await message.answer("Введи целое число от 1 до 9 223 372 036 854 775 807 или /cancel.")
             return
 
         data = await state.get_data()

@@ -6,7 +6,13 @@ import asyncio
 import logging
 from typing import Protocol
 
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.types import InlineKeyboardMarkup, Message
 
 logger = logging.getLogger(__name__)
@@ -183,9 +189,14 @@ class ThrottledTelegramSender:
                 delay = self._backoff(attempt)
                 logger.warning("Transient Telegram error on delete_message (%s); retrying in %.2fs.", exc, delay)
                 await asyncio.sleep(delay)
+            except TelegramForbiddenError as exc:
+                logger.warning("Chat %s is unreachable on delete_message (%s); treating card as closed.", chat_id, exc)
+                return
             except TelegramBadRequest as exc:
                 err_text = str(exc).lower()
-                if "message to delete not found" in err_text:
+                if "message to delete not found" in err_text or "chat not found" in err_text:
+                    if "chat not found" in err_text:
+                        logger.warning("Chat %s not found on delete_message; treating card as closed.", chat_id)
                     return
                 logger.info(
                     "Falling back to edit after delete_message failed (chat=%s msg=%s): %s",

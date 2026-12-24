@@ -194,6 +194,10 @@ class TrackingRepository:
         if should_clear_competitors:
             await self.clear_competitors(row.id)
 
+        if row.status == "done" and row.my_order_id is not None:
+            await self._session.execute(delete(MarketOrder).where(MarketOrder.order_id == row.my_order_id))
+            await self._session.flush()
+
         resolved = (
             price_changed
             or (payload.status in ("ignored", "done") and old_status != payload.status)
@@ -261,8 +265,9 @@ class TrackingRepository:
         expected_my_price: int | None = None,
         auction_type: AuctionType = "request",
         best_price: int | None = None,
+        extra_competitors: Sequence[tuple[int, int, int]] = (),
     ) -> int | None:
-        """Record competing order and increment ``outbid_count`` only if order is still eligible.
+        """Record competing order(s) and increment ``outbid_count`` only if order is still eligible.
 
         Updates ``tracked_orders`` BEFORE inserting into FK-constrained ``tracked_order_competitors``
         so concurrent deletions, reprices (when ``expected_my_price`` is given), or transitions to
@@ -300,14 +305,21 @@ class TrackingRepository:
         if new_count is None:
             return None
 
-        comp_stmt = pg_insert(TrackedOrderCompetitor).values(
-            tracked_order_id=tracked_id,
-            competitor_order_id=competitor_order_id,
-            unit_price=competitor_price,
-            amount=competitor_amount,
-            first_seen_at=notified_at,
-            last_seen_at=notified_at,
-        )
+        comp_by_id: dict[int, tuple[int, int]] = {competitor_order_id: (competitor_price, competitor_amount)}
+        for cid, cprice, camount in extra_competitors:
+            comp_by_id[cid] = (cprice, camount)
+        comp_rows = [
+            {
+                "tracked_order_id": tracked_id,
+                "competitor_order_id": cid,
+                "unit_price": cprice,
+                "amount": camount,
+                "first_seen_at": notified_at,
+                "last_seen_at": notified_at,
+            }
+            for cid, (cprice, camount) in sorted(comp_by_id.items())
+        ]
+        comp_stmt = pg_insert(TrackedOrderCompetitor).values(comp_rows)
         comp_stmt = comp_stmt.on_conflict_do_update(
             index_elements=[
                 TrackedOrderCompetitor.tracked_order_id,
@@ -485,11 +497,70 @@ class TrackingRepository:
                     delete(TrackedOrderCompetitor).where(TrackedOrderCompetitor.tracked_order_id.in_(chunk))
                 )
 
+            affected_tracked_ids: set[uuid.UUID] = set()
             for start in range(0, len(incoming_ids), _CHUNK_SIZE):
                 id_chunk = incoming_ids[start : start + _CHUNK_SIZE]
-                await self._session.execute(
-                    delete(TrackedOrderCompetitor).where(TrackedOrderCompetitor.competitor_order_id.in_(id_chunk))
+                purged = (
+                    (
+                        await self._session.execute(
+                            delete(TrackedOrderCompetitor)
+                            .where(TrackedOrderCompetitor.competitor_order_id.in_(id_chunk))
+                            .returning(TrackedOrderCompetitor.tracked_order_id)
+                        )
+                    )
+                    .scalars()
+                    .all()
                 )
+                affected_tracked_ids.update(purged)
+
+            if affected_tracked_ids:
+                affected_list = list(affected_tracked_ids)
+                still_outbid_ids: set[uuid.UUID] = set()
+                for start in range(0, len(affected_list), _CHUNK_SIZE):
+                    chunk = affected_list[start : start + _CHUNK_SIZE]
+                    remaining_ids = (
+                        (
+                            await self._session.execute(
+                                select(TrackedOrderCompetitor.tracked_order_id)
+                                .where(TrackedOrderCompetitor.tracked_order_id.in_(chunk))
+                                .distinct()
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    still_outbid_ids.update(remaining_ids)
+
+                cleared_ids = [tid for tid in affected_list if tid not in still_outbid_ids]
+                for start in range(0, len(cleared_ids), _CHUNK_SIZE):
+                    chunk = cleared_ids[start : start + _CHUNK_SIZE]
+                    reset_ids = (
+                        (
+                            await self._session.execute(
+                                update(TrackedOrder)
+                                .where(TrackedOrder.id.in_(chunk), TrackedOrder.status == "outbid")
+                                .values(
+                                    status="active",
+                                    outbid_count=0,
+                                    last_notified_price=None,
+                                    last_notified_at=None,
+                                    updated_at=now,
+                                )
+                                .returning(TrackedOrder.id)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    for tid in reset_ids:
+                        resolved_events.append(
+                            TrackedResolvedEvent(
+                                tracked_order_id=tid,
+                                reason="closed",
+                                new_price=None,
+                                resolved_at=now,
+                            )
+                        )
 
             for start in range(0, len(to_insert), _CHUNK_SIZE):
                 insert_chunk = to_insert[start : start + _CHUNK_SIZE]

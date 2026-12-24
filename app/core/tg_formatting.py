@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 
+from app.core.catalog_parser import parse_item_metadata
+
 MAX_TG_MESSAGE_LEN = 4000
 
 ROYAL_CITIES: tuple[tuple[str, str], ...] = (
@@ -110,6 +112,34 @@ def resolve_item_label(item_id: str, name_ru: str | None = None, name_en: str | 
     if name_en and name_en.strip():
         return f"{name_en.strip()} ({item_id})"
     return item_id
+
+
+def format_item_tag(item_id: str) -> str:
+    """Return compact tier/enchant prefix such as ``T6.3``, ``T5``, or ``@2``."""
+    tier, enchant, _ = parse_item_metadata(item_id)
+    if tier is not None and enchant > 0:
+        return f"T{tier}.{enchant}"
+    if tier is not None:
+        return f"T{tier}"
+    if enchant > 0:
+        return f"@{enchant}"
+    return ""
+
+
+def format_item_button_label(
+    item_id: str,
+    name_ru: str | None = None,
+    name_en: str | None = None,
+    *,
+    max_len: int = 40,
+) -> str:
+    """Format a compact button label keeping tier/enchant visible at the front."""
+    display = (name_ru or "").strip() or (name_en or "").strip() or item_id
+    tag = format_item_tag(item_id)
+    label = f"{tag} {display}" if tag and display != item_id else display
+    if len(label) > max_len:
+        return label[: max(1, max_len - 1)].rstrip() + "…"
+    return label
 
 
 _ALLOWED_HTML_TAGS = frozenset({"b", "i", "code", "u", "s", "a", "pre"})
@@ -293,11 +323,12 @@ def format_orders_page(
             last_city = order.location_name
         side = "BUY" if order.auction_type == "request" else "SELL"
         char_part = f" [{html.escape(order.character_name)}]" if order.character_name else ""
+        q_part = f" [Q{order.quality}]" if order.quality > 1 else ""
         comp_part = ""
         if order.status == "outbid" and order.last_notified_price is not None:
             comp_part = f" → <code>{format_silver(order.last_notified_price)}</code> (×{max(order.outbid_count, 1)})"
         lines.append(
-            f"{_status_icon(order.status)} <b>{side}</b> {html.escape(order.item_label)}{char_part}\n"
+            f"{_status_icon(order.status)} <b>{side}</b> {html.escape(order.item_label)}{q_part}{char_part}\n"
             f"   Цена: <code>{format_silver(order.my_price)}</code>{comp_part}"
         )
 
@@ -333,9 +364,10 @@ def format_order_button_label(
     auction_type: str,
     item_label: str,
     my_price: int,
+    item_id: str | None = None,
     max_len: int = 40,
 ) -> str:
-    """Build a compact button label keeping status icon, side, and full price visible."""
+    """Build a compact button label keeping status icon, side, tier/enchant, and full price visible."""
     icon = _status_icon(status)
     side = "BUY" if auction_type == "request" else "SELL"
     prefix = f"{icon} {side} "
@@ -344,6 +376,13 @@ def format_order_button_label(
     if name_budget <= 1:
         return f"{prefix}{suffix.lstrip()}"[:max_len]
     short_name = item_label
+    if item_id:
+        id_suffix = f" ({item_id})"
+        if short_name.endswith(id_suffix):
+            short_name = short_name[: -len(id_suffix)].strip()
+        tag = format_item_tag(item_id)
+        if tag and not short_name.startswith(tag) and short_name != item_id:
+            short_name = f"{tag} {short_name}"
     if len(short_name) > name_budget:
         short_name = short_name[: name_budget - 1].rstrip() + "…"
     return f"{prefix}{short_name}{suffix}"

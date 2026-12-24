@@ -7,7 +7,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.catalog_parser import CatalogItemRecord, CatalogLocationRecord
+from app.core.catalog_parser import CatalogItemRecord, CatalogLocationRecord, parse_item_search_query
 from app.db.models.catalog import Item, Location
 
 logger = logging.getLogger(__name__)
@@ -179,21 +179,28 @@ class CatalogRepository:
         return {row.location_id: row for row in rows}
 
     async def search_items(self, query: str, *, limit: int = 10) -> list[Item]:
-        """Case-insensitive substring search across ``unique_name``, ``name_ru``, and ``name_en``."""
-        needle = query.strip()
-        if not needle:
+        """Word-wise case-insensitive search supporting tier/enchant tokens like ``6.2`` or ``@3``."""
+        parsed = parse_item_search_query(query)
+        if not parsed.words and parsed.tier is None and parsed.enchant is None:
             return []
-        escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        pattern = f"%{escaped}%"
-        stmt = (
-            select(Item)
-            .where(
+        filters = []
+        if parsed.tier is not None:
+            filters.append(Item.tier == parsed.tier)
+        if parsed.enchant is not None:
+            filters.append(Item.enchant == parsed.enchant)
+        for word in parsed.words:
+            escaped = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pattern = f"%{escaped}%"
+            filters.append(
                 or_(
                     Item.unique_name.ilike(pattern, escape="\\"),
                     Item.name_ru.ilike(pattern, escape="\\"),
                     Item.name_en.ilike(pattern, escape="\\"),
                 )
             )
+        stmt = (
+            select(Item)
+            .where(*filters)
             .order_by(Item.tier.asc().nulls_last(), Item.enchant.asc().nulls_last(), Item.unique_name.asc())
             .limit(limit)
         )

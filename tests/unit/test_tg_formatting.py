@@ -8,6 +8,8 @@ from app.core.tg_formatting import (
     FormattedHeartbeat,
     FormattedTrackedOrder,
     clamp_message,
+    format_item_button_label,
+    format_item_tag,
     format_order_button_label,
     format_order_detail,
     format_orderbook_card,
@@ -254,4 +256,45 @@ def test_order_button_label_age_and_detail_keyboard_by_status() -> None:
     ]
     assert "✏️ Изменить цену" in act_btns
     assert "❌ Не отслеживать" in act_btns
+    assert "🚫 Игнорить в городе" in act_btns
+    assert "🚫 Игнорить везде" in act_btns
     assert "▶️ Вернуть в отслежку" not in act_btns
+
+    # Back button preserves city/page context.
+    kb_back = build_order_detail_keyboard(
+        tracked_id=tid, status="active", back_view="city", back_loc="3008", back_page=2
+    )
+    back_cb = kb_back.inline_keyboard[-1][0].callback_data or ""
+    assert "city:3008:2" in back_cb
+
+    # Tier/enchant prefix appears at front of button labels & quality tag in orders page.
+    assert format_item_tag("T6_ARMOR_PLATE_HELL@3") == "T6.3"
+    assert format_item_tag("T5_RELIC") == "T5"
+    assert format_item_tag("UNIQUE_ITEM") == ""
+    ench_btn = format_item_button_label("T6_ARMOR_PLATE_HELL@3", "Демоническая броня мастера")
+    assert ench_btn.startswith("T6.3 ") and len(ench_btn) <= 40
+
+    ord_btn = format_order_button_label(
+        status="outbid",
+        auction_type="request",
+        item_label="Демоническая броня мастера (T6_ARMOR_PLATE_HELL@3)",
+        my_price=738769,
+        item_id="T6_ARMOR_PLATE_HELL@3",
+        max_len=40,
+    )
+    assert ord_btn.startswith("🔴 BUY T6.3 ") and ord_btn.endswith("(738 769)") and len(ord_btn) <= 40
+
+    q_sample = FormattedTrackedOrder(
+        item_id="T6_RUNE",
+        item_label="Руна (T6_RUNE)",
+        location_name="Martlock",
+        auction_type="offer",
+        quality=4,
+        my_price=5000,
+        my_amount=1,
+        character_name=None,
+        status="active",
+        outbid_count=0,
+        last_notified_price=None,
+    )
+    assert "[Q4]" in format_orders_page(title="Martlock", orders=[q_sample], page=0, total_pages=1)

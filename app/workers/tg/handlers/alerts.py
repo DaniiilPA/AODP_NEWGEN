@@ -24,7 +24,7 @@ from app.repositories.tracking_repo import TrackingRepository
 from app.schemas.tracking import TrackedOrderUpdate
 from app.services.order_watcher_service import TrackedOrderService
 from app.workers.tg.callbacks import AlertActionCB
-from app.workers.tg.fsm import clear_input_state
+from app.workers.tg.fsm import clear_input_state, parse_silver_input
 
 logger = logging.getLogger(__name__)
 _MAX_PG_INT64 = 9_223_372_036_854_775_807
@@ -163,28 +163,23 @@ def build_alerts_router(
             await callback.answer("Не удалось открыть ввод цены. Используй /orders.", show_alert=True)
             return
         await state.set_state(RepriceState.waiting_price)
-        await state.update_data(tracked_id=callback_data.tid)
+        await state.update_data(tracked_id=callback_data.tid, original_price=current_price)
         await callback.answer()
 
-    @router.message(RepriceState.waiting_price, F.text.casefold().in_(("/cancel", "отмена")))
-    async def on_reprice_cancel(message: Message, state: FSMContext) -> None:
-        await clear_input_state(state)
-        await message.answer("Отменено.")
-
-    @router.message(RepriceState.waiting_price, ~F.text.startswith("/"))
+    @router.message(
+        RepriceState.waiting_price,
+        ~F.text.startswith("/"),
+        F.text.casefold() != "отмена",
+    )
     async def on_reprice_custom_input(message: Message, state: FSMContext) -> None:
-        raw = (message.text or "").replace(" ", "").replace("_", "").strip()
-        try:
-            new_price = int(raw)
-        except ValueError:
-            await message.answer("Введи положительное целое число или /cancel.")
-            return
-        if new_price <= 0 or new_price > _MAX_PG_INT64:
-            await message.answer("Цена должна быть от 1 до 9 223 372 036 854 775 807. Попробуй снова или /cancel.")
+        new_price = parse_silver_input(message.text or "")
+        if new_price is None:
+            await message.answer("Введи положительное целое число (до 9 223 372 036 854 775 807) или /cancel.")
             return
 
         data: dict[str, Any] = await state.get_data()
         tid_hex = str(data.get("tracked_id", ""))
+        original_price = data.get("original_price")
         await clear_input_state(state)
         try:
             tracked_id = uuid.UUID(hex=tid_hex)
@@ -198,6 +193,14 @@ def build_alerts_router(
             row = await repo.get_by_id_for_update(tracked_id)
             if row is None or row.status in ("done", "ignored"):
                 await message.answer("Ордер уже закрыт или игнорируется тиммейтом.")
+                return
+            if isinstance(original_price, int) and row.my_price != original_price:
+                await message.answer(
+                    f"⚠️ Тиммейт уже изменил цену с <code>{format_silver(original_price)}</code> на "
+                    f"<code>{format_silver(row.my_price)}</code>.\n"
+                    "Нажми «Своя цена» ещё раз, если всё равно хочешь поменять.",
+                    parse_mode="HTML",
+                )
                 return
             if new_price == row.my_price:
                 await message.answer("Цена совпадает с текущей — ордер не изменён.")
@@ -234,7 +237,8 @@ def build_alerts_router(
             await message.answer(f"✅ Обновил цену на <code>{format_silver(new_price)}</code>.", parse_mode="HTML")
 
     @router.callback_query(AlertActionCB.filter(F.action == "ig"))
-    async def on_ignore_order(callback: CallbackQuery, callback_data: AlertActionCB) -> None:
+    async def on_ignore_order(callback: CallbackQuery, callback_data: AlertActionCB, state: FSMContext) -> None:
+        await clear_input_state(state)
         try:
             tracked_id = uuid.UUID(hex=callback_data.tid)
         except ValueError:
@@ -259,7 +263,8 @@ def build_alerts_router(
         await callback.answer("🚫 Выкинут из отслежки")
 
     @router.callback_query(AlertActionCB.filter(F.action == "dn"))
-    async def on_done_order(callback: CallbackQuery, callback_data: AlertActionCB) -> None:
+    async def on_done_order(callback: CallbackQuery, callback_data: AlertActionCB, state: FSMContext) -> None:
+        await clear_input_state(state)
         try:
             tracked_id = uuid.UUID(hex=callback_data.tid)
         except ValueError:

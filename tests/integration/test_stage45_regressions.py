@@ -285,8 +285,13 @@ async def test_repeat_outbids_top5_summary_team_exclusion_and_resolved_event(
     alerts_dup, _ = await watcher.handle_order_upserted(evt1, repo=tracking_repo, market_repo=market_repo, now=now)
     assert alerts_dup == []
 
-    # Second distinct competitor 902 at the SAME price (2451) -> outbid_count=2!
-    evt2 = evt1.model_copy(update={"order_id": 902, "amount": 30})
+    # Repeat of 902 (already recorded from evt1 top-5 snapshot) -> suppressed.
+    evt_seen = evt1.model_copy(update={"order_id": 902, "amount": 30})
+    alerts_seen, _ = await watcher.handle_order_upserted(evt_seen, repo=tracking_repo, market_repo=market_repo, now=now)
+    assert alerts_seen == []
+
+    # Second genuinely unseen competitor 999 at the SAME price (2451) -> outbid_count=2!
+    evt2 = evt1.model_copy(update={"order_id": 999, "amount": 30})
     alerts2, pend2 = await watcher.handle_order_upserted(evt2, repo=tracking_repo, market_repo=market_repo, now=now)
     assert len(alerts2) == 1
     assert alerts2[0].outbid_count == 2

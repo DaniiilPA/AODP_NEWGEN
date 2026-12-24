@@ -104,6 +104,11 @@ class MarketRepository:
                     (stmt.excluded.source == "my_client")
                     | (MarketOrder.source != "my_client")
                     | (MarketOrder.updated_at < priority_cutoff)
+                    | (stmt.excluded.expires_at > MarketOrder.expires_at)
+                    | (
+                        (stmt.excluded.expires_at == MarketOrder.expires_at)
+                        & (stmt.excluded.amount < MarketOrder.amount)
+                    )
                 ),
             ).returning(MarketOrder.order_id)
             returned = (await self._session.execute(upsert_stmt)).scalars().all()
@@ -193,6 +198,74 @@ class MarketRepository:
             await self._session.execute(stmt)
         await self._session.flush()
         return len(deduped)
+
+    async def prune_vanished_orders(
+        self,
+        *,
+        item_id: str,
+        location_id: str,
+        auction_type: str,
+        keep_order_ids: Sequence[int],
+        observed_qualities: Sequence[int],
+        observed_prices: Sequence[int] = (),
+        stale_before: datetime,
+        now: datetime | None = None,
+    ) -> int:
+        """Delete ghost market orders absent from a fresh single-scope ``my_client`` scan.
+
+        Guards against paginated (page 2+) and exact-quality-filter scans wiping live orders.
+        """
+        if not keep_order_ids or not observed_qualities:
+            return 0
+        qualities = sorted(set(observed_qualities))
+        if observed_prices:
+            best_price = max(observed_prices) if auction_type == "request" else min(observed_prices)
+            worst_price = min(observed_prices) if auction_type == "request" else max(observed_prices)
+            recent_cutoff = (now or stale_before + timedelta(seconds=15)) - timedelta(minutes=5)
+            better_cmp = (
+                MarketOrder.unit_price > best_price
+                if auction_type == "request"
+                else MarketOrder.unit_price < best_price
+            )
+            better_recent = int(
+                (
+                    await self._session.execute(
+                        select(func.count())
+                        .select_from(MarketOrder)
+                        .where(
+                            MarketOrder.item_id == item_id,
+                            MarketOrder.location_id == location_id,
+                            MarketOrder.auction_type == auction_type,
+                            MarketOrder.quality.in_(qualities),
+                            MarketOrder.source == "my_client",
+                            MarketOrder.updated_at >= recent_cutoff,
+                            better_cmp,
+                        )
+                    )
+                ).scalar_one()
+            )
+            if better_recent >= 10:
+                return 0
+        else:
+            worst_price = None
+
+        filters = [
+            MarketOrder.item_id == item_id,
+            MarketOrder.location_id == location_id,
+            MarketOrder.auction_type == auction_type,
+            MarketOrder.quality.in_(qualities),
+            MarketOrder.order_id.notin_(keep_order_ids),
+            MarketOrder.updated_at < stale_before,
+        ]
+        if len(keep_order_ids) >= 50 and worst_price is not None:
+            filters.append(
+                MarketOrder.unit_price >= worst_price
+                if auction_type == "request"
+                else MarketOrder.unit_price <= worst_price
+            )
+        result = await self._session.execute(delete(MarketOrder).where(*filters))
+        await self._session.flush()
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
     async def cleanup_stale_orders(
         self,

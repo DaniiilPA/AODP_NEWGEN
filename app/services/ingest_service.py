@@ -96,6 +96,20 @@ class IngestService:
             my_client_priority_minutes=priority_minutes,
             now=ts,
         )
+        if source == "my_client" and normalized and len(raw_orders) == len(normalized):
+            scopes = {(o.item_id, o.location_id, o.auction_type) for o in normalized}
+            if len(scopes) == 1:
+                scope_item, scope_loc, scope_type = next(iter(scopes))
+                await self._market_repo.prune_vanished_orders(
+                    item_id=scope_item,
+                    location_id=scope_loc,
+                    auction_type=scope_type,
+                    keep_order_ids=[o.order_id for o in normalized],
+                    observed_qualities=[o.quality for o in normalized],
+                    observed_prices=[o.unit_price for o in normalized],
+                    stale_before=ts - timedelta(seconds=15),
+                    now=ts,
+                )
         stats = IngestStats(
             received=len(raw_orders),
             accepted=len(persisted),

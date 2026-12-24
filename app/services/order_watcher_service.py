@@ -500,6 +500,7 @@ class OrderWatcherService:
                     best_diff = top_summaries[0].diff
                     db_best_price = best_competitor_price
 
+            extra_competitors = [(s.order_id, s.unit_price, s.amount) for s in top_summaries]
             new_outbid_count = await repo.mark_outbid_notified(
                 tracked_id=tracked.id,
                 competitor_order_id=competitor.order_id,
@@ -509,6 +510,7 @@ class OrderWatcherService:
                 expected_my_price=tracked.my_price,
                 auction_type=tracked.auction_type,
                 best_price=db_best_price,
+                extra_competitors=extra_competitors,
             )
             if new_outbid_count is None:
                 # Order was concurrently deleted, repriced, or transitioned out of active/outbid; evict from cache.
@@ -518,6 +520,8 @@ class OrderWatcherService:
             cache_dirty = True
             seen_map = dict(tracked.seen_competitors)
             seen_map[competitor.order_id] = competitor.unit_price
+            for summary in top_summaries:
+                seen_map[summary.order_id] = summary.unit_price
             new_seen = tuple(sorted(seen_map.items()))
             next_last_price = (
                 db_best_price
@@ -681,6 +685,7 @@ class OrderWatcherService:
                 best_competitor_order_id = top_summaries[0].order_id
                 best_diff = top_summaries[0].diff
 
+                extra_competitors = [(s.order_id, s.unit_price, s.amount) for s in top_summaries]
                 new_outbid_count = await repo.mark_outbid_notified(
                     tracked_id=tracked.id,
                     competitor_order_id=top.order_id,
@@ -690,6 +695,7 @@ class OrderWatcherService:
                     expected_my_price=tracked.my_price,
                     auction_type=tracked.auction_type,
                     best_price=best_competitor_price,
+                    extra_competitors=extra_competitors,
                 )
                 if new_outbid_count is None:
                     cache_dirty = True
@@ -698,6 +704,8 @@ class OrderWatcherService:
                 cache_dirty = True
                 seen_map = dict(tracked.seen_competitors)
                 seen_map[top.order_id] = top.unit_price
+                for summary in top_summaries:
+                    seen_map[summary.order_id] = summary.unit_price
                 updated_candidates.append(
                     TrackedOrderSnapshot(
                         id=tracked.id,
