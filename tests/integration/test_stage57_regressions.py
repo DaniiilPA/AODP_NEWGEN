@@ -743,3 +743,159 @@ async def test_cross_quality_competitor_and_empty_prune_guards(
     sell_after = await db_session.get(TrackedOrder, sell_q2.id)
     assert buy_after is not None and buy_after.status == "outbid"
     assert sell_after is not None and sell_after.status == "outbid"
+
+
+async def test_orders_menu_shows_all_active_orders_and_all_view_pagination(
+    db_session: AsyncSession, fake_event_bus: FakeEventBus
+) -> None:
+    from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
+    from aiogram.types import CallbackQuery, Chat, Message, Update, User
+
+    from app.schemas.tracking import TrackedOrderUpdate
+    from app.workers.tg.callbacks import OrdersNavCB
+    from app.workers.tg_notifier import build_dispatcher
+
+    class _OrdersStubBot:
+        id = 42
+
+        def __init__(self) -> None:
+            self._next_id = 300
+            self.sent: list[tuple[int, str, Any]] = []
+            self.edited: list[tuple[int, str, Any]] = []
+
+        async def usernames(self) -> tuple[str, ...]:
+            return ("MyBot",)
+
+        async def __call__(self, method: Any, request_timeout: int | None = None) -> Any:
+            if isinstance(method, SendMessage):
+                self._next_id += 1
+                self.sent.append((int(method.chat_id), method.text, method.reply_markup))
+                return Message(
+                    message_id=self._next_id,
+                    date=datetime.now(UTC),
+                    chat=Chat(id=int(method.chat_id), type="private"),
+                    text=method.text,
+                )
+            if isinstance(method, EditMessageText):
+                self.edited.append((int(method.chat_id or 0), method.text, method.reply_markup))
+                return True
+            if isinstance(method, AnswerCallbackQuery):
+                return True
+            raise AssertionError(f"Unexpected method: {type(method)!r}")
+
+    now = datetime(2026, 12, 24, 20, 0, tzinfo=UTC)
+    tracking = TrackingRepository(db_session)
+    o_martlock_outbid = await tracking.create(
+        TrackedOrderCreate(
+            item_id="T6_RUNE",
+            location_id="3008",
+            quality=1,
+            auction_type="request",
+            my_price=111,
+            my_amount=10,
+            character_name="rapiraprime",
+        ),
+        location_id="3008",
+    )
+    await tracking.mark_outbid_notified(
+        tracked_id=o_martlock_outbid.id,
+        competitor_order_id=99001,
+        competitor_price=120,
+        competitor_amount=2,
+        notified_at=now,
+        auction_type="request",
+    )
+    await tracking.create(
+        TrackedOrderCreate(
+            item_id="T6_SOUL",
+            location_id="3008",
+            quality=1,
+            auction_type="request",
+            my_price=700,
+            my_amount=5,
+            character_name="rapiraprime",
+        ),
+        location_id="3008",
+    )
+    await tracking.create(
+        TrackedOrderCreate(
+            item_id="T6_RELIC",
+            location_id="4002",
+            quality=1,
+            auction_type="offer",
+            my_price=2600,
+            my_amount=3,
+            character_name="foodcourt",
+        ),
+        location_id="4002",
+    )
+    done_row = await tracking.create(
+        TrackedOrderCreate(
+            item_id="T4_RUNE",
+            location_id="1002",
+            quality=1,
+            auction_type="request",
+            my_price=4,
+            my_amount=1,
+        ),
+        location_id="1002",
+    )
+    await tracking.update_order(done_row, TrackedOrderUpdate(status="done"), now=now)
+    ig_row = await tracking.create(
+        TrackedOrderCreate(
+            item_id="T4_SOUL",
+            location_id="1002",
+            quality=1,
+            auction_type="request",
+            my_price=50,
+            my_amount=1,
+        ),
+        location_id="1002",
+    )
+    await tracking.update_order(ig_row, TrackedOrderUpdate(status="ignored"), now=now)
+
+    bot = _OrdersStubBot()
+    dp = build_dispatcher(
+        session_factory=_session_factory(db_session),
+        event_bus=fake_event_bus,
+        allowed_chat_ids=[111],
+    )
+    user = User(id=111, is_bot=False, first_name="Tester")
+    chat = Chat(id=111, type="private")
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        Update(update_id=1, message=Message(message_id=1, date=now, chat=chat, from_user=user, text="/orders")),
+    )
+    assert len(bot.sent) == 1
+    menu_text, menu_kb = bot.sent[0][1], bot.sent[0][2]
+    assert "Active: 2 · 🔴 Outbid: 1 · 🚫 Ignored: 1" in menu_text
+    assert "📍 Martlock" in menu_text
+    assert "📍 Fort Sterling" in menu_text
+    assert "T6_RUNE" in menu_text and "120" in menu_text
+    assert "T6_SOUL" in menu_text
+    assert "T6_RELIC" in menu_text
+    assert "T4_RUNE" not in menu_text
+    assert "T4_SOUL" not in menu_text
+
+    btn_texts = [b.text for row in menu_kb.inline_keyboard for b in row]
+    assert "🔴 Перебитые (1)" in btn_texts
+    assert "📋 Все активные (3)" in btn_texts
+    assert "Martlock (2)" in btn_texts
+    assert "Fort Sterling (1)" in btn_texts
+
+    cb_msg = Message(message_id=301, date=now, chat=chat, text="menu")
+    cb = CallbackQuery(
+        id="cb-all",
+        from_user=user,
+        chat_instance="ci",
+        data=OrdersNavCB(view="all", loc="", page=0).pack(),
+        message=cb_msg,
+    )
+    await dp.feed_update(bot, Update(update_id=2, callback_query=cb))  # type: ignore[arg-type]
+    assert len(bot.edited) == 1
+    all_text, all_kb = bot.edited[0][1], bot.edited[0][2]
+    assert "📋 Все активные ордера (3)" in all_text
+    assert "📍 Fort Sterling" in all_text and "📍 Martlock" in all_text
+    assert "T4_RUNE" not in all_text and "T4_SOUL" not in all_text
+    # 3 order picker buttons + 1 navigation row ("🏠 Города").
+    assert len(all_kb.inline_keyboard) == 4

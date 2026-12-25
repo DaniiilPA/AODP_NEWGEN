@@ -13,6 +13,7 @@ from app.core.tg_formatting import (
     format_order_button_label,
     format_order_detail,
     format_orderbook_card,
+    format_orders_menu,
     format_orders_page,
     format_outbid_card,
     format_resolved_fallback,
@@ -22,7 +23,7 @@ from app.core.tg_formatting import (
     resolve_item_label,
 )
 from app.workers.tg.callbacks import AlertActionCB, OrderItemCB, OrdersNavCB
-from app.workers.tg.keyboards import build_order_detail_keyboard, build_outbid_keyboard
+from app.workers.tg.keyboards import build_order_detail_keyboard, build_orders_menu_keyboard, build_outbid_keyboard
 
 
 def test_format_silver_and_resolvers() -> None:
@@ -299,3 +300,69 @@ def test_order_button_label_age_and_detail_keyboard_by_status() -> None:
         last_notified_price=None,
     )
     assert "[Q4]" in format_orders_page(title="Martlock", orders=[q_sample], page=0, total_pages=1)
+
+
+def test_format_orders_menu_and_keyboard_counts() -> None:
+    empty_menu = format_orders_menu(
+        active_count=0,
+        outbid_count=0,
+        ignored_count=1,
+        active_orders=[],
+    )
+    assert "Active: 0 · 🔴 Outbid: 0 · 🚫 Ignored: 1" in empty_menu
+    assert "Активных ордеров нет." in empty_menu
+
+    orders = [
+        FormattedTrackedOrder(
+            item_id="T6_ARMOR_PLATE_HELL@3",
+            item_label="Демоническая броня (T6_ARMOR_PLATE_HELL@3)",
+            location_name="Martlock",
+            auction_type="request",
+            quality=3,
+            my_price=120000,
+            my_amount=2,
+            character_name="Trader<1>",
+            status="outbid",
+            outbid_count=2,
+            last_notified_price=120010,
+        ),
+        FormattedTrackedOrder(
+            item_id="T6_RUNE",
+            item_label="Руна (T6_RUNE)",
+            location_name="Fort Sterling",
+            auction_type="offer",
+            quality=1,
+            my_price=150,
+            my_amount=50,
+            character_name="Main",
+            status="active",
+            outbid_count=0,
+            last_notified_price=None,
+        ),
+    ]
+    menu = format_orders_menu(
+        active_count=1,
+        outbid_count=1,
+        ignored_count=0,
+        active_orders=orders,
+        total_active_orders=5,
+    )
+    assert "📍 Martlock" in menu
+    assert "🔴 <b>BUY</b> T6.3 Демоническая броня [Q3] [Trader&lt;1&gt;] — <code>120 000</code>" in menu
+    assert "→ <code>120 010</code> (×2)" in menu
+    assert "📍 Fort Sterling" in menu
+    assert "🟢 <b>SELL</b> T6 Руна [Main] — <code>150</code>" in menu
+    assert "…и ещё 3" in menu
+
+    kb = build_orders_menu_keyboard(
+        outbid_count=1,
+        active_total_count=5,
+        city_counts={"3008": 3, "4002": 2},
+    )
+    btn_texts = [b.text for row in kb.inline_keyboard for b in row]
+    assert "🔴 Перебитые (1)" in btn_texts
+    assert "📋 Все активные (5)" in btn_texts
+    assert "Martlock (3)" in btn_texts
+    assert "Fort Sterling (2)" in btn_texts
+    assert "Lymhurst" in btn_texts
+    assert kb.inline_keyboard[0][1].callback_data == OrdersNavCB(view="all", loc="", page=0).pack()

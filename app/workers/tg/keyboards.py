@@ -49,20 +49,36 @@ def build_outbid_keyboard(
 def build_orders_menu_keyboard(
     *,
     outbid_count: int,
+    active_total_count: int | None = None,
+    city_counts: dict[str, int] | None = None,
     extra_locations: Sequence[tuple[str, str]] = (),
 ) -> InlineKeyboardMarkup:
-    """Build top-level ``/orders`` menu with Outbid button, 5 Royal Cities, and active extra locations."""
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=f"🔴 Перебитые ({outbid_count})",
-                callback_data=OrdersNavCB(view="outbid", loc="", page=0).pack(),
-            )
-        ]
+    """Build top-level ``/orders`` menu with Outbid/All buttons, 5 Royal Cities, and extra locations."""
+    top_row = [
+        InlineKeyboardButton(
+            text=f"🔴 Перебитые ({outbid_count})",
+            callback_data=OrdersNavCB(view="outbid", loc="", page=0).pack(),
+        )
     ]
+    if active_total_count is not None:
+        top_row.append(
+            InlineKeyboardButton(
+                text=f"📋 Все активные ({active_total_count})",
+                callback_data=OrdersNavCB(view="all", loc="", page=0).pack(),
+            )
+        )
+    rows: list[list[InlineKeyboardButton]] = [top_row]
+
+    def _city_label(loc_id: str, name: str) -> str:
+        if city_counts is not None:
+            cnt = city_counts.get(loc_id, 0)
+            if cnt > 0:
+                return f"{name} ({cnt})"
+        return name
+
     city_buttons = [
         InlineKeyboardButton(
-            text=name,
+            text=_city_label(loc_id, name),
             callback_data=OrdersNavCB(view="city", loc=loc_id, page=0).pack(),
         )
         for loc_id, name in ROYAL_CITIES
@@ -74,7 +90,7 @@ def build_orders_menu_keyboard(
             continue
         city_buttons.append(
             InlineKeyboardButton(
-                text=name,
+                text=_city_label(loc_id, name),
                 callback_data=cb_data,
             )
         )

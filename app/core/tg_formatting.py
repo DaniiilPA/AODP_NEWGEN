@@ -360,6 +360,60 @@ def format_order_detail(order: FormattedTrackedOrder) -> str:
     return clamp_message("\n".join(lines))
 
 
+def _compact_item_name(item_label: str, item_id: str | None = None) -> str:
+    """Strip redundant trailing ``(ITEM_ID)`` and prepend tier/enchant tag when absent."""
+    short_name = item_label
+    if item_id:
+        id_suffix = f" ({item_id})"
+        if short_name.endswith(id_suffix):
+            short_name = short_name[: -len(id_suffix)].strip()
+        tag = format_item_tag(item_id)
+        if tag and not short_name.startswith(tag) and short_name != item_id:
+            short_name = f"{tag} {short_name}"
+    return short_name
+
+
+def format_orders_menu(
+    *,
+    active_count: int,
+    outbid_count: int,
+    ignored_count: int,
+    active_orders: Sequence[FormattedTrackedOrder],
+    total_active_orders: int | None = None,
+) -> str:
+    """Render ``/orders`` menu header together with a compact city-grouped active orders overview."""
+    lines = [
+        "<b>📦 Управление ордерами</b>",
+        f"🟢 Active: {active_count} · 🔴 Outbid: {outbid_count} · 🚫 Ignored: {ignored_count}",
+    ]
+    if not active_orders:
+        lines.append("\nАктивных ордеров нет.")
+    else:
+        last_city: str | None = None
+        for order in active_orders:
+            if order.location_name != last_city:
+                lines.append(f"\n<b>📍 {html.escape(order.location_name)}</b>")
+                last_city = order.location_name
+            side = "BUY" if order.auction_type == "request" else "SELL"
+            compact_name = _compact_item_name(order.item_label, order.item_id)
+            q_part = f" [Q{order.quality}]" if order.quality > 1 else ""
+            char_part = f" [{html.escape(order.character_name)}]" if order.character_name else ""
+            comp_part = ""
+            if order.status == "outbid" and order.last_notified_price is not None:
+                comp_part = (
+                    f" → <code>{format_silver(order.last_notified_price)}</code> (×{max(order.outbid_count, 1)})"
+                )
+            lines.append(
+                f"{_status_icon(order.status)} <b>{side}</b> {html.escape(compact_name)}{q_part}{char_part} "
+                f"— <code>{format_silver(order.my_price)}</code>{comp_part}"
+            )
+        total = total_active_orders if total_active_orders is not None else len(active_orders)
+        if total > len(active_orders):
+            lines.append(f"\n<i>…и ещё {total - len(active_orders)} (нажми «Все активные» или выбери город)</i>")
+    lines.append("\nВыбери город или список для управления:")
+    return clamp_message("\n".join(lines))
+
+
 def format_order_button_label(
     *,
     status: str,
@@ -377,14 +431,7 @@ def format_order_button_label(
     name_budget = max_len - len(prefix) - len(suffix)
     if name_budget <= 1:
         return f"{prefix}{suffix.lstrip()}"[:max_len]
-    short_name = item_label
-    if item_id:
-        id_suffix = f" ({item_id})"
-        if short_name.endswith(id_suffix):
-            short_name = short_name[: -len(id_suffix)].strip()
-        tag = format_item_tag(item_id)
-        if tag and not short_name.startswith(tag) and short_name != item_id:
-            short_name = f"{tag} {short_name}"
+    short_name = _compact_item_name(item_label, item_id)
     if len(short_name) > name_budget:
         short_name = short_name[: name_budget - 1].rstrip() + "…"
     return f"{prefix}{short_name}{suffix}"

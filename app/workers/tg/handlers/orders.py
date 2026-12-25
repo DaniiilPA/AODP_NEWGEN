@@ -28,6 +28,7 @@ from app.core.tg_formatting import (
     format_item_button_label,
     format_order_button_label,
     format_order_detail,
+    format_orders_menu,
     format_orders_page,
     format_silver,
     resolve_city_name,
@@ -55,6 +56,7 @@ from app.workers.tg.keyboards import (
 )
 
 PAGE_SIZE = 8
+_MENU_PREVIEW_LIMIT = 20
 _MAX_IGNORED_PICKERS = 10
 _STATUS_SORT_ORDER: dict[str, int] = {"outbid": 0, "active": 1, "paused": 2, "ignored": 3}
 
@@ -115,19 +117,43 @@ def build_orders_router(
             repo = TrackingRepository(session)
             counts = await repo.count_by_status()
             active_locs = await repo.list_active_location_ids()
+            active_rows = await repo.list_active_for_cache()
             extra_ids = [loc_id for loc_id in active_locs if loc_id not in royal_ids]
-            locs_map = await CatalogRepository(session).get_locations_by_ids(extra_ids) if extra_ids else {}
-        extra_locations = [
-            (loc_id, resolve_city_name(loc_id, locs_map[loc_id].name if loc_id in locs_map else None))
-            for loc_id in extra_ids
-        ]
+            all_loc_ids = list({*active_locs, *(r.location_id for r in active_rows)})
+            locs_map = await CatalogRepository(session).get_locations_by_ids(all_loc_ids) if all_loc_ids else {}
+            city_name_by_id = {
+                loc_id: resolve_city_name(loc_id, locs_map[loc_id].name if loc_id in locs_map else None)
+                for loc_id in all_loc_ids
+            }
+            city_counts: dict[str, int] = {}
+            for r in active_rows:
+                city_counts[r.location_id] = city_counts.get(r.location_id, 0) + 1
+            active_rows.sort(
+                key=lambda r: (
+                    city_name_by_id.get(r.location_id, r.location_id),
+                    _STATUS_SORT_ORDER.get(r.status, 9),
+                    r.item_id,
+                    r.auction_type,
+                    r.id,
+                )
+            )
+            preview_rows = active_rows[:_MENU_PREVIEW_LIMIT]
+            formatted_preview = await _to_formatted(session, preview_rows) if preview_rows else []
+        extra_locations = [(loc_id, city_name_by_id[loc_id]) for loc_id in extra_ids]
         outbid_count = counts.get("outbid", 0)
-        text = (
-            "<b>📦 Управление ордерами</b>\n"
-            f"🟢 Active: {counts.get('active', 0)} · 🔴 Outbid: {outbid_count} · 🚫 Ignored: {counts.get('ignored', 0)}\n\n"
-            "Выбери перебитые или город:"
+        text = format_orders_menu(
+            active_count=counts.get("active", 0),
+            outbid_count=outbid_count,
+            ignored_count=counts.get("ignored", 0),
+            active_orders=formatted_preview,
+            total_active_orders=len(active_rows),
         )
-        return text, build_orders_menu_keyboard(outbid_count=outbid_count, extra_locations=extra_locations)
+        return text, build_orders_menu_keyboard(
+            outbid_count=outbid_count,
+            active_total_count=len(active_rows),
+            city_counts=city_counts,
+            extra_locations=extra_locations,
+        )
 
     async def _render_ignored_view(
         *,
@@ -295,7 +321,7 @@ def build_orders_router(
         await _safe_edit(callback, text, reply_markup=kb)
         await callback.answer()
 
-    @router.callback_query(OrdersNavCB.filter(F.view.in_(("outbid", "city"))))
+    @router.callback_query(OrdersNavCB.filter(F.view.in_(("outbid", "all", "city"))))
     async def on_list(callback: CallbackQuery, callback_data: OrdersNavCB, state: FSMContext) -> None:
         await clear_input_state(state)
         async with session_factory() as session:
@@ -304,6 +330,23 @@ def build_orders_router(
                 rows = await repo.list_orders(status="outbid")
                 rows.sort(key=lambda r: (r.location_id, r.item_id))
                 title = f"🔴 Перебитые ордера ({len(rows)})"
+                group_by_city = True
+            elif callback_data.view == "all":
+                rows = await repo.list_active_for_cache()
+                loc_ids = list({r.location_id for r in rows})
+                locs_map = await CatalogRepository(session).get_locations_by_ids(loc_ids) if loc_ids else {}
+                rows.sort(
+                    key=lambda r: (
+                        resolve_city_name(
+                            r.location_id, locs_map[r.location_id].name if r.location_id in locs_map else None
+                        ),
+                        _STATUS_SORT_ORDER.get(r.status, 9),
+                        r.item_id,
+                        r.auction_type,
+                        r.id,
+                    )
+                )
+                title = f"📋 Все активные ордера ({len(rows)})"
                 group_by_city = True
             else:
                 all_city = await repo.list_orders(location_id=callback_data.loc)

@@ -257,6 +257,8 @@
   - Интеграционные регрессии `tests/integration/test_stage57_regressions.py` на `albion_db_test` (6 сценариев: E2E buy + удаление карточек в 2 чатах, `pruned_count == 0`, частичное исчезновение 1 из 2 конкурентов, page-2 / opposite-side / other-quality guards, симметричный sell, а также cross-quality Q2 buy/sell + пустые входы `prune_vanished_orders`).
   - Юнит-тест `format_resolved_fallback(reason="competitor_gone")` в `tests/unit/test_tg_formatting.py`.
   - Quality Gate: `ruff check`, `ruff format --check`, `mypy app` (56 файлов, 0 ошибок), `pytest tests/unit -q` (`100 passed`), `pytest --cov=app` (**`155 passed`, 79% покрытие**), `Stage 5.7 Code Reviewer` (**`VERDICT: APPROVE`**).
+- [x] **Обзор всех активных ордеров в `/orders` (`tg_formatting.py`, `callbacks.py`, `keyboards.py`, `orders.py`):**
+  - Вывод всех `active`/`outbid` ордеров с группировкой по городам прямо в `/orders` (превью до 20 + «…и ещё K», `[Q]`, `[персонаж]`, цена конкурента и `×N`, общий хелпер `_compact_item_name`), кнопка `[📋 Все активные (N)]` (`OrdersNavCB(view="all")`) с пагинацией и счётчики ордеров прямо на кнопках городов; юнит- и интеграционные тесты (`157 passed`, **79%** покрытие), `Orders Overview Code Reviewer` (**`VERDICT: APPROVE`**).
 
 ---
 

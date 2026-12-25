@@ -14,7 +14,7 @@ class AlertActionCB(CallbackData, prefix="al"):
 class OrdersNavCB(CallbackData, prefix="on"):
     """Navigation callback for ``/orders`` menus and pagination."""
 
-    view: str  # "menu" | "outbid" | "city"
+    view: str  # "menu" | "outbid" | "all" | "city"
     loc: str = ""
     page: int = 0
 
