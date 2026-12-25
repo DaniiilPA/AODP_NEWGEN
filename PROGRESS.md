@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.6** (включая тюнинг под 1 GB RAM / 10–15 GB SSD VPS, живой ингест `-i`, чистку призраков рынка и командный Telegram UX) завершены и запушены в `origin/dev`. Следующий шаг — боевой деплой на VPS и **Этап 6** (Go мини-форк `albiondata-client`).
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.7** (включая тюнинг под 1 GB RAM / 10–15 GB SSD VPS, живой ингест `-i`, чистку призраков рынка, командный Telegram UX, авто-снятие `outbid` Back-to-Top-1 и обзор активных ордеров в `/orders`) завершены и запушены в `origin/dev` и `origin/main`; Go мини-форк **Этапа 6** собран и проверен вживую в `DaniiilPA/albiondata-client`. Следующий шаг — живая проверка на обоих ПК и боевой деплой на VPS.
 
 ---
 
