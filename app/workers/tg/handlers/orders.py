@@ -237,6 +237,7 @@ def build_orders_router(
                     status=r.status,
                     outbid_count=r.outbid_count,
                     last_notified_price=r.last_notified_price,
+                    alert_dismissed=r.alert_dismissed,
                 )
             )
         return result
@@ -379,6 +380,7 @@ def build_orders_router(
                     item_label=f.item_label,
                     my_price=r.my_price,
                     item_id=r.item_id,
+                    alert_dismissed=r.alert_dismissed,
                 ),
             )
             for r, f in zip(page_rows, formatted, strict=True)

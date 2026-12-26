@@ -68,6 +68,7 @@ class FormattedTrackedOrder:
     status: str
     outbid_count: int
     last_notified_price: int | None
+    alert_dismissed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,10 +292,14 @@ def format_resolved_fallback(*, reason: str, new_price: int | None = None) -> st
         return "🗑 Удалён"
     if reason == "competitor_gone":
         return "✅ Конкурент исчез — ты снова топ-1"
+    if reason == "dismissed":
+        return "👌 Скрыто до нового перебития"
     return "✅ Закрыто"
 
 
-def _status_icon(status: str) -> str:
+def _status_icon(status: str, *, alert_dismissed: bool = False) -> str:
+    if status == "outbid" and alert_dismissed:
+        return "🟠"
     return {
         "active": "🟢",
         "outbid": "🔴",
@@ -330,7 +335,7 @@ def format_orders_page(
         if order.status == "outbid" and order.last_notified_price is not None:
             comp_part = f" → <code>{format_silver(order.last_notified_price)}</code> (×{max(order.outbid_count, 1)})"
         lines.append(
-            f"{_status_icon(order.status)} <b>{side}</b> {html.escape(order.item_label)}{q_part}{char_part}\n"
+            f"{_status_icon(order.status, alert_dismissed=order.alert_dismissed)} <b>{side}</b> {html.escape(order.item_label)}{q_part}{char_part}\n"
             f"   Цена: <code>{format_silver(order.my_price)}</code>{comp_part}"
         )
 
@@ -343,10 +348,11 @@ def format_order_detail(order: FormattedTrackedOrder) -> str:
     """Render a single tracked order detail view."""
     side = "BUY" if order.auction_type == "request" else "SELL"
     q_label = QUALITY_NAMES.get(order.quality, str(order.quality))
+    status_suffix = " (алерт скрыт)" if (order.status == "outbid" and order.alert_dismissed) else ""
     lines = [
-        f"{_status_icon(order.status)} <b>{html.escape(order.location_name)} · {side}</b>",
+        f"{_status_icon(order.status, alert_dismissed=order.alert_dismissed)} <b>{html.escape(order.location_name)} · {side}</b>",
         f"Предмет: <code>{html.escape(order.item_label)}</code>",
-        f"Качество: {html.escape(q_label)} · Статус: <b>{html.escape(order.status)}</b>",
+        f"Качество: {html.escape(q_label)} · Статус: <b>{html.escape(order.status)}</b>{status_suffix}",
         f"Твоя цена: <code>{format_silver(order.my_price)}</code>",
     ]
     if order.my_amount is not None:
@@ -404,7 +410,7 @@ def format_orders_menu(
                     f" → <code>{format_silver(order.last_notified_price)}</code> (×{max(order.outbid_count, 1)})"
                 )
             lines.append(
-                f"{_status_icon(order.status)} <b>{side}</b> {html.escape(compact_name)}{q_part}{char_part} "
+                f"{_status_icon(order.status, alert_dismissed=order.alert_dismissed)} <b>{side}</b> {html.escape(compact_name)}{q_part}{char_part} "
                 f"— <code>{format_silver(order.my_price)}</code>{comp_part}"
             )
         total = total_active_orders if total_active_orders is not None else len(active_orders)
@@ -422,9 +428,10 @@ def format_order_button_label(
     my_price: int,
     item_id: str | None = None,
     max_len: int = 40,
+    alert_dismissed: bool = False,
 ) -> str:
     """Build a compact button label keeping status icon, side, tier/enchant, and full price visible."""
-    icon = _status_icon(status)
+    icon = _status_icon(status, alert_dismissed=alert_dismissed)
     side = "BUY" if auction_type == "request" else "SELL"
     prefix = f"{icon} {side} "
     suffix = f" ({format_silver(my_price)})"

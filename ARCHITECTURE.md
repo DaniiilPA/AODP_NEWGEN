@@ -155,6 +155,7 @@ flowchart LR
 - `outbid_count INTEGER NOT NULL DEFAULT 0` — сколько уникальных перебитий произошло с последнего переставления
 - `last_notified_price BIGINT NULL`
 - `last_notified_at TIMESTAMPTZ NULL`
+- `alert_dismissed BOOLEAN NOT NULL DEFAULT FALSE` — скрыта ли карточка кнопкой «Скрыть до нового перебития» (ордер остаётся `outbid` / `🟠` в `/orders`)
 - `muted_until TIMESTAMPTZ NULL` *(не используется кнопками бота; поле остаётся для совместимости)*
 - `created_at TIMESTAMPTZ NOT NULL`, `updated_at TIMESTAMPTZ NOT NULL`
 
@@ -202,7 +203,7 @@ flowchart LR
 | `albion.history.upserted` | `ingestor`, `api` | будущие модули | `HistoryUpsertedEvent` (`item_id`, `location_id`, `quality`, `timescale`, `bucket_timestamp`, `item_count`, `avg_price`) |
 | `albion.tracked.changed` | `api`, `notifier` | `watcher` | `TrackedChangedEvent` (сигнал перечитать in-memory кэш `tracked_orders`) |
 | `albion.alert.outbid` | `watcher` | `notifier` | `OutbidAlertEvent` (`tracked_order_id`, `item_id`, `location_id`, `quality`, `auction_type`, `character_name`, `my_price`, `competitor_price`, `competitor_amount`, `competitor_order_id`, `diff`, `outbid_count`, `total_competitors_count`, `total_competitors_amount`, `competitors: list[CompetingOrderSummary]` (топ-5), `source`, `detected_at`) |
-| `albion.tracked.resolved` | `api`, `notifier` | `notifier` | `TrackedResolvedEvent` (`tracked_order_id`, `reason` (`'repriced' \| 'closed' \| 'ignored' \| 'deleted' \| 'competitor_gone'`), `new_price: int \| None`, `resolved_at`) |
+| `albion.tracked.resolved` | `api`, `notifier` | `notifier` | `TrackedResolvedEvent` (`tracked_order_id`, `reason` (`'repriced' \| 'closed' \| 'ignored' \| 'deleted' \| 'competitor_gone' \| 'dismissed'`), `new_price: int \| None`, `resolved_at`) |
 
 ---
 

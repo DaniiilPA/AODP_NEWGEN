@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.7** (включая тюнинг под 1 GB RAM / 10–15 GB SSD VPS, живой ингест `-i`, чистку призраков рынка, командный Telegram UX, авто-снятие `outbid` Back-to-Top-1 и обзор активных ордеров в `/orders`) завершены и запушены в `origin/dev` и `origin/main`; Go мини-форк **Этапа 6** собран и проверен вживую в `DaniiilPA/albiondata-client`. Следующий шаг — живая проверка на обоих ПК и боевой деплой на VPS.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8** (включая тюнинг под 1 GB RAM / 10–15 GB SSD VPS, живой ингест `-i`, чистку призраков рынка, командный Telegram UX, авто-снятие `outbid` Back-to-Top-1, обзор активных ордеров в `/orders` и кнопку «👌 Скрыть до нового перебития») завершены и запушены в `origin/dev`; Go мини-форк **Этапа 6** собран и проверен вживую в `DaniiilPA/albiondata-client`. Следующий шаг — живая проверка на обоих ПК и боевой деплой на VPS.
 
 ---
 
@@ -33,6 +33,7 @@
 | 2026-12-22 | **Финальная точка харденинга (Этап 5.4):** закрытие 5 логических дыр игрового пайплайна + 4 UX-ловушек одним проходом без дальнейшего перфекционизма | Гарантирует бесперебойный цикл «5 городов → перебитие → перестановка → игнор/возврат → рестарт»; дальше — сразу деплой и Этап 6 |
 | 2026-12-24 | **Этапы 5.5–5.6 (Pre-Deploy & Real-Play Fixes):** закрытие реальных блокеров 1-го дня на 1 GB RAM / 10–15 GB SSD VPS, призраков/слепоты рынка и поиска/кнопок зачарованных предметов в Telegram | Исключает падение первого деплоя (`TELEGRAM_ALLOWED_CHAT_ID=""`, OOM `notifier`/`sync_catalog`), ложные 30-мин перебития и нечитаемые кнопки `.0`–`.4` перед боевым деплоем |
 | 2026-12-24 | **Этап 5.7 (Back-to-Top-1):** авто-снятие статуса `outbid` и удаление карточек в Telegram при доверенном `my_client` скане стакана, подтверждающем 0 живых конкурентов выше/ниже `my_price` | Если конкурент выкупился/отменился до перестановки, достаточно открыть стакан предмета в игре — алерт закроется сам без лишних кликов в Telegram |
+| 2026-12-26 | **Этап 5.8 (Dismiss Alert):** кнопка `[👌 Скрыть до нового перебития]` (`alert_dismissed=true`) удаляет карточку в обоих чатах и запоминает текущих конкурентов (до 50), но при появлении любого *нового* конкурента лучше `my_price` снова шлёт алерт | Позволяет убрать карточку от демпера, оставаясь на тихом `🟠 outbid` в `/orders` без потери уведомлений о новых конкурентах |
 
 ---
 
@@ -259,6 +260,18 @@
   - Quality Gate: `ruff check`, `ruff format --check`, `mypy app` (56 файлов, 0 ошибок), `pytest tests/unit -q` (`100 passed`), `pytest --cov=app` (**`155 passed`, 79% покрытие**), `Stage 5.7 Code Reviewer` (**`VERDICT: APPROVE`**).
 - [x] **Обзор всех активных ордеров в `/orders` (`tg_formatting.py`, `callbacks.py`, `keyboards.py`, `orders.py`):**
   - Вывод всех `active`/`outbid` ордеров с группировкой по городам прямо в `/orders` (превью до 20 + «…и ещё K», `[Q]`, `[персонаж]`, цена конкурента и `×N`, общий хелпер `_compact_item_name`), кнопка `[📋 Все активные (N)]` (`OrdersNavCB(view="all")`) с пагинацией и счётчики ордеров прямо на кнопках городов; юнит- и интеграционные тесты (`157 passed`, **79%** покрытие), `Orders Overview Code Reviewer` (**`VERDICT: APPROVE`**).
+
+---
+
+### Этап 5.8 — Кнопка «👌 Скрыть до нового перебития» (Dismiss Outbid Alert) — Готово ✅
+- [x] **Схема БД и Alembic (`app/db/models/tracking.py`, `alembic/versions/c4d9e1f2a8b3_stage58_alert_dismissed.py`):**
+  - Добавлен флаг `tracked_orders.alert_dismissed BOOLEAN NOT NULL DEFAULT FALSE` (`upgrade -> downgrade -1 -> upgrade` проверено на `albion_db_test`).
+- [x] **Доменная логика и бот (`events.py`, `tracking.py`, `tg_formatting.py`, `tracking_repo.py`, `order_watcher_service.py`, `callbacks.py`, `keyboards.py`, `alerts.py`, `orders.py`, `tg_notifier.py`):**
+  - Новая причина `"dismissed"` в `ResolvedReason` и фоллбэк-текст `👌 Скрыто до нового перебития`; в `/orders` (превью, список, кнопки, карточка ордера) скрытые `outbid` показываются тихой иконкой `🟠` (и пометкой `(алерт скрыт)`).
+  - Кнопка `[👌 Скрыть до нового перебития]` (`AlertActionCB(action="ak")`) под карточкой перебития: сохраняет `status='outbid'`, ставит `alert_dismissed=true`, дозаписывает до 50 живых конкурентов из `market_orders` в `tracked_order_competitors` (`ON CONFLICT DO NOTHING` — не глушит агрессивный репрайс существующего конкурента и не ослабляет порог), удаляет карточки в обоих чатах и подавляет `reconcile_alerts()`.
+  - Проверка `row.status == "outbid"` в `TrackedOrderService.dismiss_outbid_alert(...)`; сброс `alert_dismissed=false` на всех переходах (`mark_outbid_notified`, `update_order`, `reset_outbid_orders_to_active`, `sync_my_orders`, `ignore_orders_for_item`, `reactivate_ignored_orders_for_item`).
+  - В `tg_notifier.py::handle_resolved_event_bytes`: для `reason="dismissed"` защита от гонки `T1 < T2` с `mark_outbid_notified` (отменяем pending-события и удаляем карточку только если ордер всё ещё `alert_dismissed=true`).
+- [x] **Тесты и приёмка:** юнит-тесты в `tests/unit/test_tg_formatting.py` и интеграционные регрессии `tests/integration/test_stage58_regressions.py` на `albion_db_test` (3 сценария); `ruff check`, `ruff format --check`, `mypy app` (56 файлов, 0 ошибок), `pytest --cov=app` (**`161 passed`, 79% покрытие**), `Stage 5.8 Code Reviewer` (**`VERDICT: APPROVE`**).
 
 ---
 

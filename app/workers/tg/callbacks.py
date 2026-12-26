@@ -6,7 +6,7 @@ from aiogram.filters.callback_data import CallbackData
 class AlertActionCB(CallbackData, prefix="al"):
     """Inline button actions under outbid alert cards (no mute buttons)."""
 
-    action: str  # "r1" (reprice +-1) | "rc" (custom price) | "ig" (ignore) | "dn" (done)
+    action: str  # "r1" (reprice +-1) | "rc" (custom price) | "ak" (dismiss) | "ig" (ignore) | "dn" (done)
     tid: str  # tracked_order_id.hex (32 chars)
     price: int = 0
 

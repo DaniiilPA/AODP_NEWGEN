@@ -68,6 +68,7 @@ class TrackedOrder(Base):
     outbid_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     last_notified_price: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    alert_dismissed: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     muted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

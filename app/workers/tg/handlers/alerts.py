@@ -236,6 +236,34 @@ def build_alerts_router(
         else:
             await message.answer(f"✅ Обновил цену на <code>{format_silver(new_price)}</code>.", parse_mode="HTML")
 
+    @router.callback_query(AlertActionCB.filter(F.action == "ak"))
+    async def on_dismiss_alert(callback: CallbackQuery, callback_data: AlertActionCB, state: FSMContext) -> None:
+        await clear_input_state(state)
+        try:
+            tracked_id = uuid.UUID(hex=callback_data.tid)
+        except ValueError:
+            await callback.answer("Некорректный ID", show_alert=True)
+            return
+        async with session_factory() as session:
+            repo = TrackingRepository(session)
+            row = await repo.get_by_id_for_update(tracked_id)
+            if row is None or row.status != "outbid":
+                await callback.answer("Ордер уже обновлён или закрыт", show_alert=True)
+                return
+            if row.alert_dismissed:
+                await callback.answer("Карточка уже скрыта", show_alert=True)
+                return
+            service = TrackedOrderService(repo, event_bus, market_repo=MarketRepository(session))
+            try:
+                resolved = await service.dismiss_outbid_alert(tracked_id)
+            except AppException as exc:
+                await callback.answer(str(exc)[:180], show_alert=True)
+                return
+            await session.commit()
+        await service.notify_resolved([resolved])
+        await service.notify_changed("tg_dismiss")
+        await callback.answer("👌 Скрыто до нового перебития")
+
     @router.callback_query(AlertActionCB.filter(F.action == "ig"))
     async def on_ignore_order(callback: CallbackQuery, callback_data: AlertActionCB, state: FSMContext) -> None:
         await clear_input_state(state)

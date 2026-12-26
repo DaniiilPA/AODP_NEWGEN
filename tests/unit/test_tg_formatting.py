@@ -117,6 +117,7 @@ def test_resolved_fallback_and_auxiliary_cards() -> None:
     assert "Выкинут" in format_resolved_fallback(reason="ignored")
     assert "Удалён" in format_resolved_fallback(reason="deleted")
     assert "Конкурент исчез" in format_resolved_fallback(reason="competitor_gone")
+    assert "Скрыто" in format_resolved_fallback(reason="dismissed")
     assert "Закрыто" in format_resolved_fallback(reason="closed")
 
     sample = FormattedTrackedOrder(
@@ -205,6 +206,8 @@ def test_outbid_keyboard_has_no_mute_button_and_compact_callbacks() -> None:
     texts = [btn.text.lower() for btn in all_buttons]
     assert not any("мьют" in t or "mute" in t for t in texts)
     assert any("2 466" in btn.text for btn in all_buttons)
+    assert any(btn.text == "👌 Скрыть до нового перебития" for btn in all_buttons)
+    assert any(btn.callback_data == AlertActionCB(action="ak", tid=tid.hex, price=0).pack() for btn in all_buttons)
     assert all(btn.callback_data is not None and len(btn.callback_data.encode("utf-8")) <= 64 for btn in all_buttons)
 
     assert len(AlertActionCB(action="r1", tid=tid.hex, price=999_999_999).pack().encode("utf-8")) <= 64
@@ -366,3 +369,35 @@ def test_format_orders_menu_and_keyboard_counts() -> None:
     assert "Fort Sterling (2)" in btn_texts
     assert "Lymhurst" in btn_texts
     assert kb.inline_keyboard[0][1].callback_data == OrdersNavCB(view="all", loc="", page=0).pack()
+
+
+def test_dismissed_outbid_renders_orange_icon_and_note() -> None:
+    dismissed = FormattedTrackedOrder(
+        item_id="T6_SWORD",
+        item_label="Меч (T6_SWORD)",
+        location_name="Martlock",
+        auction_type="offer",
+        quality=1,
+        my_price=150000,
+        my_amount=2,
+        character_name="Main",
+        status="outbid",
+        outbid_count=1,
+        last_notified_price=130000,
+        alert_dismissed=True,
+    )
+    menu = format_orders_menu(active_count=0, outbid_count=1, ignored_count=0, active_orders=[dismissed])
+    assert "🟠 <b>SELL</b> T6 Меч" in menu
+    page = format_orders_page(title="Martlock", orders=[dismissed], page=0, total_pages=1)
+    assert "🟠 <b>SELL</b>" in page
+    detail = format_order_detail(dismissed)
+    assert detail.startswith("🟠 ") and "(алерт скрыт)" in detail
+    btn = format_order_button_label(
+        status="outbid",
+        auction_type="offer",
+        item_label="Меч (T6_SWORD)",
+        my_price=150000,
+        item_id="T6_SWORD",
+        alert_dismissed=True,
+    )
+    assert btn.startswith("🟠 SELL ")

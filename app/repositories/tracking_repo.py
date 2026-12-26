@@ -166,6 +166,7 @@ class TrackingRepository:
             row.outbid_count = 0
             row.last_notified_price = None
             row.last_notified_at = None
+            row.alert_dismissed = False
             if payload.status is None and row.status != "ignored":
                 row.status = "active"
 
@@ -175,6 +176,7 @@ class TrackingRepository:
                 row.outbid_count = 0
                 row.last_notified_price = None
                 row.last_notified_at = None
+                row.alert_dismissed = False
 
         if payload.clear_mute:
             row.muted_until = None
@@ -295,6 +297,7 @@ class TrackingRepository:
             row.outbid_count = 0
             row.last_notified_price = None
             row.last_notified_at = None
+            row.alert_dismissed = False
             row.updated_at = now
             cleared_ids.append(row.id)
             events.append(
@@ -356,6 +359,7 @@ class TrackingRepository:
                 outbid_count=TrackedOrder.outbid_count + 1,
                 last_notified_price=last_price_expr,
                 last_notified_at=notified_at,
+                alert_dismissed=False,
                 updated_at=notified_at,
             )
             .returning(TrackedOrder.outbid_count)
@@ -493,6 +497,7 @@ class TrackingRepository:
                             existing.outbid_count = 0
                             existing.last_notified_price = None
                             existing.last_notified_at = None
+                            existing.alert_dismissed = False
                             repriced_ids.append(existing.id)
                         existing.updated_at = now
                         continue
@@ -502,6 +507,7 @@ class TrackingRepository:
                         existing.outbid_count = 0
                         existing.last_notified_price = None
                         existing.last_notified_at = None
+                        existing.alert_dismissed = False
                         if existing.status == "done" and is_blacklisted:
                             existing.status = "ignored"
                         else:
@@ -603,6 +609,7 @@ class TrackingRepository:
                                     outbid_count=0,
                                     last_notified_price=None,
                                     last_notified_at=None,
+                                    alert_dismissed=False,
                                     updated_at=now,
                                 )
                                 .returning(TrackedOrder.id)
@@ -657,6 +664,7 @@ class TrackingRepository:
                     outbid_count=0,
                     last_notified_price=None,
                     last_notified_at=None,
+                    alert_dismissed=False,
                     updated_at=now,
                 ).returning(TrackedOrder.id, TrackedOrder.my_order_id)
                 closed_rows = (await self._session.execute(close_stmt)).all()
@@ -694,6 +702,7 @@ class TrackingRepository:
                     outbid_count=0,
                     last_notified_price=None,
                     last_notified_at=None,
+                    alert_dismissed=False,
                     updated_at=now,
                 ).returning(TrackedOrder.my_order_id)
                 retired_my_order_ids = [
@@ -752,6 +761,7 @@ class TrackingRepository:
                 outbid_count=0,
                 last_notified_price=None,
                 last_notified_at=None,
+                alert_dismissed=False,
                 updated_at=now,
             )
             .returning(TrackedOrder.id)
@@ -823,6 +833,7 @@ class TrackingRepository:
                 outbid_count=0,
                 last_notified_price=None,
                 last_notified_at=None,
+                alert_dismissed=False,
                 updated_at=now,
             )
         )
@@ -893,8 +904,54 @@ class TrackingRepository:
         )
         await self._session.flush()
 
+    async def dismiss_outbid_alert(
+        self,
+        row: TrackedOrder,
+        *,
+        extra_competitors: Sequence[tuple[int, int, int]] = (),
+        now: datetime,
+    ) -> TrackedResolvedEvent:
+        """Hide current outbid alert cards while keeping ``status='outbid'`` and seen competitors."""
+        row.alert_dismissed = True
+        row.updated_at = now
+        if extra_competitors:
+            comp_by_id = {cid: (cprice, camount) for cid, cprice, camount in extra_competitors}
+            comp_rows = [
+                {
+                    "tracked_order_id": row.id,
+                    "competitor_order_id": cid,
+                    "unit_price": cprice,
+                    "amount": camount,
+                    "first_seen_at": now,
+                    "last_seen_at": now,
+                }
+                for cid, (cprice, camount) in sorted(comp_by_id.items())
+            ]
+            for start in range(0, len(comp_rows), _CHUNK_SIZE):
+                chunk = comp_rows[start : start + _CHUNK_SIZE]
+                # Keep existing recorded prices so unseen aggressive reprices aren't swallowed
+                # and retreating competitors don't loosen the alert threshold.
+                stmt = (
+                    pg_insert(TrackedOrderCompetitor)
+                    .values(chunk)
+                    .on_conflict_do_nothing(
+                        index_elements=[
+                            TrackedOrderCompetitor.tracked_order_id,
+                            TrackedOrderCompetitor.competitor_order_id,
+                        ]
+                    )
+                )
+                await self._session.execute(stmt)
+        await self._session.flush()
+        return TrackedResolvedEvent(
+            tracked_order_id=row.id,
+            reason="dismissed",
+            new_price=None,
+            resolved_at=now,
+        )
+
     async def list_stale_alerts(self) -> list[tuple[uuid.UUID, int, int, str]]:
-        """Return ``(tracked_order_id, chat_id, message_id, status)`` for alerts whose order is no longer outbid."""
+        """Return ``(tracked_order_id, chat_id, message_id, status)`` for alerts that should be closed."""
         stmt = (
             select(
                 TrackedOrderAlert.tracked_order_id,
@@ -903,14 +960,14 @@ class TrackingRepository:
                 TrackedOrder.status,
             )
             .join(TrackedOrder, TrackedOrder.id == TrackedOrderAlert.tracked_order_id)
-            .where(TrackedOrder.status != "outbid")
+            .where(or_(TrackedOrder.status != "outbid", TrackedOrder.alert_dismissed.is_(True)))
         )
         rows = (await self._session.execute(stmt)).all()
         return [(row[0], int(row[1]), int(row[2]), str(row[3])) for row in rows]
 
     async def list_outbid_orders_for_reconcile(self) -> list[TrackedOrder]:
-        """Return all tracked orders currently in ``outbid`` status for alert reconciliation."""
-        stmt = select(TrackedOrder).where(TrackedOrder.status == "outbid")
+        """Return all non-dismissed ``outbid`` tracked orders for alert reconciliation."""
+        stmt = select(TrackedOrder).where(TrackedOrder.status == "outbid", TrackedOrder.alert_dismissed.is_(False))
         return list((await self._session.execute(stmt)).scalars().all())
 
     async def list_alerts_for_orders(

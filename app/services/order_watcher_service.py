@@ -313,6 +313,39 @@ class TrackedOrderService:
             return []
         return await self._repo.reset_outbid_orders_to_active(cleared_rows, now=ts)
 
+    async def dismiss_outbid_alert(
+        self,
+        tracked_id: uuid.UUID,
+        *,
+        now: datetime | None = None,
+        market_repo: MarketRepository | None = None,
+    ) -> TrackedResolvedEvent:
+        """Mark an ``outbid`` order's alert card dismissed and snapshot all current competitors."""
+        row = await self._repo.get_by_id(tracked_id)
+        if row is None:
+            raise NotFoundError(f"Tracked order '{tracked_id}' not found")
+        if row.status != "outbid":
+            raise ConflictError(f"Tracked order '{tracked_id}' is not in 'outbid' status")
+        ts = now or datetime.now(UTC)
+        extra_competitors: list[tuple[int, int, int]] = []
+        effective_market_repo = market_repo or self._market_repo
+        if effective_market_repo is not None:
+            own_ids = await self._repo.list_all_own_order_ids(recent_done_hours=settings.ORDER_TTL_HOURS, now=ts)
+            exclude_ids = list(own_ids | ({row.my_order_id} if row.my_order_id is not None else set()))
+            top_rows, _, _ = await effective_market_repo.get_competing_orders(
+                item_id=row.item_id,
+                location_id=row.location_id,
+                auction_type=row.auction_type,
+                tracked_quality=row.quality,
+                my_price=row.my_price,
+                exclude_order_ids=exclude_ids,
+                now=ts,
+                limit=50,
+                freshness_minutes=settings.COMPETITOR_FRESHNESS_MINUTES,
+            )
+            extra_competitors = [(r.order_id, r.unit_price, r.amount) for r in top_rows]
+        return await self._repo.dismiss_outbid_alert(row, extra_competitors=extra_competitors, now=ts)
+
     # --- Ignored items ---
 
     async def list_ignored_items(self) -> list[IgnoredItemResponse]:

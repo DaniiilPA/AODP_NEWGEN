@@ -66,6 +66,7 @@ class TrackedOrderResponse(BaseModel):
     outbid_count: int
     last_notified_price: int | None
     last_notified_at: datetime | None
+    alert_dismissed: bool = False
     muted_until: datetime | None
     created_at: datetime
     updated_at: datetime

@@ -194,6 +194,7 @@ class TgNotifierService:
                 if (
                     order_row is None
                     or order_row.status != "outbid"
+                    or order_row.alert_dismissed
                     or order_row.my_price != event.my_price
                     or event.outbid_count < order_row.outbid_count
                 ):
@@ -322,19 +323,29 @@ class TgNotifierService:
             logger.warning("Skipping malformed TrackedResolvedEvent (%d error(s)).", exc.error_count())
             return 0
 
-        # Cancel any queued debounced outbid event that is not newer than this resolution.
-        pending = self._pending_events.get(event.tracked_order_id)
-        if pending is None or pending[0] <= event.resolved_at:
-            self._pending_events.pop(event.tracked_order_id, None)
-            pending_task = self._debounce_tasks.pop(event.tracked_order_id, None)
-            if pending_task is not None:
-                pending_task.cancel()
+        if event.reason != "dismissed":
+            # Cancel any queued debounced outbid event that is not newer than this resolution.
+            pending = self._pending_events.get(event.tracked_order_id)
+            if pending is None or pending[0] <= event.resolved_at:
+                self._pending_events.pop(event.tracked_order_id, None)
+                pending_task = self._debounce_tasks.pop(event.tracked_order_id, None)
+                if pending_task is not None:
+                    pending_task.cancel()
 
         async with self._acquire_order_lock(event.tracked_order_id):
             async with self._session_factory() as session:
                 tracking = TrackingRepository(session)
                 order_row = await tracking.get_by_id(event.tracked_order_id)
-                if (
+                if event.reason == "dismissed":
+                    if order_row is not None and order_row.status == "outbid" and not order_row.alert_dismissed:
+                        return 0
+                    pending = self._pending_events.get(event.tracked_order_id)
+                    if pending is None or pending[0] <= event.resolved_at:
+                        self._pending_events.pop(event.tracked_order_id, None)
+                        pending_task = self._debounce_tasks.pop(event.tracked_order_id, None)
+                        if pending_task is not None:
+                            pending_task.cancel()
+                elif (
                     event.reason != "deleted"
                     and order_row is not None
                     and order_row.status == "outbid"
@@ -402,20 +413,23 @@ class TgNotifierService:
                 async with self._session_factory() as session:
                     tracking = TrackingRepository(session)
                     order_row = await tracking.get_by_id(tid)
-                    if order_row is not None and order_row.status == "outbid":
+                    if order_row is not None and order_row.status == "outbid" and not order_row.alert_dismissed:
                         continue
                     alerts = await tracking.get_alerts_for_order(tid)
                     if not alerts:
                         continue
-                    status_val = order_row.status if order_row is not None else "deleted"
-                if status_val == "ignored":
-                    reason = "ignored"
-                elif status_val in ("done", "paused"):
-                    reason = "closed"
-                elif status_val == "active":
-                    reason = "repriced"
-                else:
-                    reason = "deleted"
+                    if order_row is not None and order_row.status == "outbid" and order_row.alert_dismissed:
+                        reason = "dismissed"
+                    else:
+                        status_val = order_row.status if order_row is not None else "deleted"
+                        if status_val == "ignored":
+                            reason = "ignored"
+                        elif status_val in ("done", "paused"):
+                            reason = "closed"
+                        elif status_val == "active":
+                            reason = "repriced"
+                        else:
+                            reason = "deleted"
                 fallback = format_resolved_fallback(reason=reason)
                 closed_chat_ids: list[int] = []
                 for alert in alerts:
@@ -462,7 +476,7 @@ class TgNotifierService:
                 async with self._session_factory() as session:
                     tracking = TrackingRepository(session)
                     order_row = await tracking.get_by_id(order.id)
-                    if order_row is None or order_row.status != "outbid":
+                    if order_row is None or order_row.status != "outbid" or order_row.alert_dismissed:
                         continue
                     current_alerts = await tracking.get_alerts_for_order(order.id)
                     current_paused = await tracking.list_paused_chat_ids()

@@ -34,6 +34,12 @@ def build_outbid_keyboard(
             ],
             [
                 InlineKeyboardButton(
+                    text="👌 Скрыть до нового перебития",
+                    callback_data=AlertActionCB(action="ak", tid=tid_hex, price=0).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="❌ Не отслеживать",
                     callback_data=AlertActionCB(action="ig", tid=tid_hex, price=0).pack(),
                 ),
