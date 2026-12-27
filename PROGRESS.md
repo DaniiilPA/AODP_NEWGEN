@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8** (включая тюнинг под 1 GB RAM / 10–15 GB SSD VPS, живой ингест `-i`, чистку призраков рынка, командный Telegram UX, авто-снятие `outbid` Back-to-Top-1, обзор активных ордеров в `/orders` и кнопку «👌 Скрыть до нового перебития») завершены и запушены в `origin/dev`; Go мини-форк **Этапа 6** собран и проверен вживую в `DaniiilPA/albiondata-client`. Следующий шаг — живая проверка на обоих ПК и боевой деплой на VPS.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8** (Alembic HEAD `c4d9e1f2a8b3`, `161` тест / `79%` cov, тюнинг под 1 GB RAM / 10–15 GB SSD VPS, живой ингест `-i`, чистка призраков, командный Telegram UX, Back-to-Top-1, обзор `/orders`, кнопка «👌 Скрыть до нового перебития») завершены и синхронизированы в `origin/dev` и `origin/main`; Go мини-форк **Этапа 6** собран и проверен вживую в `DaniiilPA/albiondata-client` (`master`, `333fd2c`). Граница `app/core/math_engine/` чиста и готова к следующим крупным этапам.
 
 ---
 
@@ -280,3 +280,22 @@
 - [x] Полный Go-харденинг (`26053cd`): `tryReadTrailingParameterTable` в `parser.go`/`deserializer.go` (ограничение аллокаций + дочитывание `params[253]`/`[255]` после `[]string`), thread-safe `albionState` (`sync.RWMutex`, pointer receivers, `SnapshotIdentity`, защита `CharacterName` в `operationJoinResponse`), корреляция `OperationRequest`↔`Response` и фикс `opCode == 1` (`marketorders.ingest` не дропается, `GetMyOpen*` не падает в публичный fallback, byte-swap `returnCode != 0`), `HasOrdersParam` / `ForcePartial` / page-cap 50, `int64` `MarketOrder.ID`/`Price`, строгая валидация `parseMyOrderJSON`, фикс `createUploaders` (`"noop"`, пробелы, кэш trailing `/`), `CheckRedirect: http.ErrUseLastResponse` + `io.Discard` + вложенная редакция `*url.Error` в `uploader_http.go`, `var version = "dev"` и semver guard в `scripts/build-*.sh`; `go vet` + `go test -race` PASS (0 races), Windows `.exe` пересобран (17.28 MB, `version: dev`), `Stage 6 Go Code Reviewer` (`VERDICT: APPROVE`).
 - [x] Живые фиксы по реальным пакетам Albion 2026 (`c617ac9`, `333fd2c`): full-snapshot синк `opAuctionGetMyOpenAuctions (94)` по сторонам `1=offer` / `2=request` с учётом фильтров и пагинации, а также игнорирование запоздалых ретрансмитов `opChangeCluster (41)`, чтобы `LocationId` не откатывался с рынка (`1002`) на город (`1000`). Авто-удаление карточек при перестановке подтверждено вживую на `rapiraprime` (Lymhurst).
 - [ ] Живая проверка на обоих ПК (обход 5 городов и нескольких общих/разных аккаунтов, сверка реальных Photon-ответов `opAuctionGetMyOpen*` / `Create*` / `Modify*` с `-debug`: проверить наличие trailing `params[253]`/`[255]`, точные ключи фильтров/пагинации и поведение при одновременных `GetMyOpen*` + `GetOffers`).
+
+---
+
+### Базовая точка для следующих крупных этапов (Checkpoint)
+
+- **Состояние репозиториев:**
+  - `AODP_NEWGEN` (`dev` и `main` синхронизированы, рабочий каталог чист) — **Этапы 0–5.8**.
+  - `DaniiilPA/albiondata-client` (`master`, `333fd2c`, `albiondata-client.exe` собран).
+- **БД и качество:**
+  - PostgreSQL 16, Alembic HEAD: **`c4d9e1f2a8b3`** (`stage58_alert_dismissed`); `albion_db_test` мигрирована, тесты изолированы от локального `.env`.
+  - `ruff check`, `ruff format --check` (`90 files`), `mypy app` (`56 files`, 0 ошибок), **`161 passed (79% cov)`**.
+  - 6-контейнерный стек занимает **~488 МБ RAM** (укладывается в VPS 1 GB RAM / 10–15 GB SSD); локально контейнеры сейчас остановлены (`docker compose up -d` для запуска).
+- **Неблокирующие мелочи на заметку:**
+  - `tracking_repo.py` (`sync_my_orders`): нажатие `[🗑 Завершить]` *до* отмены ордера на `×` в игре может воскресить ордер, если до снятия прилетит новый снапшот «Мои ордера».
+  - `albiondata-client/client/listener.go`: fail-safe `forcePartial = true` при ответе opcode `94` без записи в `pendingAuctions`.
+  - Поиск `/book` / `/watch` работает по RU/EN/ID + `6.2`/`@3`; нечёткий поиск / словоформы (`руны`, `релики`, кириллическая `т6.3`) — при необходимости позже.
+- **Точки роста под крупные этапы:**
+  - Чистая доменная граница `app/core/math_engine/` готова под аналитику крафта (ресурсы `4.0–6.2`, ежедневный бонус, перевозка на Чёрный Рынок) поверх уже собираемых `market_orders` + `market_histories` + `gold_prices`.
+  - Боевой деплой на 1 GB RAM / 10–15 GB SSD VPS (`README.md`) + живая проверка на 2-м ПК (Этап 6).
