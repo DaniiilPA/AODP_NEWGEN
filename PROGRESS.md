@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8** (Alembic HEAD `c4d9e1f2a8b3`, `161` тест / `79%` cov, тюнинг под 1 GB RAM / 10–15 GB SSD VPS, живой ингест `-i`, чистка призраков, командный Telegram UX, Back-to-Top-1, обзор `/orders`, кнопка «👌 Скрыть до нового перебития») завершены и синхронизированы в `origin/dev` и `origin/main`; Go мини-форк **Этапа 6** собран и проверен вживую в `DaniiilPA/albiondata-client` (`master`, `333fd2c`). Граница `app/core/math_engine/` чиста и готова к следующим крупным этапам.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8** (Alembic HEAD `c4d9e1f2a8b3`, `161` тест / `79%` cov, тюнинг под 1 GB RAM / 10–15 GB SSD VPS, живой ингест `-i`, чистка призраков, командный Telegram UX, Back-to-Top-1, обзор `/orders`, кнопка «👌 Скрыть до нового перебития») и **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`) завершены. Правила безопасности (`ruff` `S`, AST-проверки `jinja2`/`jwt`, чеклист `code-reviewer`) обновлены. Впереди — **Этап 7** (**7.1 → 7.2 → 7.3 → 7.4** + финальный аудит 4 субагентами): Math Engine, Живая ходка BM, Еда/Соусы, Auth (Access+Refresh JWT) и лёгкий Web UI.
 
 ---
 
@@ -34,6 +34,9 @@
 | 2026-12-24 | **Этапы 5.5–5.6 (Pre-Deploy & Real-Play Fixes):** закрытие реальных блокеров 1-го дня на 1 GB RAM / 10–15 GB SSD VPS, призраков/слепоты рынка и поиска/кнопок зачарованных предметов в Telegram | Исключает падение первого деплоя (`TELEGRAM_ALLOWED_CHAT_ID=""`, OOM `notifier`/`sync_catalog`), ложные 30-мин перебития и нечитаемые кнопки `.0`–`.4` перед боевым деплоем |
 | 2026-12-24 | **Этап 5.7 (Back-to-Top-1):** авто-снятие статуса `outbid` и удаление карточек в Telegram при доверенном `my_client` скане стакана, подтверждающем 0 живых конкурентов выше/ниже `my_price` | Если конкурент выкупился/отменился до перестановки, достаточно открыть стакан предмета в игре — алерт закроется сам без лишних кликов в Telegram |
 | 2026-12-26 | **Этап 5.8 (Dismiss Alert):** кнопка `[👌 Скрыть до нового перебития]` (`alert_dismissed=true`) удаляет карточку в обоих чатах и запоминает текущих конкурентов (до 50), но при появлении любого *нового* конкурента лучше `my_price` снова шлёт алерт | Позволяет убрать карточку от демпера, оставаясь на тихом `🟠 outbid` в `/orders` без потери уведомлений о новых конкурентах |
+| 2026-12-28 | **Этап 7 — Приоритеты и архитектура (4 этапа + аудит):** Primary наравне — **Плащи BM + Живая ходка** (14 типов, `Q1+Q2` / `Q3+Q4`, свежесть `15м/45м`, дрейф BM) и **Еда/Соусы** (`Chopped Fish` vs рыбы по buy-ордерам, `±20`, RRR на соусы+продукты, без RRR на авал. энергию); Secondary — **Зачарование** (`96/192/288/384`); Web UI на `Jinja2 + CSS + JS` поверх чистого JSON API `/api/v1/math/*` | 0 новых контейнеров и Node.js на 1 GB VPS, строгая изоляция фронта от бэкенда, компактные диффы для ревью на каждом этапе |
+| 2026-12-28 | **Этап 7 — Каскад цен и комиссии:** закуп компонентов по `best_buy` + явные переключатели/ввод комиссий (`Премиум`, `+2.5%` buy-order, `4%/8%` BM, `6.5%/10.5%` sell); каскад `override → Postgres <=24ч → AODP 5 королевских (в aodp_price_snapshots) → скан клиентом / ручной ввод / пропуск`; отсечка мусорных buy-ордеров (`<25% sell_min`), средняя (`<=1.35x`) или лучшая объективная цена (`>1.35x`) | Полное соответствие реальному закупу через buy-ордера, защита от редких/мусорных цен и изоляция `market_orders` от REST fallback |
+| 2026-12-28 | **Этап 7 — Auth и Telegram:** полноценная Auth (`users` + `scrypt`, `refresh_tokens` SHA-256 с ротацией и family revocation, Access JWT 15м + Refresh 14д в `HttpOnly` cookies, CSRF, rate-limit `/login`, CLI `manage_users.py`); в Telegram — **ТОЛЬКО** `/food` и `/ench` (плащи BM и ходка живут строго в Web UI) | Production-безопасность без OAuth и Redis (~2 MB RAM), персональное авторство действий (`daniil`/`friend`), чистый чат перебитий в Telegram |
 
 ---
 
@@ -297,5 +300,78 @@
   - `albiondata-client/client/listener.go`: fail-safe `forcePartial = true` при ответе opcode `94` без записи в `pendingAuctions`.
   - Поиск `/book` / `/watch` работает по RU/EN/ID + `6.2`/`@3`; нечёткий поиск / словоформы (`руны`, `релики`, кириллическая `т6.3`) — при необходимости позже.
 - **Точки роста под крупные этапы:**
-  - Чистая доменная граница `app/core/math_engine/` готова под аналитику крафта (ресурсы `4.0–6.2`, ежедневный бонус, перевозка на Чёрный Рынок) поверх уже собираемых `market_orders` + `market_histories` + `gold_prices`.
+  - Реализация **Этапа 7 (7.1 → 7.2 → 7.3 → 7.4 + финальный аудит 4 субагентами)** — см. детальную дорожную карту ниже.
   - Боевой деплой на 1 GB RAM / 10–15 GB SSD VPS (`README.md`) + живая проверка на 2-м ПК (Этап 6).
+
+---
+
+### Этап 7 — Math Engine, Живая ходка BM, Еда/Соусы, Auth и лёгкий Web UI (План: 4 этапа + Аудит)
+
+> **Согласованные продуктовые инварианты Этапа 7:**
+> - **Primary (наравне):** (1) **Плащи под Black Market + «Живая ходка» на двоих** (14 типов, дефолт T5–T6, 2 категории качества `Q1+Q2` и `Q3+Q4`, шкала свежести `15м / 45м`, предупреждение о дрейфе BM); (2) **Рыбные соусы + Еда** (`Chopped Fish` vs buy-ордера рыб T1–T8 + сдвиг `±20`, крафт соуса `RRR 0%` vs покупка, еда с **RRR на базовые продукты и рыбные соусы**, **без RRR на Авалонскую энергию**, серебро/фокус).
+> - **Secondary:** **Зачарование** (`96` плащ/оффхенд/голова/ботинки, `192` броня/сумки, `288` 1H, `384` 2H).
+> - **Закуп компонентов:** по самому высокому buy-ордеру (`best_buy`) с явным управлением всеми комиссиями (`Премиум`, `+2.5%` buy-order, `4%/8%` BM fast-sell, `6.5%/10.5%` sell-order, кастомные %, налог станка).
+> - **Каскад цен:** `0. price_overrides (и опц. tracked_orders BUY)` → `1. PostgreSQL market_orders (<= 24ч)` → `2. AODP REST API по 5 королевским городам (пишется ТОЛЬКО в aodp_price_snapshots, никогда в market_orders)` → `3. needs_input` (Scan Checklist для `albiondata-client` / ручной ввод в ячейке / пропуск). Отсечка мусорных buy-ордеров (`best_buy < 0.25 * sell_min` при наличии адекватных цен); при разбросе `max/min <= 1.35` берётся средняя объективная цена по городам, при `> 1.35` — лучшая объективная с указанием города.
+> - **Telegram:** добавляются **ТОЛЬКО** `/food` и `/ench` (никаких `/run` и спам-алертов профита).
+
+#### Этап 7.1 — Чистое ядро математики (`app/core/math_engine/`) + Потоковый парсер рецептов (`items.xml`)
+- [ ] **Чистое ядро (`app/core/math_engine/`, `Decimal`/целое серебро, 0 фреймворков/БД/HTTP/JWT):**
+  - `types.py`: иммутабельные `@dataclass(frozen=True, slots=True)` (`TaxConfig`, `ComponentPriceQuote`, `BmOrderLevel`, `BmBucketEvaluation`, `IngredientNeed`, `CraftRecipeSpec`, `ShoppingEntry`, `RunDriftStatus`).
+  - `economics.py`: `resolve_objective_buy_price` (отсечка мусора `< 0.25 * sell_min`, средняя при `<= 1.35x`, лучшая при `> 1.35x`, `needs_input` при пустом/мусорном рынке), налоги/комиссии (`+2.5%`, `4%/8%`, `6.5%/10.5%`, кастомные %), `effective_recipe_cost` (RRR строго для `returnable=True`), `station_usage_fee`, `evaluate_bm_fast_sell_bucket` (`q1_q2` и `q3_q4` с лесенкой уровней), `classify_bm_freshness` (`<=15м` fresh / `15–45м` warn / `>45м` stale / unverified).
+  - `capes.py`: все **14 типов плащей** (5 городских фракций + 5 моб-плащей + Avalonian `×15` энергии + Brecilien `QUESTITEM_TOKEN_MISTS` + Caerleon + Smuggler), динамическое программирование базового плаща (покупка `.0`, `min(покупка, зачар)` для `.1–.3`) и фракционного (Путь A vs Путь B с автоматическим обходом ветки при нехватке цены), агрегация суммарного списка закупки ходки + расчёт дрейфа BM.
+  - `cooking.py`: таблица выходов филе рыб `T1–T8` (`1,2,3,4,6,8,10,14`) + `T1_FISHCHOPS` (buy/sell) + ручной сдвиг цены филе (`±20`), соусы `T1_FISHSAUCE_LEVEL1..3` (`15/45/135` филе + `1/3/9` `T1_SEAWEED`, RRR `0%` vs покупка buy-ордером), расчёт любого рецепта еды `.0–.3` (**RRR на соусы и базовые продукты, без RRR на Авалонскую энергию**), лучший город продажи, чистый профит, ROI % и серебро за 1 фокус.
+  - `enchanting.py`: слоты `96 / 192 / 288 / 384`, авто-определение слота по `unique_name`, расчёт `.0→.1`, `.1→.2`, `.2→.3`, `.0→.3` и сравнение с рынком.
+  - `recipe_parser.py`: потоковый `parse_items_xml_recipes(stream)` на `xml.etree.ElementTree.iterparse` + `elem.clear()` (`< 25 MB RAM`), извлечение `MEAL_*`, `FISHSAUCE_*`, `CAPEITEM_*`, `CAPE` с флагом `returnable = (maxreturnamount != "0")`.
+- [ ] **БД, миграция №1 и синк рецептов:**
+  - `app/db/models/math.py` (`CraftingRecipe`) + экспорт в `app/db/models/__init__.py` + обратимая миграция Alembic `crafting_recipes` (проверка `upgrade → downgrade -1 → upgrade` строго на `albion_db_test`).
+  - `app/infra/dumps_fetcher.py` (потоковая загрузка `ao-bin-dumps/items.xml`), `app/repositories/math_repo.py` (`upsert_recipes`, `list_recipes`), `app/services/catalog_service.py`, `scripts/sync_catalog.py` (`--recipes-only` / `--skip-recipes`).
+- [ ] **Тесты и приёмка 7.1:** `tests/unit/test_math_{economics,capes,cooking,enchanting}.py`, `tests/unit/test_recipe_parser.py`, `tests/integration/test_stage71_regressions.py`, полный Quality Gate (`ruff` с `S`, `mypy app`, `pytest --cov`), read-only `Stage 7.1 Code Reviewer` (`VERDICT: APPROVE`), обновление `PROGRESS.md`, коммит и пуш в `origin/dev`.
+
+#### Этап 7.2 — `PriceResolver`, `AodpRestClient`, «Живая ходка» и JSON API (`/api/v1/math/*`)
+- [ ] **Конфиг, БД и миграция №2 (`app/core/config.py`, `.env.example`, `app/db/models/math.py`):**
+  - Настройки: `AODP_REST_BASE_URL`, `MATH_COMPONENT_STALE_HOURS=24`, `MATH_BM_FRESH_MINUTES=15`, `MATH_BM_WARN_MINUTES=45`, `AODP_FALLBACK_COOLDOWN_SECONDS=300`, `AODP_SNAPSHOT_TTL_DAYS=7`.
+  - Обратимая миграция Alembic: `price_overrides`, `craft_run_items` (с `quality_bucket IN ('q1_q2','q3_q4')`), `aodp_price_snapshots` (проверка обратимости на `albion_db_test`).
+- [ ] **Инфра и батч-репозитории:**
+  - `app/infra/aodp_rest_client.py`: `AodpPriceFetcherProtocol` + `AodpRestClient` (`httpx`, чанкинг URL `<= 2500`, таймаут 15с, изоляция от `market_orders`).
+  - `app/repositories/market_repo.py`: батч-запросы `get_top_of_book_batch`, `get_bm_buy_orderbooks_batch`, `get_daily_volumes_batch` (0 N+1).
+  - `app/repositories/math_repo.py`: CRUD оверрайдов, ходки, кэша `aodp_price_snapshots` + TTL-чистка старых снапшотов (подключить в суточный cleanup `nats_ingestor.py`).
+- [ ] **Схемы, Сервис и JSON API:**
+  - `app/schemas/math.py` (строгие Pydantic v2 DTO без мутабельных дефолтов).
+  - `app/services/math_service.py`: `MathService` + 3-ступенчатый `PriceResolver` (`override → Postgres <=24ч → AODP 5 королевских с cooldown → needs_input`), тумблер `use_my_buy_orders`, Scan Checklist, «Текущая ходка» + дрейф BM, `refresh_missing_from_aodp`.
+  - `app/api/math.py`, `app/api/dependencies.py`, `app/main.py`: `/api/v1/math/{capes-bm,cooking,enchant,refresh-aodp,run,overrides,items/search}`.
+- [ ] **Тесты и приёмка 7.2:** `tests/integration/test_stage72_regressions.py` (3-ступенчатый каскад, мок `AodpRestClient`, отсутствие записей в `market_orders`, cooldown, полный цикл ходки и дрейф BM), полный Quality Gate, read-only `Stage 7.2 Code Reviewer` (`VERDICT: APPROVE`), обновление `PROGRESS.md`, коммит и пуш в `origin/dev`.
+
+#### Этап 7.3 — Полноценная Auth-подсистема (`Access + Refresh JWT` в `HttpOnly` cookies)
+- [ ] **Зависимость, конфиг и крипто (`requirements.txt`, `app/core/config.py`, `.env.example`, `app/core/security.py`):**
+  - Добавить `PyJWT` в `requirements.txt`.
+  - Настройки: `JWT_SECRET_KEY` (в `ENV=prod` запрещён пустой/дефолтный ключ, мин. 32 символа), `ACCESS_TOKEN_EXPIRE_MINUTES=15`, `REFRESH_TOKEN_EXPIRE_DAYS=14`, `AUTH_LOGIN_MAX_ATTEMPTS=5`, `AUTH_LOGIN_WINDOW_SECONDS=900`.
+  - `app/core/security.py`: `hash_password`/`verify_password` (`hashlib.scrypt` + `hmac.compare_digest`), JWT HS256 access token, генерация и SHA-256 хеш refresh token, CSRF-токен.
+- [ ] **БД, миграция №3, AuthService, API и CLI:**
+  - `app/db/models/auth.py` (`User`, `RefreshToken` с `family_id`, `token_hash`, `revoked_at`, `expires_at`) + `created_by`/`updated_by` в `craft_run_items` и `price_overrides` + обратимая миграция Alembic (проверка на `albion_db_test`).
+  - `app/repositories/auth_repo.py` (CRUD юзеров, ротация refresh-токена, **family revocation при reuse отозванного токена**, TTL-чистка истёкших/отозванных токенов в `nats_ingestor.py`).
+  - `app/schemas/auth.py`, `app/services/auth_service.py` (login + sliding-window rate-limit, refresh rotation, logout, logout-all).
+  - `app/api/auth.py`: `POST /api/v1/auth/{login,refresh,logout}`, `GET /api/v1/auth/me` (`HttpOnly; SameSite=Lax` для `access_token`, `HttpOnly; SameSite=Strict; Path=/api/v1/auth/refresh` для `refresh_token`, `Secure` в `ENV=prod`, double-submit `csrf_token` cookie).
+  - Закрытие всех `/api/v1/math/*` через `get_current_user` + `verify_csrf` на мутации.
+  - `scripts/manage_users.py`: CLI создания/деактивации юзеров и смены пароля.
+- [ ] **Тесты и приёмка 7.3:** `tests/unit/test_security.py`, `tests/integration/test_stage73_auth_regressions.py` (login, refresh rotation, reuse family revocation, CSRF 403, rate-limit 429, fail-closed prod JWT secret, 401 на `/api/v1/math/*`), полный Quality Gate, read-only `Stage 7.3 Security Code Reviewer` (`VERDICT: APPROVE`), обновление `PROGRESS.md`, коммит и пуш в `origin/dev`.
+
+#### Этап 7.4 — Лёгкий Web UI (`/dashboard` + `/login`), `Caddyfile` и Telegram `/food` + `/ench`
+- [ ] **Web UI (`requirements.txt`, `app/api/dashboard.py`, `app/web/templates/`, `app/web/static/`):**
+  - Добавить `jinja2` в `requirements.txt` (строго `autoescape=True`).
+  - Страницы `/login` и `/dashboard/{capes,cooking,enchant,overrides}` (редирект на `/login` без сессии; 0 сырого `innerHTML` с данными из БД/AODP; тихий авто-рефреш `access_token` на `401`; передача `X-CSRF-Token` на мутации):
+    - `capes.html`: Primary #1 — фильтры + комиссии, копирование имени (`RU`/`EN`), прогресс сканов BM, 2 колонки BM (`Q1+Q2` и `Q3+Q4`), светофор `15м/45м`, раскрытие компонентов с инлайн-вводом цены и лесенкой BM, закреплённая панель «Текущая ходка» (автообновление 3с, автор `daniil`/`friend`, предупреждения дрейфа BM, суммированный список закупки), Scan Checklist + кнопка AODP API.
+    - `cooking.html`: Primary #2 — блок «Филе и Соусы» (`Chopped Fish` vs рыбы `T1–T8` + кнопки `-20 / +20`) + таблица блюд (Авалонский омлет 7.0–7.3 в топе + поиск всех блюд, RRR, налог станка, лучший город продажи, серебро/фокус, инлайн-ввод цен).
+    - `enchant.html`: Secondary — слоты `96 / 192 / 288 / 384`, поиск предмета или своя цена, таблица `.0→.3`.
+    - `overrides.html`: управление командными оверрайдами цен.
+- [ ] **Prod-роутинг и Telegram (`Caddyfile`, `tg_formatting.py`, `app/workers/tg/handlers/market.py`):**
+  - `Caddyfile`: открыть `/login`, `/dashboard`, `/dashboard/*`, `/static/*`, `/api/v1/auth/*`, `/api/v1/math/*` (помимо `/health` и `/*/*.ingest`); `/docs`, `/openapi.json` и внутренние `/api/v1/*` по-прежнему `404`.
+  - Telegram: **ТОЛЬКО** `/food [запрос]` (соусы + Авалонский омлет 7.0–7.3 / выбранное блюдо) и `/ench <слот или предмет> [тир] [цена]` (`96/192/288/384`), без `/run` и без лишних алертов.
+- [ ] **Тесты и приёмка 7.4:** `tests/unit/test_tg_formatting.py`, `tests/integration/test_stage74_regressions.py`, `docker compose --profile prod config --quiet`, полный Quality Gate, read-only `Stage 7.4 Code Reviewer` (`VERDICT: APPROVE`), обновление `PROGRESS.md`, коммит и пуш в `origin/dev`.
+
+#### Финальный мульти-субагентный аудит (после Этапа 7.4, перед мёрджем в `main`)
+- [ ] Запустить 4 независимых read-only субагента параллельно:
+  1. **Domain & Math Auditor** (формулы, каскад цен, отсечка мусора, дрейф BM, RRR).
+  2. **Security & Auth Auditor** (JWT/Refresh rotation + family revocation, `scrypt`, cookies, CSRF, rate-limit, XSS, `Caddyfile`).
+  3. **DB, Performance & 1 GB VPS Auditor** (N+1, индексы, потоковая память `items.xml`, TTL-чистка `aodp_price_snapshots` и `refresh_tokens`, RAM `api`).
+  4. **Real Player UX & E2E Flow Auditor** (полный сценарий «ты на BM + друг крафтит + омлеты + `/food`/`/ench`»).
+- [ ] Закрыть найденные критичные/высокие проблемы, провести живую проверку на 2 окнах Chrome + `albiondata-client.exe` + Telegram.

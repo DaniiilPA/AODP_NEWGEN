@@ -737,7 +737,7 @@ async def _run_main() -> None:
     async def _on_resolved(raw: bytes) -> None:
         await notifier.handle_resolved_event_bytes(raw)
 
-    heartbeat_path = Path("/tmp/healthy")
+    heartbeat_path = Path("/tmp/healthy")  # noqa: S108
 
     async def _heartbeat_loop() -> None:
         while not stop_event.is_set():

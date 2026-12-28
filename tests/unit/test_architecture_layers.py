@@ -52,6 +52,7 @@ def test_core_layer_has_no_framework_or_upper_layer_imports() -> None:
         "aiogram",
         "nats",
         "httpx",
+        "jinja2",
         "app.api",
         "app.services",
         "app.repositories",
@@ -62,6 +63,9 @@ def test_core_layer_has_no_framework_or_upper_layer_imports() -> None:
     for py_file in _iter_python_files("core"):
         hits = _has_prefix(_collect_imported_modules(py_file), forbidden)
         assert not hits, f"{py_file.relative_to(APP_ROOT)} leaks forbidden imports: {hits}"
+        if py_file.name != "security.py":
+            jwt_hits = _has_prefix(_collect_imported_modules(py_file), ("jwt",))
+            assert not jwt_hits, f"{py_file.relative_to(APP_ROOT)} must not import jwt outside app/core/security.py"
 
 
 def test_schemas_layer_has_no_db_or_transport_imports() -> None:
@@ -71,6 +75,8 @@ def test_schemas_layer_has_no_db_or_transport_imports() -> None:
         "sqlalchemy",
         "aiogram",
         "nats",
+        "jinja2",
+        "jwt",
         "app.api",
         "app.services",
         "app.repositories",
@@ -89,6 +95,8 @@ def test_repositories_layer_has_no_upper_layer_imports() -> None:
         "starlette",
         "aiogram",
         "nats",
+        "jinja2",
+        "jwt",
         "app.api",
         "app.services",
         "app.workers",
@@ -104,6 +112,7 @@ def test_services_layer_has_no_transport_or_worker_imports() -> None:
         "fastapi",
         "starlette",
         "aiogram",
+        "jinja2",
         "app.api",
         "app.workers",
     )
@@ -126,6 +135,9 @@ def test_api_and_workers_do_not_execute_direct_sql_queries() -> None:
         for py_file in _iter_python_files(subdir):
             hits = _has_prefix(_collect_imported_modules(py_file), forbidden)
             assert not hits, f"{py_file.relative_to(APP_ROOT)} executes direct SQL: {hits}"
+    for py_file in _iter_python_files("workers"):
+        web_hits = _has_prefix(_collect_imported_modules(py_file), ("jinja2", "jwt"))
+        assert not web_hits, f"{py_file.relative_to(APP_ROOT)} must not import jinja2/jwt: {web_hits}"
 
 
 def test_aiogram_only_imported_in_tg_notifier() -> None:
@@ -181,6 +193,20 @@ def test_schemas_have_no_mutable_list_or_dict_defaults() -> None:
                                 raise AssertionError(
                                     f"Mutable Field(default=...) in {py_file.name}:{stmt.lineno} ({node.name})"
                                 )
+
+
+def test_no_jinja2_autoescape_disabled() -> None:
+    """Ensure Jinja2 autoescape is never explicitly disabled anywhere in ``app/``."""
+    for py_file in sorted(APP_ROOT.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg == "autoescape" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                    raise AssertionError(
+                        f"Jinja2 autoescape=False found in {py_file.relative_to(APP_ROOT)}:{node.lineno}"
+                    )
 
 
 def test_exceptions_inherit_from_app_exception() -> None:

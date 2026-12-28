@@ -791,7 +791,8 @@ class TrackingRepository:
         await self._session.execute(stmt)
         await self._session.flush()
         row = await self._session.get(IgnoredItem, (item_id, location_id))
-        assert row is not None
+        if row is None:
+            raise RuntimeError(f"IgnoredItem ({item_id}, {location_id}) missing after upsert")
         return row
 
     async def remove_ignored_item(self, *, item_id: str, location_id: str) -> bool:

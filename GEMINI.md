@@ -48,13 +48,13 @@ Enforced automatically by `tests/unit/test_architecture_layers.py`. Never bypass
 
 | Layer | Allowed | Forbidden |
 | :--- | :--- | :--- |
-| `app/core/` | stdlib, `pydantic_settings`, `decimal` | `fastapi`, `starlette`, `sqlalchemy`, `aiogram`, `nats`, `httpx`, `app.api`, `app.services`, `app.repositories`, `app.db`, `app.workers`, `app.infra` |
-| `app/schemas/` | stdlib, `pydantic` | `fastapi`, `starlette`, `sqlalchemy`, `aiogram`, `nats`, `app.api`, `app.services`, `app.repositories`, `app.db`, `app.workers`, `app.infra`; mutable defaults (`= []`, `= {}`, `= set()`) |
-| `app/repositories/` | `sqlalchemy`, `app.db`, `app.core`, `app.schemas` | `fastapi`, `starlette`, `aiogram`, `nats`, `app.api`, `app.services`, `app.workers`, `app.infra` |
-| `app/services/` | `app.core`, `app.schemas`, `app.repositories`, `app.infra` (via protocols/interfaces) | `fastapi`, `starlette`, `aiogram`, `app.api`, `app.workers` |
-| `app/api/` | `fastapi`, `app.services`, `app.schemas`, `app.core`, `app.db.session` | direct `sqlalchemy.select`, `insert`, `update`, `delete`, `text`, `desc`, `func` |
-| `app/workers/` | `app.services`, `app.infra`, `app.schemas`, `app.core`, `app.db.session` (`aiogram` only in `app/workers/tg/` and `tg_notifier.py`) | direct `sqlalchemy.select`, `insert`, `update`, `delete`, `text`, `desc`, `func` |
-| All `app/` | — | top-level `logging.basicConfig()` (only inside `__main__` or lifespan) |
+| `app/core/` | stdlib, `pydantic_settings`, `decimal` (`jwt` only in `app/core/security.py`) | `fastapi`, `starlette`, `sqlalchemy`, `aiogram`, `nats`, `httpx`, `jinja2`, `app.api`, `app.services`, `app.repositories`, `app.db`, `app.workers`, `app.infra` (`jwt` also forbidden in `app/core/math_engine/`) |
+| `app/schemas/` | stdlib, `pydantic` | `fastapi`, `starlette`, `sqlalchemy`, `aiogram`, `nats`, `jinja2`, `jwt`, `app.api`, `app.services`, `app.repositories`, `app.db`, `app.workers`, `app.infra`; mutable defaults (`= []`, `= {}`, `= set()`) |
+| `app/repositories/` | `sqlalchemy`, `app.db`, `app.core`, `app.schemas` | `fastapi`, `starlette`, `aiogram`, `nats`, `jinja2`, `jwt`, `app.api`, `app.services`, `app.workers`, `app.infra` |
+| `app/services/` | `app.core`, `app.schemas`, `app.repositories`, `app.infra` (via protocols/interfaces) | `fastapi`, `starlette`, `aiogram`, `jinja2`, `app.api`, `app.workers` |
+| `app/api/` | `fastapi`, `app.services`, `app.schemas`, `app.core`, `app.db.session` (`jinja2` with `autoescape=True` only for dashboard HTML) | direct `sqlalchemy.select`, `insert`, `update`, `delete`, `text`, `desc`, `func`; Jinja2 `autoescape=False` |
+| `app/workers/` | `app.services`, `app.infra`, `app.schemas`, `app.core`, `app.db.session` (`aiogram` only in `app/workers/tg/` and `tg_notifier.py`) | direct `sqlalchemy.select`, `insert`, `update`, `delete`, `text`, `desc`, `func`; `jinja2`, `jwt` |
+| All `app/` | — | top-level `logging.basicConfig()` (only inside `__main__` or lifespan); `jinja2` `autoescape=False` |
 
 ## Domain & Safety Invariants
 
@@ -64,8 +64,9 @@ Enforced automatically by `tests/unit/test_architecture_layers.py`. Never bypass
 4. **Price Normalization:** Verify `UnitPriceSilver` scaling against live Stage 0 fixtures before locking normalization logic in `app/core/normalization.py`. Store normalized whole-silver `BIGINT` values in `market_orders.unit_price`.
 5. **Undercut Sensitivity:** Alert on **ANY** price undercut (`>= 1` silver: `competitor.unit_price > my_price` for buy/`request`, `competitor.unit_price < my_price` for sell/`offer` with matching quality rules). Competitor item quantity does **NOT** matter (any `amount >= 1` triggers). Exclude the user's own order when `my_order_id` is known.
 6. **Own-Order Auto-Sync:** Design ingestion around private endpoint `POST /<INGEST_SECRET>/myorders.ingest` (future tiny fork of `albiondata-client` hooking `opAuctionGetMyOpenRequests` / `opAuctionGetMyOpenOffers` / `opAuctionGetMyOpenAuctions`), while keeping manual/REST CRUD fallback so `order-watcher` works before the Go fork exists.
-7. **Security:** Validate client ingest tokens (`INGEST_SECRETS` / fallback `INGEST_SECRET`) using `hmac.compare_digest`. Never log tokens, secrets, or full secret ingest URLs. Enforce HTTP request body size limits on ingest endpoints. Expose only `/*.ingest` (and `/health`) publicly in Caddy/prod (block `/api/v1/*` and `/docs`). Restrict Telegram bot access strictly to `TELEGRAM_ALLOWED_CHAT_IDS`.
-8. **Configuration & Shell:** Read all settings via `app/core/config.py`. On Windows PowerShell 5.1, never use `&&` or `||` — chain commands with `;` and check `$LASTEXITCODE`.
+7. **Security & Auth:** Validate client ingest tokens (`INGEST_SECRETS` / fallback `INGEST_SECRET`) using `hmac.compare_digest`. Never log tokens, passwords, secrets, or full secret ingest URLs. Enforce HTTP request body size limits on ingest endpoints. Expose only approved routes (`/*.ingest`, `/health`, and authenticated `/login`, `/dashboard*`, `/static/*`, `/api/v1/auth/*`, `/api/v1/math/*`) in Caddy/prod (keep `/docs`, `/openapi.json`, and internal `/api/v1/*` blocked with `404`). Restrict Telegram bot access strictly to `TELEGRAM_ALLOWED_CHAT_IDS`. For Web UI Auth: hash passwords with `scrypt`, store refresh tokens only as SHA-256 hashes with rotation + family revocation on reuse, deliver tokens in `HttpOnly` + `SameSite` cookies (`Secure` in prod), enforce CSRF checks on state-changing routes and rate-limit `/login`, forbid default `JWT_SECRET_KEY` in `ENV=prod`, and never render untrusted DB/AODP strings via raw `innerHTML` (prevent XSS).
+8. **Math Engine & 1 GB VPS Hygiene:** Keep `app/core/math_engine/` pure using `Decimal`/integer silver (no float rounding drift). Write AODP REST fallback snapshots only to `aodp_price_snapshots` (never into `market_orders`), enforce URL chunking (`<= 2500` chars) and cooldowns, filter outlier/garbage buy orders without injecting fake zeroes, stream large game dumps (`items.xml` via `iterparse` + `elem.clear()`, `< 25 MB` RAM), and apply TTL cleanup to `aodp_price_snapshots` and expired/revoked `refresh_tokens`.
+9. **Configuration & Shell:** Read all settings via `app/core/config.py`. On Windows PowerShell 5.1, never use `&&` or `||` — chain commands with `;` and check `$LASTEXITCODE`.
 
 ## Mandatory Step Quality Gate (Strict Mode)
 

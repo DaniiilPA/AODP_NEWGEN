@@ -309,7 +309,7 @@ async def _run_main() -> None:
         history_ttl_days_daily=settings.HISTORY_TTL_DAYS_DAILY,
         gold_ttl_days=settings.GOLD_TTL_DAYS,
         done_order_ttl_days=settings.DONE_ORDER_TTL_DAYS,
-        heartbeat_path=Path("/tmp/healthy"),
+        heartbeat_path=Path("/tmp/healthy"),  # noqa: S108
     )
     try:
         await worker.run(stop_event)

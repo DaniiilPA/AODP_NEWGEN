@@ -156,7 +156,7 @@ async def _run_main() -> None:
     worker = OrderWatcherWorker(
         session_factory=get_session_factory(),
         event_bus=NatsEventBus(settings.LOCAL_NATS_URL, on_reconnect=_on_reconnect),
-        heartbeat_path=Path("/tmp/healthy"),
+        heartbeat_path=Path("/tmp/healthy"),  # noqa: S108
     )
     worker_ref.append(worker)
     try:

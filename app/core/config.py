@@ -12,8 +12,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 AlbionServer = Literal["europe", "west", "east"]
 AppEnv = Literal["dev", "prod"]
 
-_PLACEHOLDER_INGEST_SECRET = "change-me-to-a-long-random-secret-at-least-32-chars"
-_DEFAULT_DB_PASSWORD = "postgrespassword"
+_PLACEHOLDER_INGEST_SECRET = "change-me-to-a-long-random-secret-at-least-32-chars"  # noqa: S105
+_DEFAULT_DB_PASSWORD = "postgrespassword"  # noqa: S105
 
 DEFAULT_AODP_NATS_PORTS: dict[AlbionServer, int] = {
     "west": 4222,

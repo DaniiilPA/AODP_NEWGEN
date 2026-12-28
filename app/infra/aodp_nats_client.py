@@ -155,8 +155,9 @@ class AodpNatsClient:
                 )
                 await asyncio.sleep(delay)
         if self._client is None:
-            assert last_exc is not None
-            raise last_exc
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("AODP NATS client failed to initialize without an exception")
         await self._client.subscribe(
             SUBJECT_MARKET_ORDERS,
             cb=_handle_order,

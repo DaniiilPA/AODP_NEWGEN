@@ -129,8 +129,9 @@ class NatsEventBus:
                     delay,
                 )
                 await asyncio.sleep(delay)
-        assert last_exc is not None
-        raise last_exc
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Internal NATS connect failed without an exception")
 
     async def close(self) -> None:
         """Drain and close the internal NATS connection cleanly."""
