@@ -1,0 +1,71 @@
+from decimal import Decimal
+
+import pytest
+
+from app.core.math_engine.enchanting import (
+    detect_enchant_slot,
+    enchant_material_item_id,
+    evaluate_enchanting,
+)
+from app.core.math_engine.types import ComponentPriceQuote, MarketTaxConfig
+
+
+def _q(item_id: str, price: int) -> ComponentPriceQuote:
+    return ComponentPriceQuote(
+        item_id=item_id,
+        unit_price=price,
+        effective_buy_price=price,
+        source="postgres",
+        strategy="average",
+        is_missing=False,
+    )
+
+
+def test_detect_enchant_slot_for_all_four_groups() -> None:
+    assert detect_enchant_slot("T6_CAPEITEM_FW_THETFORD@2") == 96
+    assert detect_enchant_slot("T6_HEAD_PLATE_SET1") == 96
+    assert detect_enchant_slot("T6_SHOES_LEATHER_SET2") == 96
+    assert detect_enchant_slot("T6_OFF_SHIELD") == 96
+    assert detect_enchant_slot("T6_ARMOR_PLATE_HELL@3") == 192
+    assert detect_enchant_slot("T6_BAG@1") == 192
+    assert detect_enchant_slot("T6_MAIN_SWORD") == 288
+    assert detect_enchant_slot("T6_2H_BOW@2") == 384
+    assert detect_enchant_slot("T6_CAPEITEM_FW_THETFORD_BP") is None
+    assert detect_enchant_slot("T6_ARTEFACT_2H_BOW") is None
+    assert detect_enchant_slot("T6_MEAL_OMELETTE") is None
+
+
+def test_evaluate_enchanting_192_armor_and_validation() -> None:
+    materials = {
+        "T6_RUNE": _q("T6_RUNE", 100),
+        "T6_SOUL": _q("T6_SOUL", 250),
+        "T6_RELIC": _q("T6_RELIC", 1000),
+    }
+    tax = MarketTaxConfig(is_premium=True)
+    ev = evaluate_enchanting(
+        tier=6,
+        artifact_count=192,
+        item_prices_by_enchant={0: 100_000, 1: 140_000, 2: 200_000, 3: 450_000},
+        material_prices=materials,
+        tax=tax,
+    )
+    assert len(ev.steps) == 4
+    s01, s12, s23, s03 = ev.steps
+
+    assert s01.materials_cost == 19_200
+    assert s01.total_cost == 119_200
+    assert s01.savings_vs_buying_target == 20_800
+    # net_sell = 140_000 * 0.935 = 130_900 -> profit = 11_700
+    assert s01.profit_vs_market == 11_700
+
+    assert s12.materials_cost == 48_000
+    assert s23.materials_cost == 192_000
+    assert s03.materials_cost == 19_200 + 48_000 + 192_000
+    assert s03.total_cost == 359_200
+    assert s03.savings_vs_buying_target == 90_800
+    assert s03.roi_pct == Decimal("17.14")
+
+    with pytest.raises(ValueError):
+        enchant_material_item_id(3, 1)
+    with pytest.raises(ValueError):
+        evaluate_enchanting(6, 100, item_prices_by_enchant={}, material_prices={}, tax=tax)

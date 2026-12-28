@@ -1,26 +1,38 @@
-"""HTTP client for downloading official ``ao-bin-dumps`` catalog files."""
+"""HTTP client for downloading official ``ao-bin-dumps`` catalog and recipe files."""
 
+from __future__ import annotations
+
+import asyncio
 import json
+import tempfile
 from typing import Any
 
 import httpx
 
+from app.core.math_engine.recipe_parser import parse_items_xml_recipes
+from app.core.math_engine.types import CraftRecipeSpec
+
 ITEMS_JSON_URL = "https://raw.githubusercontent.com/ao-data/ao-bin-dumps/master/formatted/items.json"
 WORLD_TXT_URL = "https://raw.githubusercontent.com/ao-data/ao-bin-dumps/master/formatted/world.txt"
+ITEMS_XML_URL = "https://raw.githubusercontent.com/ao-data/ao-bin-dumps/master/items.xml"
+
+_XML_SPOOL_MAX_BYTES = 2 * 1024 * 1024
 
 
 class DumpsFetcher:
-    """Async fetcher for ``items.json`` and ``world.txt`` from GitHub."""
+    """Async fetcher for ``items.json``, ``world.txt``, and streaming ``items.xml``."""
 
     def __init__(
         self,
         *,
         items_url: str = ITEMS_JSON_URL,
         world_url: str = WORLD_TXT_URL,
+        items_xml_url: str = ITEMS_XML_URL,
         timeout_seconds: float = 60.0,
     ) -> None:
         self._items_url = items_url
         self._world_url = world_url
+        self._items_xml_url = items_xml_url
         self._timeout = timeout_seconds
 
     async def fetch_items_json(self) -> list[dict[str, Any]]:
@@ -39,3 +51,16 @@ class DumpsFetcher:
             response = await client.get(self._world_url)
             response.raise_for_status()
             return response.text
+
+    async def fetch_items_xml_recipes(self) -> list[CraftRecipeSpec]:
+        """Stream ``items.xml`` to a bounded spooled temp file and parse recipes with < 25 MB RAM."""
+        with tempfile.SpooledTemporaryFile(max_size=_XML_SPOOL_MAX_BYTES, mode="w+b") as spool:
+            async with (
+                httpx.AsyncClient(timeout=self._timeout, follow_redirects=True) as client,
+                client.stream("GET", self._items_xml_url) as response,
+            ):
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes(chunk_size=65_536):
+                    spool.write(chunk)
+            spool.seek(0)
+            return await asyncio.to_thread(parse_items_xml_recipes, spool)  # type: ignore[arg-type]
