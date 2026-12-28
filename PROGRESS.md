@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`) и **весь Этап 7** (**7.1** `06ae5b2`, **7.2** `d1b8a8c` + фикс NATS timeout `309d9d5`, **7.3** `d1f2c83`, **7.4** — Alembic HEAD `c0a578656072`, `199` тестов / `80%` cov: Math Engine, `PriceResolver`, `AodpRestClient`, Auth в `HttpOnly` cookies + CSRF + rate-limit, Web UI `/login` + `/dashboard/*`, `Caddyfile`, Telegram `/food` и `/ench`) завершены на ветке `dev`. Впереди — **финальный аудит 4 параллельными read-only субагентами** (Domain & Math, Security & Auth, DB/Perf/1GB VPS, Real Player UX & E2E) перед мёрджем `dev → main` и живой проверкой.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`), **Этапы 7.1–7.4** (`06ae5b2`, `d1b8a8c`, `309d9d5`, `d1f2c83`, `7d34ea0`, Alembic HEAD `c0a578656072`, `199` тестов / `80%` cov) и **финальный 4-сторонний аудит** (0 BLOCKER, 10 HIGH, ключевые MEDIUM) завершены на ветке `dev`. Впереди — закрытие находок аудита в 2 чистых этапа: **Этап 7.5** (математика, свежесть AODP/BM, 1 GB VPS / БД / Auth hardening) → **Этап 7.6** (Web UI UX, поиск, Telegram `/food`+`/ench`, `/` редирект и `README.md`), затем мёрдж `dev → main` и живая проверка.
 
 ---
 
@@ -368,10 +368,47 @@
   - Telegram: добавлены **ТОЛЬКО** `/food [запрос]` (соусы + Авалонский омлет 7.0–7.3 / выбранное блюдо) и `/ench <слот или предмет> [тир] [цена]` (`96/192/288/384`, явная валидация `T4–T8`), зарегистрированы в `bot.set_my_commands`, без `/run` и лишних алертов.
 - [x] **Тесты и приёмка 7.4:** `tests/unit/test_tg_formatting.py`, `tests/integration/test_stage74_regressions.py` (редиректы `/login`/`/dashboard`, защита от open-redirect, XSS-экранирование, CSP/no-store заголовки, проверка 0 `.innerHTML`, `Caddyfile`, Telegram `/food` и `/ench`); `docker compose --profile prod config --quiet` PASS, `ruff check` (с `S`), `ruff format --check` (120 файлов), `mypy app` (75 файлов, 0 ошибок), `pytest tests/unit -q` (`130 passed`), `pytest --cov=app` (**`199 passed`, 80% покрытие**), `Stage 7.4 Code Reviewer` (**`VERDICT: APPROVE`**).
 
-#### Финальный мульти-субагентный аудит (после Этапа 7.4, перед мёрджем в `main`)
-- [ ] Запустить 4 независимых read-only субагента параллельно:
-  1. **Domain & Math Auditor** (формулы, каскад цен, отсечка мусора, дрейф BM, RRR).
-  2. **Security & Auth Auditor** (JWT/Refresh rotation + family revocation, `scrypt`, cookies, CSRF, rate-limit, XSS, `Caddyfile`).
-  3. **DB, Performance & 1 GB VPS Auditor** (N+1, индексы, потоковая память `items.xml`, TTL-чистка `aodp_price_snapshots` и `refresh_tokens`, RAM `api`).
-  4. **Real Player UX & E2E Flow Auditor** (полный сценарий «ты на BM + друг крафтит + омлеты + `/food`/`/ench`»).
-- [ ] Закрыть найденные критичные/высокие проблемы, провести живую проверку на 2 окнах Chrome + `albiondata-client.exe` + Telegram.
+#### Финальный мульти-субагентный аудит (после Этапа 7.4) — Готово ✅
+- [x] Проведены 4 независимых read-only аудита параллельно (результат: **0 BLOCKER**, 19/19 JS↔API контрактов совпадают, крипто/Auth/XSS/Caddy/pool чистые; найдено 10 HIGH + практические MEDIUM, разбиты на **Этап 7.5** и **Этап 7.6**):
+  1. **Domain & Math Auditor** — 0 BLOCKER, 4 HIGH, 5 MEDIUM.
+  2. **Security & Auth Auditor** — 0 BLOCKER, 0 HIGH, 4 MEDIUM.
+  3. **DB, Performance & 1 GB VPS Auditor** — 0 BLOCKER, 2 HIGH, 4 MEDIUM.
+  4. **Real Player UX & E2E Flow Auditor** — 0 BLOCKER, 5 HIGH, 4 MEDIUM.
+
+#### Этап 7.5 — Post-Audit Hardening (Часть 1): Математика, свежесть AODP/BM и 1 GB VPS / БД / Auth
+- [ ] **Свежесть цен AODP и защита от призраков на BM (`app/repositories/market_repo.py`, `app/repositories/math_repo.py`, `app/services/math_service.py`):**
+  - В `resolve_component_prices()` и `_resolve_sell_quotes_batch()` проверять реальные метки времени котировок (`buy_price_max_at >= cutoff` / `sell_price_min_at >= cutoff`, отбрасывая `None`/протухшие); `fetched_at` оставить строго для cooldown.
+  - В `get_bm_buy_orderbooks_batch()` ограничить возраст ордеров по `updated_at >= cutoff`, а в `calculate_capes_bm()` при наличии `latest_my` (`my_client`) не подмешивать устаревшие `aodp_nats`-ордера вне окна скана (или вычислять свежесть бакета честно по участвующим ордерам), чтобы старый Q2-призрак не светился `🟢 fresh`.
+- [ ] **Точность доменной математики (`app/core/math_engine/{capes,recipe_parser,cooking,enchanting}.py`, `app/services/math_service.py`, `app/api/math.py`, `app/schemas/math.py`):**
+  - `capes.py`: развести **Путь A** (прямая покупка `buy_base[e] + crest + N*token`) и **Путь B** (зачар `faction[e-1] + 96*mat[e]` / `base_eval.method == "enchant_base"`), чтобы UI честно помечал путь через зачар рунами/душами/реликами.
+  - `recipe_parser.py`: рекурсивный расчёт `item_value` во 2-м проходе через промежуточные крафтовые ингредиенты (рыбные соусы `T1_FISHSAUCE_LEVEL1..3`, мука/масло/хлеб при `explicit_iv == 0`), не наследовать слепо `.0` `explicit_iv` на `<enchantment>` при отличающемся составе ингредиентов (корректный налог станка на омлеты `7.1–7.3`).
+  - `cooking.py` & `math_service.py`: уважать ручной `price_overrides` на рыбные соусы (`buy_quote.source == "override"` главнее авто-крафта); отсекать аномально завышенный `best_sell` (`> 2.5 * median` при `>= 3` валидных городах); поддержать опциональный параметр `focus_cost_efficiency` (`base_focus * 0.5 ** (fce / 10000)`) в `GET /api/v1/math/cooking` и честно возвращать `amount_crafted`.
+  - `enchanting.py` & `math_service.py`: добавить переход **`.0 → .2`** (`(0, 2)`), исключить `_TOOL_` / `_GATHERER_` в `detect_enchant_slot()`, в `calculate_enchant()` передавать `quality=1` (без смешивания Q1 с Q4/Q5) и при `sell_tax_mode == "bm_fast_sell"` тянуть BM (`3003`) buy-ордера вместо королевского `sell_price_min`.
+  - `math_service.py` (`get_craft_run`): считать дрейф BM от живой себестоимости по `comp_quotes` + `components_json` (фоллбэк на `expected_unit_cost`) и суммировать некрафченное количество по `(item_id, quality_bucket)` across rows.
+- [ ] **1 GB VPS, БД, транзакции и Auth/Caddy hardening (`docker-compose.yml`, `Caddyfile`, `app/core/config.py`, `app/api/{auth,math}.py`, `app/services/{auth_service,math_service,catalog_service}.py`, `app/infra/aodp_rest_client.py`, `app/repositories/market_repo.py`):**
+  - `docker-compose.yml`: перебалансировать `mem_limit` 7 прод-контейнеров в `<= 896m` суммарно (`postgres: 256m`, `api: 192m`, `ingestor: 128m`, `notifier: 128m`, `watcher: 112m`, `caddy: 48m` + `GOMEMLIMIT=32MiB`, `nats: 32m`); заменить healthcheck `api` на лёгкий `socket` HTTP-чек.
+  - `auth_service.py` & `auth.py` & `config.py`: `_SCRYPT_SEMAPHORE = asyncio.Semaphore(1)`, отпускать DB-транзакцию до `scrypt`, перевести строгий лимит `LoginRateLimiter` (`5/15m`) на пару `(client_ip, username)` (защита от удалённого DoS-лока чужого аккаунта), добавить `TRUSTED_PROXY_IPS` + объединение `getlist("x-forwarded-for")` справа налево с `ipaddress.ip_address(...)`, добавить `Cache-Control: no-store` на `/logout` и `/logout-all`.
+  - `math.py` & `math_service.py` & `aodp_rest_client.py`: закрывать/отпускать DB-транзакцию до внешнего HTTP-вызова `aodp_client.fetch_prices(...)`, защитить `AodpCooldownTracker` от параллельной гонки (in-flight guard), ограничить размер тела ответа AODP (`<= 4 MiB` на чанк) и общий wall-clock таймаут; разрешить `force=True` в `/api/v1/math/refresh-aodp` только `admin`.
+  - `market_repo.py` (`get_daily_volumes_batch`): добавить `MarketHistory.quality.in_((1, 2, 3, 4, 5))` для индексного seek по PK `market_histories`.
+  - `catalog_service.py`: не держать открытую write-транзакцию `items`/`locations` во время 60с скачивания `items.xml`.
+  - `Caddyfile`: добавить `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, редакцию `request>headers>X-Csrf-Token` в логах и пропустить `path /`.
+- [ ] **Тесты и приёмка 7.5:** unit + integration тесты на все правки (включая `test_stage75_regressions.py` на `albion_db_test`), `docker compose --profile prod config --quiet`, `ruff check`, `ruff format --check`, `mypy app`, `pytest --cov=app`, read-only `Stage 7.5 Code Reviewer` (`VERDICT: APPROVE`), обновление `PROGRESS.md`, коммит и пуш в `origin/dev`.
+
+#### Этап 7.6 — Post-Audit Hardening (Часть 2): Web UI UX, Поиск, Telegram `/food` + `/ench` и Day-0 документация
+- [ ] **Cooking Web UI и AODP Checklist (`app/services/math_service.py`, `app/schemas/math.py`, `app/web/templates/cooking.html`, `app/web/static/dashboard.js`):**
+  - В `calculate_cooking()` заменить substring-поиск на `parse_item_search_query(query)` (поддержка `омлет 7.2`, `рагу 8.1`, RU/EN/ID) и различать пустой каталог vs `0` совпадений по запросу.
+  - Включить недостающих 16 рыб `T1–T8`, `T1_FISHSAUCE_LEVEL1..3` и блюда с пустым `best_sell_price` в список для кнопки **«Дотянуть из AODP»** в Еде.
+  - В `cooking.html` / `dashboard.js`: добавить ввод/пресет **Фокус / FCE (спека)**, кнопку сброса дельты филе (`0`), отображение города лучшей рыбы (`opt.location_name`) и локализованного названия в `fillet-summary`, отображение цены `T1_SEAWEED` (с оверрайдом) в блоке соусов, динамический размер батча `×{amount_crafted}` вместо захардкоженных `10 шт`.
+- [ ] **Enchanting Web UI и Telegram `/ench` + `/food` (`app/web/templates/enchant.html`, `app/web/static/dashboard.js`, `app/workers/tg/handlers/market.py`, `app/core/tg_formatting.py`, `app/core/catalog_parser.py`):**
+  - В `enchant.html` / `dashboard.js`: при смене `#ench-tier` сбрасывать/синхронизировать `#ench-item-id`; при выборе предмета из поиска сбрасывать `#ench-base-price` и отфильтровывать незачаровываемые/не-`T4–T8` предметы; выводить переход **`.0 → .2`**; добавить кнопку **«Дотянуть из AODP»** (руны/души/релики + выбранный предмет) и галочку **«Мои buy-ордера»**.
+  - В Telegram `/ench`: парсить цену через `parse_silver_input(" ".join(tokens[2:]))` (поддержка `135 000`), поддержать одиночный токен тира `4..8` (или фильтровать кандидатов строго по `4 <= tier <= 8` и `detect_enchant_slot(...) is not None` без падения на `T2_CAPE`/артефактах); в `format_enchant_card()` показывать и экономию, и чистый `profit_vs_market`.
+  - В `format_food_card()`: передавать `amount_crafted` и выводить реальный размер батча `×{amount_crafted}` вместо захардкоженного `батч 10 шт.`.
+- [ ] **Web UI мульти-вкладки, удобство и Overrides (`app/web/static/dashboard.js`, `app/web/templates/{capes,overrides}.html`):**
+  - Кросс-вкладочная сериализация `POST /api/v1/auth/refresh` через `navigator.locks.request("albion-auth-refresh", ...)` + метка последнего рефреша в `localStorage` (исключает ложный family revocation при 2+ вкладках на 15-й минуте).
+  - Авто-пересчёт при `change` селектов/чекбоксов и `Enter` в инпутах; `window.confirm(...)` на **«Очистить ходку»**; дизейбл **`+ В ходку`** на время POST; чтение `data.detail` (фоллбэк к `data.message`) в `apiJson`; в раскрытии плаща — заглушка `"Нет прибыльных ордеров на BM"`, показ `path_a_cost` / `path_b_cost` и `drift.current_best_buy`.
+  - Во вкладке `/dashboard/overrides`: поиск предмета по имени через `/api/v1/math/items/search`, локализованные названия предметов/городов и подсказка, что оверрайды применяются к ценам закупки компонентов.
+- [ ] **Root `/` и Day-0 документация (`app/api/dashboard.py`, `README.md`):**
+  - В `app/api/dashboard.py`: добавить `GET /` → `303 /dashboard/capes`.
+  - В `README.md`: задокументировать обязательный `JWT_SECRET_KEY`, `scripts/sync_catalog.py`, `scripts/manage_users.py create`, URL `/login` и `/dashboard`, Telegram `/food` и `/ench`, обновлённый `Caddyfile` и рекомендацию 1–2 GB swap для 1 GB VPS.
+- [ ] **Тесты и приёмка 7.6:** расширить unit/integration тесты (`test_stage76_regressions.py` + `test_tg_formatting.py` + `test_catalog_parsing.py`), `docker compose --profile prod config --quiet`, `ruff check`, `ruff format --check`, `mypy app`, `pytest --cov=app`, read-only `Stage 7.6 Code Reviewer` (`VERDICT: APPROVE`), обновление `PROGRESS.md`, коммит и пуш в `origin/dev`.
+- [ ] **Финал после 7.6:** мёрдж `dev → main` и живая проверка на 2 окнах Chrome + `albiondata-client.exe` + Telegram.
