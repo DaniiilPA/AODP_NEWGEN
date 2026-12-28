@@ -237,6 +237,19 @@ class EnchantStepDTO(BaseModel):
     missing_items: list[str] = Field(default_factory=list)
 
 
+class EnchantMyBuyOrderDTO(BaseModel):
+    """Active team BUY order matching enchanting materials or the selected base item."""
+
+    item_id: str
+    display_name_ru: str | None = None
+    display_name_en: str | None = None
+    location_id: str
+    location_name: str
+    my_price: int
+    my_amount: int | None = None
+    character_name: str | None = None
+
+
 class EnchantResponse(BaseModel):
     """Response payload for ``GET /api/v1/math/enchant``."""
 
@@ -250,6 +263,7 @@ class EnchantResponse(BaseModel):
     soul_quote: ComponentQuoteDTO
     relic_quote: ComponentQuoteDTO
     steps: list[EnchantStepDTO] = Field(default_factory=list)
+    my_buy_orders: list[EnchantMyBuyOrderDTO] = Field(default_factory=list)
 
 
 class RefreshAodpRequest(BaseModel):
@@ -293,6 +307,7 @@ class CraftRunItemUpdate(BaseModel):
     """Partial update payload for ``PATCH /api/v1/math/run/items/{id}``."""
 
     quantity: int | None = Field(default=None, ge=1, le=100_000)
+    is_bought: bool | None = None
     is_crafted: bool | None = None
 
 
@@ -325,6 +340,10 @@ class CraftRunItemResponse(BaseModel):
     expected_unit_cost: int
     expected_unit_sell: int
     expected_total_profit: int
+    live_unit_cost: int | None = None
+    live_total_profit: int | None = None
+    combined_planned_qty: int | None = None
+    is_bought: bool = False
     is_crafted: bool
     created_by: str | None = None
     created_at: datetime
@@ -358,6 +377,9 @@ class CraftRunResponse(BaseModel):
     total_expected_cost: int
     total_expected_revenue: int
     total_expected_profit: int
+    remaining_shopping_cost: int = 0
+    live_total_cost: int = 0
+    live_total_profit: int = 0
     drifted_count: int
 
 

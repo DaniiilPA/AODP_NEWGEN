@@ -97,6 +97,7 @@ class CraftRunItem(Base):
     expected_unit_cost: Mapped[int] = mapped_column(BigInteger, nullable=False)
     expected_unit_sell: Mapped[int] = mapped_column(BigInteger, nullable=False)
     expected_total_profit: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    is_bought: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     is_crafted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

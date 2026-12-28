@@ -38,11 +38,13 @@ class OrderWatcherWorker:
         session_factory: async_sessionmaker[AsyncSession],
         event_bus: EventBus,
         cache_refresh_interval_seconds: float = 60.0,
+        heartbeat_interval_seconds: float = 30.0,
         heartbeat_path: Path = DEFAULT_HEARTBEAT_PATH,
     ) -> None:
         self._session_factory = session_factory
         self._event_bus = event_bus
         self._cache_refresh_interval = cache_refresh_interval_seconds
+        self._heartbeat_interval = heartbeat_interval_seconds
         self._heartbeat_path = heartbeat_path
         self._lock = asyncio.Lock()
         self._watcher = OrderWatcherService(event_bus)
@@ -114,6 +116,15 @@ class OrderWatcherWorker:
             except Exception:
                 logger.exception("Error during periodic order-watcher cache refresh.")
 
+    async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self._heartbeat_interval)
+            if stop_event.is_set():
+                break
+            if self._event_bus.is_connected:
+                touch_heartbeat(self._heartbeat_path)
+
     async def run(self, stop_event: asyncio.Event) -> None:
         """Connect to local NATS, subscribe first (no missed events), warm cache, and wait."""
 
@@ -124,6 +135,7 @@ class OrderWatcherWorker:
             await self.handle_tracked_changed_bytes(raw)
 
         refresh_task: asyncio.Task[None] | None = None
+        heartbeat_task: asyncio.Task[None] | None = None
         try:
             await self._event_bus.connect()
             # Subscribe BEFORE warming cache so changes occurring during load are not missed.
@@ -132,11 +144,14 @@ class OrderWatcherWorker:
             await self.reload_cache(recheck=True)
             touch_heartbeat(self._heartbeat_path)
             refresh_task = asyncio.create_task(self._periodic_refresh_loop(stop_event))
+            heartbeat_task = asyncio.create_task(self._heartbeat_loop(stop_event))
             await stop_event.wait()
         finally:
-            if refresh_task is not None:
-                refresh_task.cancel()
-                await asyncio.gather(refresh_task, return_exceptions=True)
+            tasks = [t for t in (refresh_task, heartbeat_task) if t is not None]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             await self._event_bus.close()
 
 

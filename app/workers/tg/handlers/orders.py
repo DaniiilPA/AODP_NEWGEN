@@ -44,7 +44,7 @@ from app.schemas.tracking import IgnoredItemCreate, TrackedOrderCreate, TrackedO
 from app.services.market_service import MarketService
 from app.services.order_watcher_service import TrackedOrderService
 from app.workers.tg.callbacks import IgnoredCB, OrderItemCB, OrdersNavCB, WatchCB
-from app.workers.tg.fsm import clear_input_state, parse_silver_input
+from app.workers.tg.fsm import _TRANSIENT_INPUT_KEYS, clear_input_state, parse_silver_input
 from app.workers.tg.keyboards import (
     build_ignored_keyboard,
     build_order_detail_keyboard,
@@ -251,18 +251,7 @@ def build_orders_router(
     async def cmd_cancel(message: Message, state: FSMContext) -> None:
         current_state = await state.get_state()
         data = await state.get_data()
-        had_active = current_state is not None or any(
-            k in data
-            for k in (
-                "tracked_id",
-                "original_price",
-                "watch_candidates",
-                "item_id",
-                "location_id",
-                "auction_type",
-                "quality",
-            )
-        )
+        had_active = current_state is not None or any(k in data for k in _TRANSIENT_INPUT_KEYS)
         await clear_input_state(state)
         await message.answer("Отменено." if had_active else "Нет активного ввода.")
 
@@ -296,7 +285,7 @@ def build_orders_router(
         if msg_id is not None:
             raw_candidates = by_msg.get(str(msg_id))
         if raw_candidates is None and not by_msg:
-            raw_candidates = data.get("ignored_candidates", [])
+            raw_candidates = data.get("ignored_candidates")
         if raw_candidates is None:
             await callback.answer("Список устарел, повтори /ignored", show_alert=True)
             return

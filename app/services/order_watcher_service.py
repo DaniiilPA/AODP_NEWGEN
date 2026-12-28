@@ -32,7 +32,6 @@ from app.schemas.events import (
     TrackedResolvedEvent,
 )
 from app.schemas.tracking import (
-    ClientHeartbeatResponse,
     IgnoredItemCreate,
     IgnoredItemResponse,
     MyOrdersSyncResponse,
@@ -406,11 +405,6 @@ class TrackedOrderService:
     ) -> None:
         """Record client ingest activity timestamp for ``/status``."""
         await self._repo.record_heartbeat(client_label=client_label, endpoint=endpoint, now=now or datetime.now(UTC))
-
-    async def list_client_heartbeats(self) -> list[ClientHeartbeatResponse]:
-        """Return latest heartbeat entries for all configured ingest clients."""
-        rows = await self._repo.list_heartbeats()
-        return [ClientHeartbeatResponse.model_validate(row) for row in rows]
 
     async def notify_changed(self, reason: str, *, now: datetime | None = None) -> None:
         """Publish ``albion.tracked.changed`` so ``order-watcher`` refreshes its cache."""

@@ -2,7 +2,6 @@ from app.core.math_engine.capes import (
     ALL_CAPE_FACTIONS,
     CAPE_FACTIONS_BY_KEY,
     aggregate_craft_run_shopping,
-    evaluate_base_cape_chain,
     evaluate_faction_cape_chain,
     evaluate_run_item_drift,
     required_cape_component_ids,
@@ -47,32 +46,6 @@ def test_all_14_cape_factions_and_verified_token_counts() -> None:
     assert "T5_CAPEITEM_SMUGGLER_BP" in needed_t5_t6
     assert "QUESTITEM_TOKEN_AVALON" in needed_t5_t6
     assert "QUESTITEM_TOKEN_MISTS" in needed_t5_t6
-
-
-def test_base_cape_chain_picks_cheaper_of_buy_vs_enchant_and_falls_back() -> None:
-    prices = {
-        "T5_CAPE": _q("T5_CAPE", 10_000),
-        "T5_CAPE@1": _q("T5_CAPE@1", 25_000),  # expensive vs enchant (10_000 + 96*100 = 19_600)
-        "T5_CAPE@2": _q("T5_CAPE@2", 22_000),  # cheaper than enchant (19_600 + 96*200 = 38_800)
-        # T5_CAPE@3 missing -> must fall back to enchanting T5_CAPE@2 + 96*T5_RELIC
-        "T5_RUNE": _q("T5_RUNE", 100),
-        "T5_SOUL": _q("T5_SOUL", 200),
-        "T5_RELIC": _q("T5_RELIC", 300),
-    }
-    chain = evaluate_base_cape_chain(5, prices)
-
-    assert chain[0].method == "buy_base"
-    assert chain[0].unit_cost == 10_000
-
-    assert chain[1].method == "enchant_base"
-    assert chain[1].unit_cost == 19_600
-
-    assert chain[2].method == "buy_base"
-    assert chain[2].unit_cost == 22_000
-
-    assert chain[3].method == "enchant_base"
-    assert chain[3].unit_cost == 22_000 + 96 * 300
-    assert {c.item_id: c.count for c in chain[3].components} == {"T5_CAPE@2": 1, "T5_RELIC": 96}
 
 
 def test_faction_cape_chain_path_a_vs_path_b_and_missing_fallback() -> None:

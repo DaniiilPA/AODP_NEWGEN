@@ -132,13 +132,13 @@ class Settings(BaseSettings):
     _cached_trusted_proxies: tuple[IpNetwork, ...] | None = PrivateAttr(default=None)
     _cached_trusted_proxies_raw: str | None = PrivateAttr(default=None)
 
-    ORDER_TTL_HOURS: int = Field(default=48, ge=1)
+    ORDER_TTL_HOURS: int = Field(default=24, ge=1)
     COMPETITOR_FRESHNESS_MINUTES: int = Field(default=30, ge=1)
     MY_CLIENT_PRIORITY_MINUTES: int = Field(default=10, ge=1)
-    HISTORY_TTL_DAYS_INTRADAY: int = Field(default=14, ge=1)
-    HISTORY_TTL_DAYS_DAILY: int = Field(default=60, ge=1)
-    GOLD_TTL_DAYS: int = Field(default=90, ge=1)
-    DONE_ORDER_TTL_DAYS: int = Field(default=30, ge=1)
+    HISTORY_TTL_DAYS_INTRADAY: int = Field(default=3, ge=1)
+    HISTORY_TTL_DAYS_DAILY: int = Field(default=14, ge=1)
+    GOLD_TTL_DAYS: int = Field(default=30, ge=1)
+    DONE_ORDER_TTL_DAYS: int = Field(default=14, ge=1)
     AODP_SNAPSHOT_TTL_DAYS: int = Field(default=7, ge=1)
     REFRESH_TOKEN_RETENTION_DAYS: int = Field(default=7, ge=1)
 
@@ -152,7 +152,7 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=14, ge=1, le=90)
     AUTH_LOGIN_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=100)
     AUTH_LOGIN_WINDOW_SECONDS: int = Field(default=900, ge=10, le=86400)
-    TRUSTED_PROXY_IPS: str = "127.0.0.1,::1,172.16.0.0/12"
+    TRUSTED_PROXY_IPS: str = "127.0.0.1,::1,172.16.0.0/12,192.168.0.0/16"
 
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_ALLOWED_CHAT_ID: int | None = None

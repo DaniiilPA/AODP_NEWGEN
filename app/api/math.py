@@ -29,10 +29,16 @@ from app.schemas.math import (
 )
 from app.services.math_service import MathService
 
+
+def _set_no_store(response: Response) -> None:
+    """Prevent browsers/proxies from caching authenticated live market calculations."""
+    response.headers["Cache-Control"] = "no-store"
+
+
 router = APIRouter(
     prefix="/api/v1/math",
     tags=["math"],
-    dependencies=[Depends(get_current_user)],
+    dependencies=[Depends(get_current_user), Depends(_set_no_store)],
 )
 
 
@@ -182,11 +188,16 @@ async def refresh_aodp(
 @router.get("/run", response_model=CraftRunResponse)
 async def get_craft_run(
     use_my_buy_orders: bool = Query(default=False),
+    cape_station_fee_per_100: int = Query(default=0, ge=0, le=100_000),
     tax: MarketTaxConfig = Depends(_build_tax_config),
     service: MathService = Depends(get_math_service),
 ) -> CraftRunResponse:
     """Fetch live shared team craft run with BM drift warnings and shopping list."""
-    return await service.get_craft_run(tax=tax, use_my_buy_orders=use_my_buy_orders)
+    return await service.get_craft_run(
+        tax=tax,
+        use_my_buy_orders=use_my_buy_orders,
+        cape_station_fee_per_100=cape_station_fee_per_100,
+    )
 
 
 @router.post(

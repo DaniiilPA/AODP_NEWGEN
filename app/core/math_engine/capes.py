@@ -16,7 +16,6 @@ from app.core.math_engine.types import (
 )
 
 CapeCraftMethod = Literal["craft_from_base", "enchant_faction", "missing"]
-BaseCapeMethod = Literal["buy_base", "enchant_base", "missing"]
 
 CAPE_ENCHANT_ARTIFACTS: int = 96
 HEART_COUNTS_BY_TIER: Mapping[int, int] = {
@@ -204,19 +203,6 @@ def required_cape_component_ids(
 
 
 @dataclass(frozen=True, slots=True)
-class BaseCapeEval:
-    """Cheapest way to obtain a plain base cape ``T{tier}_CAPE@{enchant}``."""
-
-    item_id: str
-    tier: int
-    enchant: int
-    unit_cost: int | None
-    method: BaseCapeMethod
-    components: tuple[IngredientNeed, ...]
-    missing_items: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class FactionCapeEval:
     """Optimal cost & component breakdown for one faction cape ``T{tier}_{faction}@{enchant}``."""
 
@@ -259,105 +245,11 @@ def _dedup_missing(*groups: Sequence[str]) -> tuple[str, ...]:
     return tuple(seen)
 
 
-def evaluate_base_cape_chain(
-    tier: int,
-    prices: Mapping[str, ComponentPriceQuote],
-) -> dict[int, BaseCapeEval]:
-    """Compute optimal procurement cost for ``T{tier}_CAPE`` across enchant levels ``0..3``.
-
-    Base capes are always bought (never crafted from cloth/leather):
-    - ``.0``: buy ``T{t}_CAPE``.
-    - ``.1..3``: ``min(buy T{t}_CAPE@{e}, optimal_base[e-1] + 96 * artifact)`` with
-      automatic fallback when one option lacks market prices.
-    """
-    if tier not in HEART_COUNTS_BY_TIER:
-        raise ValueError(f"Unsupported cape tier: {tier}")
-
-    result: dict[int, BaseCapeEval] = {}
-
-    item_0 = base_cape_item_id(tier, 0)
-    price_0 = _effective_price(prices, item_0)
-    if price_0 is not None:
-        result[0] = BaseCapeEval(
-            item_id=item_0,
-            tier=tier,
-            enchant=0,
-            unit_cost=price_0,
-            method="buy_base",
-            components=(IngredientNeed(item_id=item_0, count=1, returnable=False),),
-            missing_items=(),
-        )
-    else:
-        result[0] = BaseCapeEval(
-            item_id=item_0,
-            tier=tier,
-            enchant=0,
-            unit_cost=None,
-            method="missing",
-            components=(),
-            missing_items=(item_0,),
-        )
-
-    for enchant in (1, 2, 3):
-        item_e = base_cape_item_id(tier, enchant)
-        direct_price = _effective_price(prices, item_e)
-
-        prev = result[enchant - 1]
-        mat_id = cape_enchant_material_id(tier, enchant)
-        mat_price = _effective_price(prices, mat_id)
-
-        enchant_cost: int | None = None
-        enchant_missing: list[str] = []
-        if prev.unit_cost is None:
-            enchant_missing.extend(prev.missing_items)
-        if mat_price is None:
-            enchant_missing.append(mat_id)
-        if prev.unit_cost is not None and mat_price is not None:
-            enchant_cost = prev.unit_cost + CAPE_ENCHANT_ARTIFACTS * mat_price
-
-        if direct_price is not None and (enchant_cost is None or direct_price <= enchant_cost):
-            result[enchant] = BaseCapeEval(
-                item_id=item_e,
-                tier=tier,
-                enchant=enchant,
-                unit_cost=direct_price,
-                method="buy_base",
-                components=(IngredientNeed(item_id=item_e, count=1, returnable=False),),
-                missing_items=(),
-            )
-        elif enchant_cost is not None:
-            result[enchant] = BaseCapeEval(
-                item_id=item_e,
-                tier=tier,
-                enchant=enchant,
-                unit_cost=enchant_cost,
-                method="enchant_base",
-                components=_merge_components(
-                    prev.components,
-                    (IngredientNeed(item_id=mat_id, count=CAPE_ENCHANT_ARTIFACTS, returnable=False),),
-                ),
-                missing_items=(),
-            )
-        else:
-            result[enchant] = BaseCapeEval(
-                item_id=item_e,
-                tier=tier,
-                enchant=enchant,
-                unit_cost=None,
-                method="missing",
-                components=(),
-                missing_items=_dedup_missing((item_e,), enchant_missing),
-            )
-
-    return result
-
-
 def evaluate_faction_cape_chain(
     faction: CapeFactionSpec,
     tier: int,
     prices: Mapping[str, ComponentPriceQuote],
     *,
-    base_chain: Mapping[int, BaseCapeEval] | None = None,
     station_fee_per_100: int = 0,
     item_values_by_id: Mapping[str, int] | None = None,
 ) -> dict[int, FactionCapeEval]:
@@ -376,7 +268,6 @@ def evaluate_faction_cape_chain(
     if station_fee_per_100 < 0:
         raise ValueError("station_fee_per_100 must be >= 0.")
 
-    del base_chain  # Path A strictly uses direct T{t}_CAPE@{e}; Path B handles enchanting via DP.
     crest_id = crest_item_id(faction, tier)
     crest_price = _effective_price(prices, crest_id)
     token_id = faction.heart_item_id

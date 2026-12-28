@@ -36,7 +36,9 @@ from app.core.math_engine.economics import (
     apply_buy_order_fee,
     classify_bm_freshness,
     evaluate_bm_fast_sell_bucket,
+    net_sell_revenue,
     resolve_objective_buy_price,
+    station_usage_fee,
 )
 from app.core.math_engine.enchanting import (
     ENCHANT_SLOT_COUNTS,
@@ -73,6 +75,7 @@ from app.schemas.math import (
     CraftRunItemResponse,
     CraftRunItemUpdate,
     CraftRunResponse,
+    EnchantMyBuyOrderDTO,
     EnchantResponse,
     EnchantStepDTO,
     FilletAnalysisDTO,
@@ -1250,6 +1253,26 @@ class MathService:
                         target_prices_by_enchant[idx] = max(q1_buys)
 
         catalog = await self._catalog_repo.get_items_by_unique_names(catalog_ids)
+        relevant_buy_ids = set(mat_ids)
+        if clean_item_base is not None:
+            relevant_buy_ids.add(clean_item_base)
+        active_tracked = await self._tracking_repo.list_active_for_cache()
+        my_buy_dtos = [
+            EnchantMyBuyOrderDTO(
+                item_id=tr.item_id,
+                display_name_ru=catalog[tr.item_id].name_ru if tr.item_id in catalog else None,
+                display_name_en=catalog[tr.item_id].name_en if tr.item_id in catalog else None,
+                location_id=tr.location_id,
+                location_name=_city_name(tr.location_id),
+                my_price=int(tr.my_price),
+                my_amount=tr.my_amount,
+                character_name=tr.character_name,
+            )
+            for tr in active_tracked
+            if tr.auction_type == "request" and tr.quality == 1 and tr.item_id in relevant_buy_ids
+        ]
+        my_buy_dtos.sort(key=lambda o: (o.item_id, -o.my_price, o.location_id))
+
         ev = evaluate_enchanting(
             tier=resolved_tier,
             artifact_count=resolved_slot,
@@ -1287,6 +1310,7 @@ class MathService:
                 )
                 for s in ev.steps
             ],
+            my_buy_orders=my_buy_dtos,
         )
 
     # --- Live Team Craft Run ('Ходка') with BM Drift Detection ---
@@ -1296,9 +1320,10 @@ class MathService:
         *,
         tax: MarketTaxConfig,
         use_my_buy_orders: bool = False,
+        cape_station_fee_per_100: int = 0,
         now: datetime | None = None,
     ) -> CraftRunResponse:
-        """Return live team craft run with per-item BM drift warnings and aggregated shopping list."""
+        """Return live team craft run with live cost/profit totals, BM drift warnings, and shopping list."""
         ts = now or datetime.now(UTC)
         rows = await self._math_repo.list_run_items()
         if not rows:
@@ -1311,6 +1336,9 @@ class MathService:
                 total_expected_cost=0,
                 total_expected_revenue=0,
                 total_expected_profit=0,
+                remaining_shopping_cost=0,
+                live_total_cost=0,
+                live_total_profit=0,
                 drifted_count=0,
             )
 
@@ -1331,6 +1359,13 @@ class MathService:
         )
         catalog = await self._catalog_repo.get_items_by_unique_names(component_ids)
 
+        cape_item_values: dict[str, int] = {}
+        if cape_station_fee_per_100 > 0:
+            run_tiers = sorted({int(r.tier) for r in rows if 4 <= int(r.tier) <= 8})
+            if run_tiers:
+                cape_recipes = await self._math_repo.list_recipes(category="cape", tiers=run_tiers)
+                cape_item_values = {r.item_id: r.item_value for r in cape_recipes if r.item_value > 0}
+
         # Sum total uncrafted planned quantity per (item_id, quality_bucket) across teammates' rows
         # so duplicate entries compete for the same live BM profitable depth.
         uncrafted_qty_by_key: dict[tuple[str, BmQualityBucket], int] = {}
@@ -1341,13 +1376,36 @@ class MathService:
                 uncrafted_qty_by_key[key] = uncrafted_qty_by_key.get(key, 0) + int(row.quantity)
 
         item_responses: list[CraftRunItemResponse] = []
-        uncrafted_inputs: list[tuple[int, Mapping[str, int]]] = []
+        shopping_inputs: list[tuple[int, Mapping[str, int]]] = []
         total_qty = 0
         uncrafted_qty = 0
         total_cost = 0
         total_rev = 0
         total_profit = 0
+        live_total_cost = 0
+        live_total_profit = 0
         drifted_count = 0
+
+        # Shared mutable BM buy-order ladders per (item_id, bucket) so duplicate uncrafted rows
+        # never double-count top BM buy levels and excess units never fabricate positive profit.
+        shared_ladders: dict[tuple[str, BmQualityBucket], list[list[int]]] = {}
+        ladder_has_orders: dict[tuple[str, BmQualityBucket], bool] = {}
+
+        def _get_shared_ladder(
+            item_id: str,
+            bucket_name: BmQualityBucket,
+            order_tuples: Sequence[tuple[int, int, int]],
+        ) -> tuple[list[list[int]], bool]:
+            lkey = (item_id, bucket_name)
+            if lkey not in shared_ladders:
+                allowed_q = (1, 2) if bucket_name == "q1_q2" else (3, 4)
+                filtered = sorted(
+                    ((price, amt) for price, amt, q in order_tuples if q in allowed_q and price > 0 and amt > 0),
+                    key=lambda pair: -pair[0],
+                )
+                shared_ladders[lkey] = [[price, amt] for price, amt in filtered]
+                ladder_has_orders[lkey] = bool(filtered)
+            return shared_ladders[lkey], ladder_has_orders[lkey]
 
         for row in rows:
             total_qty += row.quantity
@@ -1357,16 +1415,46 @@ class MathService:
 
             if not row.is_crafted:
                 uncrafted_qty += row.quantity
-                uncrafted_inputs.append((row.quantity, row.components_json))
+                if not row.is_bought:
+                    shopping_inputs.append((row.quantity, row.components_json))
 
             bm_orders, _, _ = _filter_bm_orders_for_scan(bm_books.get(row.item_id, []))
             tuples = [(o.unit_price, o.amount, o.quality) for o in bm_orders]
             bucket: BmQualityBucket = "q3_q4" if row.quality_bucket == "q3_q4" else "q1_q2"
 
-            # Prefer live component cost when all components have fresh quotes; otherwise fallback to saved cost.
-            live_unit_cost = self._compute_live_run_unit_cost(row.components_json, comp_quotes)
+            # Prefer live component cost (+ optional cape station fee) when all components have fresh quotes.
+            live_comp_cost = self._compute_live_run_unit_cost(row.components_json, comp_quotes)
+            row_station_fee = 0
+            if cape_station_fee_per_100 > 0:
+                iv = self._resolve_run_cape_item_value(
+                    item_id=row.item_id,
+                    tier=int(row.tier),
+                    craft_method=row.craft_method,
+                    components_json=row.components_json,
+                    cape_item_values=cape_item_values,
+                )
+                if iv > 0:
+                    row_station_fee = station_usage_fee(iv, 1, cape_station_fee_per_100)
+            live_unit_cost = (live_comp_cost + row_station_fee) if live_comp_cost is not None else None
             effective_unit_cost = live_unit_cost if live_unit_cost is not None else int(row.expected_unit_cost)
+
             bucket_eval = evaluate_bm_fast_sell_bucket(bucket, tuples, effective_unit_cost, tax)
+            ladder, has_any_bm = _get_shared_ladder(row.item_id, bucket, tuples)
+            if has_any_bm:
+                # Crafted rows evaluate on a read-only snapshot so they do not consume BM depth from uncrafted rows.
+                ladder_for_row = [[p, a] for p, a in ladder] if row.is_crafted else ladder
+                live_row_profit = self._consume_live_run_profit(
+                    quantity=int(row.quantity),
+                    unit_cost=effective_unit_cost,
+                    ladder=ladder_for_row,
+                    tax=tax,
+                )
+            else:
+                live_row_profit = None
+            effective_row_profit = live_row_profit if live_row_profit is not None else int(row.expected_total_profit)
+            live_total_cost += effective_unit_cost * int(row.quantity)
+            live_total_profit += effective_row_profit
+
             planned_for_drift = (
                 uncrafted_qty_by_key.get((row.item_id, bucket), int(row.quantity))
                 if not row.is_crafted
@@ -1391,6 +1479,10 @@ class MathService:
                     expected_unit_cost=int(row.expected_unit_cost),
                     expected_unit_sell=int(row.expected_unit_sell),
                     expected_total_profit=int(row.expected_total_profit),
+                    live_unit_cost=live_unit_cost,
+                    live_total_profit=live_row_profit,
+                    combined_planned_qty=planned_for_drift,
+                    is_bought=bool(row.is_bought),
                     is_crafted=bool(row.is_crafted),
                     created_by=row.created_by,
                     created_at=row.created_at,
@@ -1406,7 +1498,8 @@ class MathService:
                 )
             )
 
-        shopping_entries = aggregate_craft_run_shopping(uncrafted_inputs, comp_quotes)
+        shopping_entries = aggregate_craft_run_shopping(shopping_inputs, comp_quotes)
+        remaining_shopping_cost = sum(e.total_cost for e in shopping_entries if e.total_cost is not None)
         shopping_dtos = [
             ShoppingEntryDTO(
                 item_id=e.item_id,
@@ -1432,6 +1525,9 @@ class MathService:
             total_expected_cost=total_cost,
             total_expected_revenue=total_rev,
             total_expected_profit=total_profit,
+            remaining_shopping_cost=remaining_shopping_cost,
+            live_total_cost=live_total_cost,
+            live_total_profit=live_total_profit,
             drifted_count=drifted_count,
         )
 
@@ -1471,6 +1567,7 @@ class MathService:
         updated = await self._math_repo.update_run_item(
             row,
             quantity=payload.quantity,
+            is_bought=payload.is_bought,
             is_crafted=payload.is_crafted,
         )
         return self._serialize_run_row(updated)
@@ -1506,6 +1603,71 @@ class MathService:
         return total if has_any else None
 
     @staticmethod
+    def _resolve_run_cape_item_value(
+        *,
+        item_id: str,
+        tier: int,
+        craft_method: str,
+        components_json: Mapping[str, int],
+        cape_item_values: Mapping[str, int],
+    ) -> int:
+        """Resolve Toolmaker ``item_value`` matching ``evaluate_faction_cape_chain`` for Path A and Path B."""
+        if craft_method != "enchant_faction":
+            return cape_item_values.get(item_id, 0)
+        # Path B (enchant_faction) pays Toolmaker fee once on the underlying crafted faction cape
+        # whose enchant matches the T{tier}_CAPE[@e] base component.
+        base_prefix = f"T{tier}_CAPE"
+        base_enchant = 0
+        for comp_id in components_json:
+            if comp_id == base_prefix:
+                base_enchant = 0
+                break
+            if comp_id.startswith(f"{base_prefix}@"):
+                suffix = comp_id.rsplit("@", 1)[-1]
+                if suffix.isascii() and suffix.isdigit():
+                    base_enchant = int(suffix)
+                    break
+        faction_base = item_id.split("@", 1)[0]
+        crafted_id = f"{faction_base}@{base_enchant}" if base_enchant > 0 else faction_base
+        return cape_item_values.get(crafted_id, 0)
+
+    @staticmethod
+    def _consume_live_run_profit(
+        *,
+        quantity: int,
+        unit_cost: int,
+        ladder: list[list[int]],
+        tax: MarketTaxConfig,
+    ) -> int | None:
+        """Consume ``quantity`` units from a mutable BM orderbook ladder (all orders, sorted DESC).
+
+        Excess units beyond available BM orders are valued at ``min(0, last_net - unit_cost)``
+        so nonexistent buy orders can NEVER fabricate positive profit.
+        """
+        if quantity <= 0:
+            return None
+        tax_pct = tax.effective_bm_fast_sell_tax_pct
+        remaining = quantity
+        profit = 0
+        last_price: int | None = None
+        for lvl in ladder:
+            price, avail = lvl[0], lvl[1]
+            last_price = price
+            if avail <= 0:
+                continue
+            take = min(remaining, avail)
+            net_unit = net_sell_revenue(price, tax_pct)
+            profit += (net_unit - unit_cost) * take
+            lvl[1] = avail - take
+            remaining -= take
+            if remaining == 0:
+                break
+        if remaining > 0 and last_price is not None:
+            last_net = net_sell_revenue(last_price, tax_pct)
+            profit += min(0, last_net - unit_cost) * remaining
+        return profit
+
+    @staticmethod
     def _serialize_run_row(row: CraftRunItem) -> CraftRunItemResponse:
         bucket: BmQualityBucket = "q3_q4" if row.quality_bucket == "q3_q4" else "q1_q2"
         return CraftRunItemResponse(
@@ -1522,6 +1684,7 @@ class MathService:
             expected_unit_cost=int(row.expected_unit_cost),
             expected_unit_sell=int(row.expected_unit_sell),
             expected_total_profit=int(row.expected_total_profit),
+            is_bought=bool(row.is_bought),
             is_crafted=bool(row.is_crafted),
             created_by=row.created_by,
             created_at=row.created_at,

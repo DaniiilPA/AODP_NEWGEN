@@ -461,11 +461,6 @@ class MarketRepository:
         top_rows = list((await self._session.execute(top_stmt)).scalars().all())
         return top_rows, total_count, total_amount
 
-    async def count_recent_orders(self, *, since: datetime) -> int:
-        """Count orders updated at or after ``since``."""
-        stmt = select(func.count()).select_from(MarketOrder).where(MarketOrder.updated_at >= since)
-        return int((await self._session.execute(stmt)).scalar_one())
-
     async def count_recent_orders_by_source(self, *, since: datetime) -> dict[str, int]:
         """Count orders updated at or after ``since`` grouped by ``source``."""
         stmt = (

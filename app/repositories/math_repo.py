@@ -271,6 +271,7 @@ class MathRepository:
             expected_unit_cost=expected_unit_cost,
             expected_unit_sell=expected_unit_sell,
             expected_total_profit=expected_total_profit,
+            is_bought=False,
             is_crafted=False,
             created_by=clean_author,
         )
@@ -284,9 +285,10 @@ class MathRepository:
         row: CraftRunItem,
         *,
         quantity: int | None = None,
+        is_bought: bool | None = None,
         is_crafted: bool | None = None,
     ) -> CraftRunItem:
-        """Update quantity or crafted status on an existing craft-run item."""
+        """Update quantity, bought, or crafted status on an existing craft-run item."""
         if quantity is not None and quantity != row.quantity:
             scaled = (Decimal(row.expected_total_profit) * Decimal(quantity) / Decimal(max(1, row.quantity))).quantize(
                 Decimal("1"),
@@ -297,8 +299,12 @@ class MathRepository:
                 raise ValidationError("Scaled expected_total_profit exceeds 64-bit integer bounds.")
             row.quantity = quantity
             row.expected_total_profit = scaled_int
+        if is_bought is not None:
+            row.is_bought = is_bought
         if is_crafted is not None:
             row.is_crafted = is_crafted
+            if is_crafted and is_bought is None:
+                row.is_bought = True
         await self._session.flush()
         await self._session.refresh(row)
         return row

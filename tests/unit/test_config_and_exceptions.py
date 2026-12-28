@@ -40,14 +40,15 @@ def test_settings_defaults_and_secret_min_length() -> None:
         INGEST_SECRET="test-secret-value-at-least-16-chars",
     )
     assert cfg.ALBION_SERVER == "europe"
-    assert cfg.ORDER_TTL_HOURS == 48
+    assert cfg.ORDER_TTL_HOURS == 24
     assert cfg.INGEST_MAX_BODY_BYTES == 5 * 1024 * 1024
 
     assert cfg.ENV == "dev"
-    assert cfg.HISTORY_TTL_DAYS_INTRADAY == 14
-    assert cfg.HISTORY_TTL_DAYS_DAILY == 60
-    assert cfg.GOLD_TTL_DAYS == 90
-    assert cfg.DONE_ORDER_TTL_DAYS == 30
+    assert cfg.HISTORY_TTL_DAYS_INTRADAY == 3
+    assert cfg.HISTORY_TTL_DAYS_DAILY == 14
+    assert cfg.GOLD_TTL_DAYS == 30
+    assert cfg.DONE_ORDER_TTL_DAYS == 14
+    assert "192.168.0.0/16" in cfg.TRUSTED_PROXY_IPS
 
     with pytest.raises(PydanticValidationError):
         Settings(_env_file=None, INGEST_SECRET="too-short")  # type: ignore[call-arg]

@@ -705,18 +705,26 @@ def build_dispatcher(
 
 
 async def _run_main() -> None:
-    token = settings.TELEGRAM_BOT_TOKEN.strip()
-    allowed_chat_ids = settings.resolved_telegram_chat_ids()
-    if not token:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN is required to run tg_notifier.")
-    if not allowed_chat_ids:
-        raise RuntimeError("At least one chat ID must be set in TELEGRAM_ALLOWED_CHAT_IDS.")
-
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
+
+    token = settings.TELEGRAM_BOT_TOKEN.strip()
+    allowed_chat_ids = settings.resolved_telegram_chat_ids()
+    if not token:
+        logger.warning(
+            "TELEGRAM_BOT_TOKEN is empty; tg_notifier will stay idle until stopped (set token in .env and restart)."
+        )
+        await stop_event.wait()
+        return
+    if not allowed_chat_ids:
+        logger.warning(
+            "TELEGRAM_ALLOWED_CHAT_IDS is empty; tg_notifier will stay idle until stopped (configure chat IDs and restart)."
+        )
+        await stop_event.wait()
+        return
 
     reconcile_trigger = asyncio.Event()
 

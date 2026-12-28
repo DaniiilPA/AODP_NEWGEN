@@ -10,7 +10,9 @@
 const CSRF_COOKIE_NAME = "albion_csrf_token";
 const REFRESH_LOCK_NAME = "albion-auth-refresh";
 const REFRESH_TS_KEY = "albion_last_refresh_at";
+const REFRESH_STORAGE_LOCK_KEY = "albion_auth_refresh_lock";
 const REFRESH_REUSE_WINDOW_MS = 10000;
+const TAB_ID = Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
 let activeRefreshPromise = null;
 let toastTimer = null;
 
@@ -154,6 +156,44 @@ async function performCrossTabRefresh(force = false) {
   }
 }
 
+async function withStorageLockFallback(fn) {
+  // Fallback cross-tab mutex when navigator.locks is unavailable (plain HTTP LAN/IP non-secure context).
+  const deadline = Date.now() + 3000;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      const raw = window.localStorage.getItem(REFRESH_STORAGE_LOCK_KEY);
+      const parts = raw ? raw.split(":") : [];
+      const expiresAt = parts.length === 2 ? Number(parts[1]) : 0;
+      if (!raw || !Number.isFinite(expiresAt) || expiresAt < Date.now()) {
+        const token = TAB_ID + ":" + String(Date.now() + 5000);
+        window.localStorage.setItem(REFRESH_STORAGE_LOCK_KEY, token);
+        if (window.localStorage.getItem(REFRESH_STORAGE_LOCK_KEY) === token) {
+          acquired = true;
+          break;
+        }
+      }
+    } catch {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  }
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      try {
+        const cur = window.localStorage.getItem(REFRESH_STORAGE_LOCK_KEY) || "";
+        if (cur.startsWith(TAB_ID + ":")) {
+          window.localStorage.removeItem(REFRESH_STORAGE_LOCK_KEY);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }
+}
+
 async function silentRefresh(force = false) {
   if (activeRefreshPromise) return activeRefreshPromise;
   activeRefreshPromise = (async () => {
@@ -161,7 +201,7 @@ async function silentRefresh(force = false) {
       if (navigator.locks && typeof navigator.locks.request === "function") {
         return await navigator.locks.request(REFRESH_LOCK_NAME, () => performCrossTabRefresh(force));
       }
-      return await performCrossTabRefresh(force);
+      return await withStorageLockFallback(() => performCrossTabRefresh(force));
     } finally {
       activeRefreshPromise = null;
     }
@@ -169,22 +209,49 @@ async function silentRefresh(force = false) {
   return activeRefreshPromise;
 }
 
+async function isCsrfErrorResponse(resp) {
+  if (resp.status !== 403) return false;
+  try {
+    const data = await resp.clone().json();
+    const msg = extractErrorMessage(data, resp.status).toLowerCase();
+    return msg.includes("csrf");
+  } catch {
+    return false;
+  }
+}
+
 async function apiFetch(url, options = {}) {
   const method = (options.method || "GET").toUpperCase();
+  const isMutating = !["GET", "HEAD", "OPTIONS"].includes(method);
   const headers = new Headers(options.headers || {});
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
-    const csrf = getCookie(CSRF_COOKIE_NAME);
-    if (csrf) headers.set("X-CSRF-Token", csrf);
+  let sentCsrf = "";
+  if (isMutating) {
+    sentCsrf = getCookie(CSRF_COOKIE_NAME);
+    if (sentCsrf) headers.set("X-CSRF-Token", sentCsrf);
   }
 
   let resp = await fetch(url, { ...options, method, headers, credentials: "same-origin" });
+
+  // Single auto-retry on rare cross-tab CSRF rotation race (never retries real role/permission 403s).
+  if (isMutating && !url.startsWith("/api/v1/auth/") && (await isCsrfErrorResponse(resp))) {
+    let nextCsrf = getCookie(CSRF_COOKIE_NAME);
+    if (!nextCsrf || nextCsrf === sentCsrf) {
+      await silentRefresh(true);
+      nextCsrf = getCookie(CSRF_COOKIE_NAME);
+    }
+    if (nextCsrf && nextCsrf !== sentCsrf) {
+      headers.set("X-CSRF-Token", nextCsrf);
+      resp = await fetch(url, { ...options, method, headers, credentials: "same-origin" });
+    }
+  }
+
   if (resp.status === 401 && !url.startsWith("/api/v1/auth/")) {
     const refreshed = await silentRefresh(false);
     if (refreshed) {
-      if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+      if (isMutating) {
         const nextCsrf = getCookie(CSRF_COOKIE_NAME);
         if (nextCsrf) headers.set("X-CSRF-Token", nextCsrf);
       }
@@ -283,11 +350,23 @@ function initLoginPage() {
   const nextPath = (document.body.dataset.next || "/dashboard/capes").trim();
   const safeNext = ALLOWED_NEXT_PATHS.has(nextPath) ? nextPath : "/dashboard/capes";
 
-  // Attempt seamless 14-day session restore if CSRF cookie is present (always verify against server).
+  // Seamless session restore without redundant double-rotation when another tab just refreshed.
   if (getCookie(CSRF_COOKIE_NAME)) {
-    silentRefresh(true).then((ok) => {
+    (async () => {
+      if (Date.now() - readLastRefreshTs() < REFRESH_REUSE_WINDOW_MS) {
+        try {
+          const meResp = await fetch("/api/v1/auth/me", { credentials: "same-origin" });
+          if (meResp.ok) {
+            window.location.replace(safeNext);
+            return;
+          }
+        } catch {
+          // Fall through to silentRefresh
+        }
+      }
+      const ok = await silentRefresh(true);
       if (ok) window.location.replace(safeNext);
-    });
+    })();
   }
 
   const form = document.getElementById("login-form");
@@ -329,8 +408,14 @@ function initCapesPage() {
   let lastMissingIds = [];
   let lastCapesData = null;
   let expandedKey = null;
+  let capesRequestSeq = 0;
   let runLoading = false;
   let runRequestSeq = 0;
+
+  async function refreshCapesAndRun() {
+    await loadCapes();
+    await loadRun(true);
+  }
 
   function buildTaxParams() {
     const params = new URLSearchParams();
@@ -365,7 +450,8 @@ function initCapesPage() {
           craft_method: row.craft_method,
           components: comps,
           expected_unit_cost: row.unit_cost || 0,
-          expected_unit_sell: b.best_buy_price || 0,
+          expected_unit_sell:
+            b.total_net_revenue && qty > 0 ? Math.round(b.total_net_revenue / qty) : b.best_buy_price || 0,
           expected_total_profit: b.total_profit || 0,
         }),
       });
@@ -449,7 +535,7 @@ function initCapesPage() {
             el("span", { text: c.count + "× " + cName }),
             el("span", { class: "muted", text: " [" + c.source + (c.location_name ? ", " + c.location_name : "") + "]" }),
           ]),
-          buildInlineOverrideWidget(c.item_id, c.unit_price, loadCapes),
+          buildInlineOverrideWidget(c.item_id, c.unit_price, refreshCapesAndRun),
         ]),
       );
     }
@@ -458,7 +544,7 @@ function initCapesPage() {
         compList.appendChild(
           el("div", { class: "checklist-row" }, [
             el("span", { class: "neg", text: "Нет цены: " + mid }),
-            buildInlineOverrideWidget(mid, null, loadCapes),
+            buildInlineOverrideWidget(mid, null, refreshCapesAndRun),
           ]),
         );
       }
@@ -582,8 +668,10 @@ function initCapesPage() {
     if (fac) params.set("factions", fac);
     params.set("only_profitable", String(document.getElementById("capes-only-prof").checked));
 
+    const reqId = ++capesRequestSeq;
     try {
       const data = await apiJson("/api/v1/math/capes-bm?" + params.toString());
+      if (reqId !== capesRequestSeq) return;
       lastCapesData = data;
       lastMissingIds = (data.scan_checklist || []).map((i) => i.item_id);
       const prog = document.getElementById("capes-progress");
@@ -599,10 +687,10 @@ function initCapesPage() {
         " · Q3+Q4: " +
         data.profitable_q3_q4_count;
 
-      renderChecklist("capes-checklist-box", "capes-checklist-summary", "capes-checklist-list", data.scan_checklist, loadCapes);
+      renderChecklist("capes-checklist-box", "capes-checklist-summary", "capes-checklist-list", data.scan_checklist, refreshCapesAndRun);
       renderCapes(data);
     } catch (err) {
-      showToast(err.message);
+      if (reqId === capesRequestSeq) showToast(err.message);
     }
   }
 
@@ -625,9 +713,11 @@ function initCapesPage() {
 
       const totalsEl = document.getElementById("run-totals");
       clearNode(totalsEl);
+      const liveProf = data.live_total_profit !== undefined ? data.live_total_profit : data.total_expected_profit;
+      const liveProfCls = liveProf > 0 ? "pos mono" : liveProf < 0 ? "neg mono" : "mono";
       totalsEl.appendChild(el("div", {}, [el("span", { class: "muted", text: "Штук: " }), el("b", { text: data.uncrafted_quantity + "/" + data.total_quantity })]));
-      totalsEl.appendChild(el("div", {}, [el("span", { class: "muted", text: "Закуп: " }), el("b", { class: "mono", text: fmtSilver(data.total_expected_cost) })]));
-      totalsEl.appendChild(el("div", {}, [el("span", { class: "muted", text: "Профит: " }), el("b", { class: "pos mono", text: fmtSilver(data.total_expected_profit) })]));
+      totalsEl.appendChild(el("div", {}, [el("span", { class: "muted", text: "Закуп ост.: " }), el("b", { class: "mono", text: fmtSilver(data.remaining_shopping_cost) })]));
+      totalsEl.appendChild(el("div", {}, [el("span", { class: "muted", text: "Профит (live): " }), el("b", { class: liveProfCls, text: fmtSilver(liveProf) })]));
       totalsEl.appendChild(
         el("div", {}, [
           el("span", { class: "muted", text: "Дрейф BM: " }),
@@ -662,9 +752,21 @@ function initCapesPage() {
             }
           });
 
+          const shownProfit =
+            item.live_total_profit !== null && item.live_total_profit !== undefined
+              ? item.live_total_profit
+              : item.expected_total_profit;
+          const profitLabel =
+            item.live_total_profit !== null &&
+            item.live_total_profit !== undefined &&
+            item.live_total_profit !== item.expected_total_profit
+              ? "профит " + fmtSilver(shownProfit) + " (план " + fmtSilver(item.expected_total_profit) + ")"
+              : "профит " + fmtSilver(shownProfit);
+          const statusTag = item.is_crafted ? "✅ скрафчено" : item.is_bought ? "🛒 закуплено" : "";
           const metaParts = [
             item.quality_bucket.toUpperCase(),
-            "профит " + fmtSilver(item.expected_total_profit),
+            profitLabel,
+            statusTag,
             item.created_by ? "автор: " + item.created_by : "",
           ].filter(Boolean);
 
@@ -680,6 +782,10 @@ function initCapesPage() {
               item.drift.current_best_buy !== null && item.drift.current_best_buy !== undefined
                 ? " · лучш. buy: " + fmtSilver(item.drift.current_best_buy)
                 : "";
+            const dupPart =
+              item.combined_planned_qty && item.combined_planned_qty > item.quantity
+                ? " из " + item.combined_planned_qty + " всего"
+                : "";
             children.push(
               el("div", {
                 class: "warn-text",
@@ -688,6 +794,7 @@ function initCapesPage() {
                   item.drift.current_profitable_qty +
                   " шт. (не хватает " +
                   item.drift.shortfall_qty +
+                  dupPart +
                   ")" +
                   bestPart,
               }),
@@ -696,6 +803,24 @@ function initCapesPage() {
           children.push(
             el("div", { class: "run-item-actions" }, [
               qtyInput,
+              el("button", {
+                type: "button",
+                class: "btn btn-secondary btn-xs",
+                text: item.is_bought ? "Не закупл." : "Закуплено",
+                disabled: item.is_crafted,
+                onclick: async () => {
+                  try {
+                    await apiJson("/api/v1/math/run/items/" + item.id, {
+                      method: "PATCH",
+                      body: JSON.stringify({ is_bought: !item.is_bought }),
+                    });
+                    await loadRun(true);
+                  } catch (err) {
+                    showToast(err.message);
+                    await loadRun(true);
+                  }
+                },
+              }),
               el("button", {
                 type: "button",
                 class: "btn btn-secondary btn-xs",
@@ -736,7 +861,7 @@ function initCapesPage() {
       const shopEl = document.getElementById("run-shopping-list");
       clearNode(shopEl);
       if (!data.shopping_list || data.shopping_list.length === 0) {
-        shopEl.appendChild(el("p", { class: "muted", text: "Нет нераскрафченных компонентов." }));
+        shopEl.appendChild(el("p", { class: "muted", text: "Все компоненты закуплены или корзина пуста." }));
       } else {
         for (const s of data.shopping_list) {
           const name = s.display_name_ru || s.display_name_en || s.item_id;
@@ -751,8 +876,10 @@ function initCapesPage() {
           );
         }
       }
-    } catch {
-      // Quietly ignore transient background poll errors
+    } catch (err) {
+      if (force) {
+        showToast((err && err.message) || "Не удалось обновить ходку");
+      }
     } finally {
       if (reqId === runRequestSeq) {
         runLoading = false;
@@ -775,7 +902,12 @@ function initCapesPage() {
       loadRun(true);
     });
   }
-  document.getElementById("capes-bm-tax").addEventListener("keydown", (ev) => {
+  const bmTaxInput = document.getElementById("capes-bm-tax");
+  bmTaxInput.addEventListener("change", () => {
+    loadCapes();
+    loadRun(true);
+  });
+  bmTaxInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       ev.preventDefault();
       loadCapes();
@@ -823,6 +955,20 @@ function initCapesPage() {
   loadCapes();
   loadRun(true);
   setInterval(() => loadRun(false), 3000);
+  setInterval(() => {
+    const autoCb = document.getElementById("capes-auto-refresh");
+    if (!autoCb || !autoCb.checked || document.visibilityState === "hidden") return;
+    const active = document.activeElement;
+    if (
+      active &&
+      (active.tagName === "SELECT" ||
+        active.tagName === "TEXTAREA" ||
+        (active.tagName === "INPUT" && active.type !== "checkbox" && active.type !== "radio"))
+    ) {
+      return;
+    }
+    loadCapes();
+  }, 10000);
 }
 
 /* ================= COOKING & SAUCES ================= */
@@ -831,6 +977,7 @@ function initCookingPage() {
   let lastAodpIds = [];
   let lastCookingData = null;
   let expandedDishId = null;
+  let cookingRequestSeq = 0;
 
   function renderDishes(data) {
     const tbody = document.getElementById("cook-tbody");
@@ -911,13 +1058,23 @@ function initCookingPage() {
     params.set("fillet_delta", String(filletDelta));
     const q = document.getElementById("cook-query").value.trim();
     if (q) params.set("query", q);
-    const manualFillet = document.getElementById("fillet-manual").value.trim();
-    if (manualFillet) params.set("manual_fillet_price", manualFillet);
+    const manualFilletEl = document.getElementById("fillet-manual");
+    const manualFillet = manualFilletEl.value.trim();
+    if (manualFillet) {
+      const parsedManual = Number(manualFillet);
+      if (Number.isFinite(parsedManual) && parsedManual <= 0) {
+        manualFilletEl.value = "";
+      } else {
+        params.set("manual_fillet_price", manualFillet);
+      }
+    }
 
     document.getElementById("fillet-delta-badge").textContent = "Δ " + (filletDelta >= 0 ? "+" : "") + filletDelta;
 
+    const reqId = ++cookingRequestSeq;
     try {
       const data = await apiJson("/api/v1/math/cooking?" + params.toString());
+      if (reqId !== cookingRequestSeq) return;
       lastCookingData = data;
       lastAodpIds =
         data.missing_aodp_item_ids && data.missing_aodp_item_ids.length > 0
@@ -991,7 +1148,7 @@ function initCookingPage() {
       renderChecklist("cook-checklist-box", "cook-checklist-summary", "cook-checklist-list", data.scan_checklist, loadCooking);
       renderDishes(data);
     } catch (err) {
-      showToast(err.message);
+      if (reqId === cookingRequestSeq) showToast(err.message);
     }
   }
 
@@ -999,11 +1156,14 @@ function initCookingPage() {
   document.getElementById("cook-use-focus").addEventListener("change", () => {
     const rrrInput = document.getElementById("cook-rrr");
     const useFocus = document.getElementById("cook-use-focus").checked;
-    if (useFocus && rrrInput.value === "15.2") rrrInput.value = "47.9";
-    else if (!useFocus && rrrInput.value === "47.9") rrrInput.value = "15.2";
+    if (useFocus && (rrrInput.value === "24.8" || rrrInput.value === "15.2")) rrrInput.value = "47.9";
+    else if (!useFocus && rrrInput.value === "47.9") rrrInput.value = "24.8";
     loadCooking();
   });
   for (const id of ["cook-premium", "cook-buy-fee", "cook-my-buys"]) {
+    document.getElementById(id).addEventListener("change", loadCooking);
+  }
+  for (const id of ["cook-rrr", "cook-fce", "cook-station", "fillet-manual"]) {
     document.getElementById(id).addEventListener("change", loadCooking);
   }
   for (const id of ["cook-query", "cook-rrr", "cook-fce", "cook-station", "fillet-manual"]) {
@@ -1058,29 +1218,57 @@ function initCookingPage() {
 /* ================= ENCHANTING ================= */
 function initEnchantPage() {
   let searchTimer = null;
+  let enchantRequestSeq = 0;
+  let enchSearchSeq = 0;
+  let tierSwitchSeq = 0;
 
   async function loadEnchant() {
     const params = new URLSearchParams();
     params.set("tier", document.getElementById("ench-tier").value);
     params.set("artifact_count", document.getElementById("ench-slot").value);
-    params.set("sell_tax_mode", document.getElementById("ench-tax-mode").value);
+    const taxMode = document.getElementById("ench-tax-mode").value;
+    params.set("sell_tax_mode", taxMode);
     params.set("is_premium", String(document.getElementById("ench-premium").checked));
     params.set("include_buy_order_fee", String(document.getElementById("ench-buy-fee").checked));
-    params.set("use_my_buy_orders", String(document.getElementById("ench-my-buys").checked));
+    const useMyBuys = document.getElementById("ench-my-buys").checked;
+    params.set("use_my_buy_orders", String(useMyBuys));
     const itemId = document.getElementById("ench-item-id").value.trim();
     if (itemId) params.set("item_id", itemId);
-    const basePrice = document.getElementById("ench-base-price").value.trim();
-    if (basePrice) params.set("base_price", basePrice);
+    const basePriceEl = document.getElementById("ench-base-price");
+    const basePrice = basePriceEl.value.trim();
+    if (basePrice) {
+      const parsedBase = Number(basePrice);
+      if (Number.isFinite(parsedBase) && parsedBase <= 0) {
+        basePriceEl.value = "";
+      } else {
+        params.set("base_price", basePrice);
+      }
+    }
 
+    const reqId = ++enchantRequestSeq;
     try {
       const data = await apiJson("/api/v1/math/enchant?" + params.toString());
+      if (reqId !== enchantRequestSeq) return;
+
+      const displayTitle = data.display_name_ru || data.display_name_en || data.item_id;
       document.getElementById("ench-title").textContent =
         "Зачарование T" +
         data.tier +
         " · " +
         data.artifact_count +
         " артефактов" +
-        (data.display_name_ru ? " — " + data.display_name_ru : data.item_id ? " — " + data.item_id : "");
+        (displayTitle ? " — " + displayTitle : "");
+
+      const bmHint = document.getElementById("ench-bm-hint");
+      if (bmHint) {
+        if (taxMode === "bm_fast_sell") {
+          bmHint.textContent =
+            "Режим BM Fast-Sell: целевые цены .1–.3 берутся из живого скана Black Market (3003) клиентом; кнопка AODP обновляет только 5 королевских городов.";
+          bmHint.classList.remove("hidden");
+        } else {
+          bmHint.classList.add("hidden");
+        }
+      }
 
       const matsBox = document.getElementById("ench-materials");
       clearNode(matsBox);
@@ -1089,13 +1277,51 @@ function initEnchantPage() {
         ["Души (.2)", data.soul_quote],
         ["Реликты (.3)", data.relic_quote],
       ]) {
+        const srcBadge =
+          q.source === "my_buy_order"
+            ? el("span", { class: "badge badge-fresh", text: "My BUY" })
+            : el("span", { class: "badge badge-muted", text: q.source });
+        const locPart = q.location_name ? " · " + q.location_name : "";
         matsBox.appendChild(
           el("div", { class: "card" }, [
-            el("div", { class: "muted", text: label + " (" + q.item_id + ")" }),
-            el("div", { class: "mono", text: fmtSilver(q.effective_buy_price) + " / шт." }),
+            el("div", { class: "run-item-top" }, [
+              el("span", { class: "muted", text: label + " (" + q.item_id + ")" }),
+              srcBadge,
+            ]),
+            el("div", { class: "mono", text: fmtSilver(q.effective_buy_price) + " / шт." + locPart }),
             buildInlineOverrideWidget(q.item_id, q.unit_price, loadEnchant),
           ]),
         );
+      }
+
+      const myBuysCard = document.getElementById("ench-my-buys-card");
+      const myBuysList = document.getElementById("ench-my-buys-list");
+      if (myBuysCard && myBuysList) {
+        clearNode(myBuysList);
+        const orders = data.my_buy_orders || [];
+        if (orders.length > 0) {
+          myBuysCard.classList.remove("hidden");
+          for (const o of orders) {
+            const oLabel = o.display_name_ru || o.display_name_en || o.item_id;
+            const meta =
+              o.location_name +
+              (o.my_amount ? " · " + o.my_amount + " шт." : "") +
+              (o.character_name ? " · " + o.character_name : "");
+            myBuysList.appendChild(
+              el("div", { class: "shopping-item" }, [
+                el("span", {}, [el("b", { text: oLabel }), el("span", { class: "muted", text: " (" + meta + ")" })]),
+                el("span", { class: "mono pos", text: fmtSilver(o.my_price) }),
+              ]),
+            );
+          }
+        } else if (useMyBuys) {
+          myBuysCard.classList.remove("hidden");
+          myBuysList.appendChild(
+            el("p", { class: "muted", text: "Нет активных buy-ордеров команды для этого тира/предмета." }),
+          );
+        } else {
+          myBuysCard.classList.add("hidden");
+        }
       }
 
       const tbody = document.getElementById("ench-tbody");
@@ -1116,7 +1342,7 @@ function initEnchantPage() {
         );
       }
     } catch (err) {
-      showToast(err.message);
+      if (reqId === enchantRequestSeq) showToast(err.message);
     }
   }
 
@@ -1126,14 +1352,17 @@ function initEnchantPage() {
     if (searchTimer) clearTimeout(searchTimer);
     const q = searchInput.value.trim();
     if (q.length < 2) {
+      enchSearchSeq++;
       resultsBox.classList.add("hidden");
       return;
     }
+    const reqId = ++enchSearchSeq;
     searchTimer = setTimeout(async () => {
       try {
         const hits = await apiJson(
           "/api/v1/math/items/search?q=" + encodeURIComponent(q) + "&limit=50&base_only=true&min_tier=4",
         );
+        if (reqId !== enchSearchSeq || searchInput.value.trim().length < 2) return;
         clearNode(resultsBox);
         const seenBases = new Set();
         const filtered = (hits || []).filter((hit) => {
@@ -1144,7 +1373,8 @@ function initEnchantPage() {
           return true;
         });
         if (filtered.length === 0) {
-          resultsBox.classList.add("hidden");
+          resultsBox.appendChild(el("div", { class: "muted", text: "Ничего не найдено (проверь sync_catalog)" }));
+          resultsBox.classList.remove("hidden");
           return;
         }
         for (const hit of filtered.slice(0, 10)) {
@@ -1165,6 +1395,7 @@ function initEnchantPage() {
               class: "search-hit",
               text: label,
               onclick: () => {
+                tierSwitchSeq++;
                 document.getElementById("ench-item-id").value = baseId;
                 document.getElementById("ench-tier").value = String(hit.tier);
                 document.getElementById("ench-slot").value = String(hit.enchant_slot);
@@ -1178,16 +1409,43 @@ function initEnchantPage() {
         }
         resultsBox.classList.remove("hidden");
       } catch {
-        resultsBox.classList.add("hidden");
+        if (reqId === enchSearchSeq) resultsBox.classList.add("hidden");
       }
     }, 250);
   });
 
-  document.getElementById("ench-tier").addEventListener("change", () => {
+  document.getElementById("ench-tier").addEventListener("change", async () => {
+    const seq = ++tierSwitchSeq;
+    const newTier = document.getElementById("ench-tier").value;
     const itemIdEl = document.getElementById("ench-item-id");
-    if (itemIdEl.value.trim()) {
-      itemIdEl.value = "";
-      searchInput.value = "";
+    const currentItem = itemIdEl.value.trim();
+    if (currentItem) {
+      const candidateId = currentItem.replace(/^T[4-8]_/, "T" + newTier + "_");
+      let switched = false;
+      if (candidateId !== currentItem) {
+        try {
+          const hits = await apiJson(
+            "/api/v1/math/items/search?q=" + encodeURIComponent(candidateId) + "&limit=5&base_only=true&min_tier=4",
+          );
+          if (seq !== tierSwitchSeq || document.getElementById("ench-tier").value !== newTier) return;
+          const exact = (hits || []).find(
+            (h) => h.unique_name.split("@")[0].toUpperCase() === candidateId.toUpperCase() && h.enchant_slot,
+          );
+          if (exact) {
+            itemIdEl.value = exact.unique_name.split("@")[0];
+            document.getElementById("ench-slot").value = String(exact.enchant_slot);
+            document.getElementById("ench-base-price").value = "";
+            searchInput.value = exact.name_ru || exact.name_en || itemIdEl.value;
+            switched = true;
+          }
+        } catch {
+          if (seq !== tierSwitchSeq || document.getElementById("ench-tier").value !== newTier) return;
+        }
+      }
+      if (!switched) {
+        itemIdEl.value = "";
+        searchInput.value = "";
+      }
       resultsBox.classList.add("hidden");
     }
     loadEnchant();
@@ -1195,7 +1453,9 @@ function initEnchantPage() {
   for (const id of ["ench-slot", "ench-tax-mode", "ench-premium", "ench-buy-fee", "ench-my-buys"]) {
     document.getElementById(id).addEventListener("change", loadEnchant);
   }
-  document.getElementById("ench-base-price").addEventListener("keydown", (ev) => {
+  const enchBaseInput = document.getElementById("ench-base-price");
+  enchBaseInput.addEventListener("change", loadEnchant);
+  enchBaseInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       ev.preventDefault();
       loadEnchant();
@@ -1229,6 +1489,7 @@ function initEnchantPage() {
     }
   });
   document.getElementById("ench-clear-item-btn").addEventListener("click", () => {
+    tierSwitchSeq++;
     document.getElementById("ench-item-id").value = "";
     document.getElementById("ench-base-price").value = "";
     searchInput.value = "";
@@ -1242,6 +1503,7 @@ function initEnchantPage() {
 /* ================= OVERRIDES ================= */
 function initOverridesPage() {
   let searchTimer = null;
+  let ovSearchSeq = 0;
 
   async function loadOverrides() {
     const tbody = document.getElementById("overrides-tbody");
@@ -1303,15 +1565,19 @@ function initOverridesPage() {
       if (searchTimer) clearTimeout(searchTimer);
       const q = ovSearch.value.trim();
       if (q.length < 2) {
+        ovSearchSeq++;
         ovResults.classList.add("hidden");
         return;
       }
+      const reqId = ++ovSearchSeq;
       searchTimer = setTimeout(async () => {
         try {
           const hits = await apiJson("/api/v1/math/items/search?q=" + encodeURIComponent(q) + "&limit=12");
+          if (reqId !== ovSearchSeq || ovSearch.value.trim().length < 2) return;
           clearNode(ovResults);
           if (!hits || hits.length === 0) {
-            ovResults.classList.add("hidden");
+            ovResults.appendChild(el("div", { class: "muted", text: "Ничего не найдено (проверь sync_catalog)" }));
+            ovResults.classList.remove("hidden");
             return;
           }
           for (const hit of hits) {
@@ -1333,7 +1599,7 @@ function initOverridesPage() {
           }
           ovResults.classList.remove("hidden");
         } catch {
-          ovResults.classList.add("hidden");
+          if (reqId === ovSearchSeq) ovResults.classList.add("hidden");
         }
       }, 250);
     });
@@ -1365,17 +1631,42 @@ function initOverridesPage() {
   loadOverrides();
 }
 
+async function performLogout(endpoint) {
+  try {
+    let resp = await apiFetch(endpoint, { method: "POST" });
+    if (resp.status === 401 || resp.status === 403) {
+      const refreshed = await silentRefresh(true);
+      if (refreshed) {
+        resp = await apiFetch(endpoint, { method: "POST" });
+      } else if (resp.status === 401) {
+        clearLastRefreshTs();
+        window.location.replace("/login");
+        return;
+      }
+    }
+    if (resp.ok) {
+      clearLastRefreshTs();
+      window.location.replace("/login");
+      return;
+    }
+    const data = await resp.json().catch(() => null);
+    showToast(extractErrorMessage(data, resp.status));
+  } catch (err) {
+    showToast((err && err.message) || "Не удалось выйти");
+  }
+}
+
 /* ================= BOOTSTRAP ================= */
 document.addEventListener("DOMContentLoaded", () => {
   const logoutBtn = document.getElementById("logout-btn");
   if (logoutBtn) {
-    logoutBtn.addEventListener("click", async () => {
-      clearLastRefreshTs();
-      try {
-        await apiFetch("/api/v1/auth/logout", { method: "POST" });
-      } finally {
-        window.location.replace("/login");
-      }
+    logoutBtn.addEventListener("click", () => performLogout("/api/v1/auth/logout"));
+  }
+  const logoutAllBtn = document.getElementById("logout-all-btn");
+  if (logoutAllBtn) {
+    logoutAllBtn.addEventListener("click", () => {
+      if (!window.confirm("Завершить сессии на всех устройствах и вкладках?")) return;
+      performLogout("/api/v1/auth/logout-all");
     });
   }
 
