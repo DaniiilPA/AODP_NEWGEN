@@ -1,0 +1,219 @@
+"""Async HTTP client for Albion Online Data Project (AODP) REST price fallback.
+
+Quotes fetched here are stored strictly in ``aodp_price_snapshots`` and NEVER
+inserted into ``market_orders``.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Protocol
+from urllib.parse import quote
+
+import httpx
+
+from app.core.exceptions import UpstreamServiceError
+
+logger = logging.getLogger(__name__)
+
+MAX_AODP_URL_LENGTH = 2500
+_INT64_MAX = 9_223_372_036_854_775_807
+
+AODP_LOCATION_ID_TO_NAME: dict[str, str] = {
+    "0007": "Thetford",
+    "1002": "Lymhurst",
+    "2004": "Bridgewatch",
+    "3008": "Martlock",
+    "4002": "Fort Sterling",
+    "3005": "Caerleon",
+    "5003": "Brecilien",
+    "3003": "Black Market",
+}
+AODP_CITY_NAME_TO_ID: dict[str, str] = {name.casefold(): loc_id for loc_id, name in AODP_LOCATION_ID_TO_NAME.items()}
+
+
+@dataclass(frozen=True, slots=True)
+class AodpPriceEntry:
+    """Normalized quote returned by AODP REST ``/api/v2/stats/prices``."""
+
+    item_id: str
+    location_id: str
+    quality: int
+    sell_price_min: int | None
+    sell_price_min_at: datetime | None
+    buy_price_max: int | None
+    buy_price_max_at: datetime | None
+
+
+class AodpPriceFetcherProtocol(Protocol):
+    """Protocol for fetching fallback market quotes from AODP REST API."""
+
+    async def fetch_prices(
+        self,
+        item_ids: Sequence[str],
+        *,
+        location_ids: Sequence[str],
+        qualities: Sequence[int] = (1,),
+    ) -> list[AodpPriceEntry]: ...
+
+
+def _parse_aodp_datetime(raw: object) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.startswith("0001-01-01"):
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _parse_positive_int(raw: object) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if 0 < raw <= _INT64_MAX else None
+
+
+def chunk_aodp_price_urls(
+    base_url: str,
+    item_ids: Sequence[str],
+    *,
+    location_ids: Sequence[str],
+    qualities: Sequence[int] = (1,),
+    max_url_length: int = MAX_AODP_URL_LENGTH,
+) -> list[str]:
+    """Split ``item_ids`` into AODP REST URLs guaranteed to be ``<= max_url_length`` chars."""
+    clean_base = base_url.rstrip("/")
+    city_names = [AODP_LOCATION_ID_TO_NAME[loc_id] for loc_id in location_ids if loc_id in AODP_LOCATION_ID_TO_NAME]
+    if not city_names or not item_ids:
+        return []
+
+    locs_param = quote(",".join(city_names), safe=",")
+    quals_param = ",".join(str(q) for q in sorted(set(qualities)) if 1 <= q <= 5) or "1"
+    prefix = f"{clean_base}/api/v2/stats/prices/"
+    suffix = f".json?locations={locs_param}&qualities={quals_param}"
+
+    unique_items = list(dict.fromkeys(item.strip() for item in item_ids if item.strip() and len(item.strip()) <= 128))
+    urls: list[str] = []
+    current_chunk: list[str] = []
+    current_items_len = 0
+
+    for item_id in unique_items:
+        encoded = quote(item_id, safe="@_")
+        added_len = len(encoded) + (1 if current_chunk else 0)
+        projected = len(prefix) + current_items_len + added_len + len(suffix)
+        if current_chunk and projected > max_url_length:
+            urls.append(f"{prefix}{','.join(current_chunk)}{suffix}")
+            current_chunk = [encoded]
+            current_items_len = len(encoded)
+        else:
+            current_chunk.append(encoded)
+            current_items_len += added_len
+
+    if current_chunk:
+        urls.append(f"{prefix}{','.join(current_chunk)}{suffix}")
+    return urls
+
+
+class AodpRestClient:
+    """Bounded async client for AODP REST API v2 price quotes."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        timeout_seconds: float = 15.0,
+        max_url_length: int = MAX_AODP_URL_LENGTH,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout_seconds
+        self._max_url_length = max_url_length
+        self._transport = transport
+
+    async def fetch_prices(
+        self,
+        item_ids: Sequence[str],
+        *,
+        location_ids: Sequence[str],
+        qualities: Sequence[int] = (1,),
+    ) -> list[AodpPriceEntry]:
+        """Fetch latest AODP REST price snapshots across ``location_ids`` with URL chunking."""
+        urls = chunk_aodp_price_urls(
+            self._base_url,
+            item_ids,
+            location_ids=location_ids,
+            qualities=qualities,
+            max_url_length=self._max_url_length,
+        )
+        if not urls:
+            return []
+
+        results: list[AodpPriceEntry] = []
+        async with httpx.AsyncClient(
+            timeout=self._timeout,
+            follow_redirects=True,
+            transport=self._transport,
+        ) as client:
+            for url in urls:
+                try:
+                    response = await client.get(url)
+                    response.raise_for_status()
+                    payload = response.json()
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code
+                    logger.warning("AODP REST API returned HTTP %d.", status_code)
+                    raise UpstreamServiceError(
+                        f"AODP REST API returned HTTP {status_code}.",
+                        status_code=503 if status_code in (429, 503) else 502,
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    logger.warning("AODP REST API request failed: %s", type(exc).__name__)
+                    raise UpstreamServiceError("AODP REST API request failed.", status_code=502) from exc
+                except ValueError as exc:
+                    logger.warning("AODP REST API returned invalid JSON.")
+                    raise UpstreamServiceError("AODP REST API returned invalid JSON.", status_code=502) from exc
+
+                if not isinstance(payload, list):
+                    logger.warning("Unexpected non-list payload from AODP REST API.")
+                    continue
+                for raw in payload:
+                    if not isinstance(raw, dict):
+                        continue
+                    raw_item = raw.get("item_id")
+                    raw_city = raw.get("city")
+                    if not isinstance(raw_item, str) or not isinstance(raw_city, str):
+                        continue
+                    item_id = raw_item.strip()
+                    city_name = raw_city.strip()
+                    if not item_id or len(item_id) > 128:
+                        continue
+                    location_id = AODP_CITY_NAME_TO_ID.get(city_name.casefold())
+                    raw_quality = raw.get("quality")
+                    quality = raw_quality if isinstance(raw_quality, int) and not isinstance(raw_quality, bool) else 1
+                    if location_id is None or not (1 <= quality <= 5):
+                        continue
+
+                    sell_min = _parse_positive_int(raw.get("sell_price_min"))
+                    buy_max = _parse_positive_int(raw.get("buy_price_max"))
+                    sell_at = _parse_aodp_datetime(raw.get("sell_price_min_date")) if sell_min is not None else None
+                    buy_at = _parse_aodp_datetime(raw.get("buy_price_max_date")) if buy_max is not None else None
+                    results.append(
+                        AodpPriceEntry(
+                            item_id=item_id,
+                            location_id=location_id,
+                            quality=quality,
+                            sell_price_min=sell_min,
+                            sell_price_min_at=sell_at,
+                            buy_price_max=buy_max,
+                            buy_price_max_at=buy_at,
+                        )
+                    )
+        return results

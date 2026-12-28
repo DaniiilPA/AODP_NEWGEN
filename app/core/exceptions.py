@@ -42,3 +42,10 @@ class ConflictError(AppException):
 
     status_code = 409
     code = "CONFLICT"
+
+
+class UpstreamServiceError(AppException):
+    """Raised when an upstream HTTP dependency (e.g., AODP REST API) fails."""
+
+    status_code = 502
+    code = "UPSTREAM_ERROR"

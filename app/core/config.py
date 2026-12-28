@@ -21,6 +21,12 @@ DEFAULT_AODP_NATS_PORTS: dict[AlbionServer, int] = {
     "europe": 34222,
 }
 
+DEFAULT_AODP_REST_URLS: dict[AlbionServer, str] = {
+    "west": "https://west.albion-online-data.com",
+    "east": "https://east.albion-online-data.com",
+    "europe": "https://europe.albion-online-data.com",
+}
+
 
 def _parse_ingest_secrets(raw: str) -> dict[str, str]:
     """Parse comma-separated ``label:secret`` or bare ``secret`` entries."""
@@ -85,6 +91,7 @@ class Settings(BaseSettings):
     ENV: AppEnv = "dev"
     ALBION_SERVER: AlbionServer = "europe"
     AODP_NATS_URL: str = ""
+    AODP_REST_BASE_URL: str = ""
     LOCAL_NATS_URL: str = "nats://nats:4222"
 
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgrespassword@postgres:5432/albion_db"
@@ -109,6 +116,12 @@ class Settings(BaseSettings):
     HISTORY_TTL_DAYS_DAILY: int = Field(default=60, ge=1)
     GOLD_TTL_DAYS: int = Field(default=90, ge=1)
     DONE_ORDER_TTL_DAYS: int = Field(default=30, ge=1)
+    AODP_SNAPSHOT_TTL_DAYS: int = Field(default=7, ge=1)
+
+    MATH_COMPONENT_STALE_HOURS: int = Field(default=24, ge=1)
+    MATH_BM_FRESH_MINUTES: int = Field(default=15, ge=1)
+    MATH_BM_WARN_MINUTES: int = Field(default=45, ge=1)
+    AODP_FALLBACK_COOLDOWN_SECONDS: int = Field(default=300, ge=0)
 
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_ALLOWED_CHAT_ID: int | None = None
@@ -148,6 +161,8 @@ class Settings(BaseSettings):
         self._cached_ingest_key = (self.INGEST_SECRETS, self.INGEST_SECRET)
         if self.TELEGRAM_ALLOWED_CHAT_IDS.strip():
             _parse_chat_ids(self.TELEGRAM_ALLOWED_CHAT_IDS)
+        if self.MATH_BM_WARN_MINUTES < self.MATH_BM_FRESH_MINUTES:
+            raise ValueError("MATH_BM_WARN_MINUTES must be >= MATH_BM_FRESH_MINUTES.")
         return self
 
     def resolved_aodp_nats_url(self) -> str:
@@ -156,6 +171,12 @@ class Settings(BaseSettings):
             return self.AODP_NATS_URL
         port = DEFAULT_AODP_NATS_PORTS[self.ALBION_SERVER]
         return f"nats://public:thenewalbiondata@nats.albion-online-data.com:{port}"
+
+    def resolved_aodp_rest_url(self) -> str:
+        """Return explicit AODP REST base URL or derive it from ``ALBION_SERVER``."""
+        if self.AODP_REST_BASE_URL.strip():
+            return self.AODP_REST_BASE_URL.strip().rstrip("/")
+        return DEFAULT_AODP_REST_URLS[self.ALBION_SERVER]
 
     def resolved_ingest_secrets(self) -> dict[str, str]:
         """Return cached labeled ingest tokens from ``INGEST_SECRETS`` or fallback ``INGEST_SECRET``."""

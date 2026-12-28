@@ -36,6 +36,29 @@ class FastStatusStatsRow:
 
 
 @dataclass(frozen=True, slots=True)
+class TopOfBookRow:
+    """Batched top-of-book quote for one ``(item_id, location_id)`` from ``market_orders``."""
+
+    item_id: str
+    location_id: str
+    buy_price_max: int | None
+    sell_price_min: int | None
+    latest_updated_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class BmOrderbookRow:
+    """Single active Black Market buy order row for orderbook depth evaluation."""
+
+    item_id: str
+    unit_price: int
+    amount: int
+    quality: int
+    source: str
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class MarketStatsRow:
     """Raw aggregate counters fetched from PostgreSQL for ``/api/v1/market/stats``."""
 
@@ -589,3 +612,145 @@ class MarketRepository:
             latest_gold_price=latest_gold.price if latest_gold is not None else None,
             latest_gold_recorded_at=latest_gold.recorded_at if latest_gold is not None else None,
         )
+
+    async def get_top_of_book_batch(
+        self,
+        *,
+        item_ids: Sequence[str],
+        location_ids: Sequence[str],
+        now: datetime,
+        max_age_hours: int = 24,
+        quality: int | None = None,
+    ) -> dict[tuple[str, str], TopOfBookRow]:
+        """Fetch top buy/sell prices for many ``(item_id, location_id)`` pairs in batched SQL."""
+        unique_items = sorted({item.strip() for item in item_ids if item.strip()})
+        unique_locs = sorted({loc.strip() for loc in location_ids if loc.strip()})
+        if not unique_items or not unique_locs:
+            return {}
+
+        cutoff = now - timedelta(hours=max_age_hours)
+        result: dict[tuple[str, str], TopOfBookRow] = {}
+        for start in range(0, len(unique_items), DEFAULT_UPSERT_CHUNK_SIZE):
+            chunk = unique_items[start : start + DEFAULT_UPSERT_CHUNK_SIZE]
+            filters = [
+                MarketOrder.item_id.in_(chunk),
+                MarketOrder.location_id.in_(unique_locs),
+                MarketOrder.expires_at > now,
+                MarketOrder.updated_at >= cutoff,
+            ]
+            if quality is not None:
+                filters.append(MarketOrder.quality == quality)
+            stmt = (
+                select(
+                    MarketOrder.item_id,
+                    MarketOrder.location_id,
+                    func.max(MarketOrder.unit_price)
+                    .filter(MarketOrder.auction_type == "request")
+                    .label("buy_price_max"),
+                    func.min(MarketOrder.unit_price)
+                    .filter(MarketOrder.auction_type == "offer")
+                    .label("sell_price_min"),
+                    func.max(MarketOrder.updated_at).label("latest_updated_at"),
+                )
+                .where(*filters)
+                .group_by(MarketOrder.item_id, MarketOrder.location_id)
+            )
+            for row in (await self._session.execute(stmt)).all():
+                key = (str(row.item_id), str(row.location_id))
+                result[key] = TopOfBookRow(
+                    item_id=key[0],
+                    location_id=key[1],
+                    buy_price_max=int(row.buy_price_max) if row.buy_price_max is not None else None,
+                    sell_price_min=int(row.sell_price_min) if row.sell_price_min is not None else None,
+                    latest_updated_at=row.latest_updated_at,
+                )
+        return result
+
+    async def get_bm_buy_orderbooks_batch(
+        self,
+        *,
+        item_ids: Sequence[str],
+        now: datetime,
+        bm_location_id: str = "3003",
+    ) -> dict[str, list[BmOrderbookRow]]:
+        """Fetch live Black Market buy-order ladders (Q1-Q4) for many items in batched SQL."""
+        unique_items = sorted({item.strip() for item in item_ids if item.strip()})
+        if not unique_items:
+            return {}
+
+        grouped: dict[str, list[BmOrderbookRow]] = {}
+        for start in range(0, len(unique_items), DEFAULT_UPSERT_CHUNK_SIZE):
+            chunk = unique_items[start : start + DEFAULT_UPSERT_CHUNK_SIZE]
+            stmt = (
+                select(
+                    MarketOrder.item_id,
+                    MarketOrder.unit_price,
+                    MarketOrder.amount,
+                    MarketOrder.quality,
+                    MarketOrder.source,
+                    MarketOrder.updated_at,
+                )
+                .where(
+                    MarketOrder.item_id.in_(chunk),
+                    MarketOrder.location_id == bm_location_id,
+                    MarketOrder.auction_type == "request",
+                    MarketOrder.quality.in_((1, 2, 3, 4)),
+                    MarketOrder.expires_at > now,
+                )
+                .order_by(
+                    MarketOrder.item_id.asc(),
+                    MarketOrder.unit_price.desc(),
+                    MarketOrder.order_id.asc(),
+                )
+            )
+            for row in (await self._session.execute(stmt)).all():
+                item_id = str(row.item_id)
+                grouped.setdefault(item_id, []).append(
+                    BmOrderbookRow(
+                        item_id=item_id,
+                        unit_price=int(row.unit_price),
+                        amount=int(row.amount),
+                        quality=int(row.quality),
+                        source=str(row.source),
+                        updated_at=row.updated_at,
+                    )
+                )
+        return grouped
+
+    async def get_daily_volumes_batch(
+        self,
+        *,
+        item_ids: Sequence[str],
+        location_ids: Sequence[str],
+        now: datetime,
+        days: int = 7,
+    ) -> dict[tuple[str, str], int]:
+        """Compute average daily sold volume from ``market_histories`` (``timescale=1``) in batch."""
+        unique_items = sorted({item.strip() for item in item_ids if item.strip()})
+        unique_locs = sorted({loc.strip() for loc in location_ids if loc.strip()})
+        if not unique_items or not unique_locs or days <= 0:
+            return {}
+
+        cutoff = now - timedelta(days=days)
+        volumes: dict[tuple[str, str], int] = {}
+        for start in range(0, len(unique_items), DEFAULT_UPSERT_CHUNK_SIZE):
+            chunk = unique_items[start : start + DEFAULT_UPSERT_CHUNK_SIZE]
+            stmt = (
+                select(
+                    MarketHistory.item_id,
+                    MarketHistory.location_id,
+                    func.coalesce(func.sum(MarketHistory.item_count), 0).label("total_count"),
+                )
+                .where(
+                    MarketHistory.item_id.in_(chunk),
+                    MarketHistory.location_id.in_(unique_locs),
+                    MarketHistory.timescale == 1,
+                    MarketHistory.bucket_timestamp >= cutoff,
+                )
+                .group_by(MarketHistory.item_id, MarketHistory.location_id)
+            )
+            for row in (await self._session.execute(stmt)).all():
+                total = int(row.total_count)
+                if total > 0:
+                    volumes[(str(row.item_id), str(row.location_id))] = max(1, total // days)
+        return volumes

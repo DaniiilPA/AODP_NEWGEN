@@ -10,16 +10,24 @@ from fastapi.responses import JSONResponse
 from app.api.health import router as health_router
 from app.api.ingest import router as ingest_router
 from app.api.market import router as market_router
+from app.api.math import router as math_router
 from app.api.tracked_orders import router as tracked_orders_router
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.db.session import dispose_engine
+from app.infra.aodp_rest_client import AodpPriceFetcherProtocol, AodpRestClient
 from app.infra.nats_bus import EventBus, NatsEventBus, NullEventBus
+from app.services.math_service import AodpCooldownTracker
 
 logger = logging.getLogger(__name__)
 
 
-def create_app(*, event_bus: EventBus | None = None, env: str | None = None) -> FastAPI:
+def create_app(
+    *,
+    event_bus: EventBus | None = None,
+    aodp_client: AodpPriceFetcherProtocol | None = None,
+    env: str | None = None,
+) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     runtime_env = env if env is not None else settings.ENV
     is_prod = runtime_env == "prod"
@@ -44,6 +52,8 @@ def create_app(*, event_bus: EventBus | None = None, env: str | None = None) -> 
                 bus = NullEventBus()
         app.state.event_bus = bus
         app.state.env = runtime_env
+        app.state.aodp_rest_client = aodp_client or AodpRestClient(base_url=settings.resolved_aodp_rest_url())
+        app.state.aodp_cooldown_tracker = AodpCooldownTracker()
         try:
             yield
         finally:
@@ -70,6 +80,7 @@ def create_app(*, event_bus: EventBus | None = None, env: str | None = None) -> 
     app.include_router(health_router)
     app.include_router(ingest_router)
     app.include_router(market_router)
+    app.include_router(math_router)
     app.include_router(tracked_orders_router)
     return app
 

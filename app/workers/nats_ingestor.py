@@ -17,6 +17,7 @@ from app.infra.aodp_nats_client import AodpNatsClient
 from app.infra.nats_bus import EventBus, NatsEventBus
 from app.repositories.catalog_repo import CatalogRepository
 from app.repositories.market_repo import MarketRepository
+from app.repositories.math_repo import MathRepository
 from app.repositories.tracking_repo import TrackingRepository
 from app.schemas.aodp import RawGoldPricePayload, RawMarketHistoryPayload, RawMarketOrderPayload
 from app.services.ingest_service import IngestService
@@ -47,6 +48,7 @@ class NatsIngestorWorker:
         history_ttl_days_daily: int = 60,
         gold_ttl_days: int = 90,
         done_order_ttl_days: int = 30,
+        aodp_snapshot_ttl_days: int = 7,
         heartbeat_path: Path = DEFAULT_HEARTBEAT_PATH,
     ) -> None:
         self._session_factory = session_factory
@@ -65,6 +67,7 @@ class NatsIngestorWorker:
         self._history_ttl_days_daily = history_ttl_days_daily
         self._gold_ttl_days = gold_ttl_days
         self._done_order_ttl_days = done_order_ttl_days
+        self._aodp_snapshot_ttl_days = aodp_snapshot_ttl_days
         self._heartbeat_path = heartbeat_path
         self._order_buffer: list[RawMarketOrderPayload] = []
         self._history_buffer: list[RawMarketHistoryPayload] = []
@@ -206,13 +209,18 @@ class NatsIngestorWorker:
                 ttl_days=self._done_order_ttl_days,
                 now=ts,
             )
+            aodp_deleted = await MathRepository(session).cleanup_stale_aodp_snapshots(
+                ttl_days=self._aodp_snapshot_ttl_days,
+                now=ts,
+            )
             await session.commit()
-        if hist_deleted or gold_deleted or done_deleted:
+        if hist_deleted or gold_deleted or done_deleted or aodp_deleted:
             logger.info(
-                "Daily retention cleanup removed histories=%d gold=%d done_orders=%d.",
+                "Daily retention cleanup removed histories=%d gold=%d done_orders=%d aodp_snapshots=%d.",
                 hist_deleted,
                 gold_deleted,
                 done_deleted,
+                aodp_deleted,
             )
         return hist_deleted, gold_deleted, done_deleted
 
@@ -309,6 +317,7 @@ async def _run_main() -> None:
         history_ttl_days_daily=settings.HISTORY_TTL_DAYS_DAILY,
         gold_ttl_days=settings.GOLD_TTL_DAYS,
         done_order_ttl_days=settings.DONE_ORDER_TTL_DAYS,
+        aodp_snapshot_ttl_days=settings.AODP_SNAPSHOT_TTL_DAYS,
         heartbeat_path=Path("/tmp/healthy"),  # noqa: S108
     )
     try:

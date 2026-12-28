@@ -1,0 +1,1247 @@
+"""Business use-cases for Math Engine: PriceResolver, BM Capes, Cooking, Enchanting, and Craft Run."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from app.core.config import settings
+from app.core.exceptions import NotFoundError, ValidationError
+from app.core.math_engine.capes import (
+    ALL_CAPE_FACTIONS,
+    CAPE_FACTIONS_BY_KEY,
+    CapeFactionSpec,
+    aggregate_craft_run_shopping,
+    evaluate_base_cape_chain,
+    evaluate_faction_cape_chain,
+    evaluate_run_item_drift,
+    faction_cape_item_id,
+    required_cape_component_ids,
+)
+from app.core.math_engine.cooking import (
+    CHOPPED_FISH_ITEM_ID,
+    FISH_FILLET_TABLE,
+    SAUCE_SPECS,
+    SEAWEED_ITEM_ID,
+    evaluate_cooking_recipe,
+    evaluate_fillet_sources,
+    evaluate_sauces,
+)
+from app.core.math_engine.economics import (
+    BLACK_MARKET_ID,
+    ROYAL_CITY_IDS,
+    SELL_CITY_IDS,
+    apply_buy_order_fee,
+    classify_bm_freshness,
+    evaluate_bm_fast_sell_bucket,
+    resolve_objective_buy_price,
+)
+from app.core.math_engine.enchanting import (
+    ENCHANT_SLOT_COUNTS,
+    detect_enchant_slot,
+    enchant_material_item_id,
+    evaluate_enchanting,
+)
+from app.core.math_engine.types import (
+    BmBucketEvaluation,
+    BmQualityBucket,
+    CityQuote,
+    ComponentPriceQuote,
+    CraftRecipeSpec,
+    MarketTaxConfig,
+    PriceSourceKind,
+)
+from app.core.normalization import normalize_location_id
+from app.db.models.catalog import Item
+from app.db.models.math import CraftRunItem, PriceOverride
+from app.infra.aodp_rest_client import AODP_LOCATION_ID_TO_NAME, AodpPriceFetcherProtocol
+from app.repositories.catalog_repo import CatalogRepository
+from app.repositories.market_repo import MarketRepository
+from app.repositories.math_repo import AodpSnapshotWrite, MathRepository
+from app.repositories.tracking_repo import TrackingRepository
+from app.schemas.math import (
+    BmBucketDTO,
+    BmOrderLevelDTO,
+    CapeBmRowDTO,
+    CapesBmResponse,
+    ComponentQuoteDTO,
+    CookingDishRowDTO,
+    CookingResponse,
+    CraftRunItemCreate,
+    CraftRunItemResponse,
+    CraftRunItemUpdate,
+    CraftRunResponse,
+    EnchantResponse,
+    EnchantStepDTO,
+    FilletAnalysisDTO,
+    FilletSourceOptionDTO,
+    IngredientBreakdownDTO,
+    MathItemSearchHit,
+    PriceOverrideResponse,
+    PriceOverrideUpsert,
+    RefreshAodpRequest,
+    RefreshAodpResponse,
+    RunDriftDTO,
+    SauceEvaluationDTO,
+    ScanChecklistItemDTO,
+    ShoppingEntryDTO,
+)
+
+_PINNED_COOKING_BASES: tuple[str, ...] = (
+    "T7_MEAL_OMELETTE_AVALON",
+    "T7_MEAL_OMELETTE",
+    "T8_MEAL_STEW",
+)
+_COOLDOWN_MAX_ENTRIES = 2000
+
+
+class AodpCooldownTracker:
+    """Bounded in-memory tracker remembering recent AODP REST attempts per item."""
+
+    def __init__(self, max_entries: int = _COOLDOWN_MAX_ENTRIES) -> None:
+        self._max_entries = max_entries
+        self._attempts: dict[str, datetime] = {}
+
+    def get(self, item_id: str) -> datetime | None:
+        return self._attempts.get(item_id)
+
+    def mark(self, item_ids: Sequence[str], ts: datetime) -> None:
+        for item_id in item_ids:
+            self._attempts[item_id] = ts
+        if len(self._attempts) > self._max_entries:
+            oldest_keys = sorted(self._attempts, key=lambda k: self._attempts[k])[
+                : len(self._attempts) - self._max_entries
+            ]
+            for key in oldest_keys:
+                self._attempts.pop(key, None)
+
+
+def _city_name(location_id: str) -> str:
+    return AODP_LOCATION_ID_TO_NAME.get(location_id, location_id)
+
+
+def _to_bucket_dto(ev: BmBucketEvaluation) -> BmBucketDTO:
+    return BmBucketDTO(
+        bucket=ev.bucket,
+        best_buy_price=ev.best_buy_price,
+        profitable_qty=ev.profitable_qty,
+        total_buy_qty=ev.total_buy_qty,
+        total_net_revenue=ev.total_net_revenue,
+        total_cost=ev.total_cost,
+        total_profit=ev.total_profit,
+        avg_unit_profit=ev.avg_unit_profit,
+        roi_pct=ev.roi_pct,
+        levels=[
+            BmOrderLevelDTO(
+                unit_price=lvl.unit_price,
+                amount=lvl.amount,
+                quality=lvl.quality,
+                net_unit_revenue=lvl.net_unit_revenue,
+                unit_profit=lvl.unit_profit,
+                level_profit=lvl.level_profit,
+            )
+            for lvl in ev.levels
+        ],
+    )
+
+
+def _to_quote_dto(quote: ComponentPriceQuote, catalog: Mapping[str, Item]) -> ComponentQuoteDTO:
+    item = catalog.get(quote.item_id)
+    return ComponentQuoteDTO(
+        item_id=quote.item_id,
+        display_name_ru=item.name_ru if item is not None else None,
+        display_name_en=item.name_en if item is not None else None,
+        unit_price=quote.unit_price,
+        effective_buy_price=quote.effective_buy_price,
+        source=quote.source,
+        strategy=quote.strategy,
+        location_id=quote.location_id,
+        location_name=quote.location_name,
+        valid_city_count=quote.valid_city_count,
+        outlier_cities_dropped=quote.outlier_cities_dropped,
+        spread_ratio=quote.spread_ratio,
+        observed_at=quote.observed_at,
+        is_missing=quote.is_missing,
+        note=quote.note,
+    )
+
+
+def _build_scan_checklist(
+    quotes: Mapping[str, ComponentPriceQuote],
+    catalog: Mapping[str, Item],
+    *,
+    only_items: Sequence[str] | None = None,
+) -> list[ScanChecklistItemDTO]:
+    item_ids = sorted(set(only_items)) if only_items is not None else sorted(quotes)
+    checklist: list[ScanChecklistItemDTO] = []
+    for item_id in item_ids:
+        quote = quotes.get(item_id)
+        if quote is None or not quote.is_missing:
+            continue
+        item = catalog.get(item_id)
+        checklist.append(
+            ScanChecklistItemDTO(
+                item_id=item_id,
+                display_name_ru=item.name_ru if item is not None else None,
+                display_name_en=item.name_en if item is not None else None,
+                reason=quote.note or "no_buy_quotes",
+                outlier_cities_dropped=quote.outlier_cities_dropped,
+            )
+        )
+    return checklist
+
+
+class MathService:
+    """Orchestrates 3-tier price resolution, BM capes, cooking, enchanting, and craft runs."""
+
+    def __init__(
+        self,
+        *,
+        market_repo: MarketRepository,
+        math_repo: MathRepository,
+        catalog_repo: CatalogRepository,
+        tracking_repo: TrackingRepository,
+        aodp_client: AodpPriceFetcherProtocol | None = None,
+        cooldown_tracker: AodpCooldownTracker | None = None,
+    ) -> None:
+        self._market_repo = market_repo
+        self._math_repo = math_repo
+        self._catalog_repo = catalog_repo
+        self._tracking_repo = tracking_repo
+        self._aodp_client = aodp_client
+        self._cooldown_tracker = cooldown_tracker or AodpCooldownTracker()
+
+    # --- 3-Tier PriceResolver Cascade ---
+
+    async def resolve_component_prices(
+        self,
+        item_ids: Sequence[str],
+        *,
+        tax: MarketTaxConfig,
+        now: datetime | None = None,
+        use_my_buy_orders: bool = False,
+        stale_hours: int | None = None,
+    ) -> dict[str, ComponentPriceQuote]:
+        """Resolve component procurement prices via 3-tier cascade.
+
+        0. Manual ``price_overrides`` (and optional active ``tracked_orders`` BUY).
+        1. PostgreSQL ``market_orders`` across 5 royal cities (``<= stale_hours``).
+        2. Isolated ``aodp_price_snapshots`` across 5 royal cities (``<= stale_hours``).
+        3. ``needs_input`` (never fabricates fake zero).
+        """
+        ts = now or datetime.now(UTC)
+        max_age = stale_hours if stale_hours is not None else settings.MATH_COMPONENT_STALE_HOURS
+        unique_items = sorted({item.strip() for item in item_ids if item.strip()})
+        if not unique_items:
+            return {}
+
+        resolved: dict[str, ComponentPriceQuote] = {}
+
+        # Tier 0a: Manual overrides (global location_id == "" wins over city-specific)
+        override_rows = await self._math_repo.get_overrides_for_items(unique_items)
+        overrides_by_item: dict[str, list[PriceOverride]] = {}
+        for row in override_rows:
+            overrides_by_item.setdefault(row.item_id, []).append(row)
+
+        for item_id, rows in overrides_by_item.items():
+            global_row = next((r for r in rows if r.location_id == ""), None)
+            chosen = global_row if global_row is not None else min(rows, key=lambda r: (r.unit_price, r.location_id))
+            resolved[item_id] = ComponentPriceQuote(
+                item_id=item_id,
+                unit_price=chosen.unit_price,
+                effective_buy_price=apply_buy_order_fee(chosen.unit_price, tax),
+                source="override",
+                strategy="override",
+                location_id=chosen.location_id or None,
+                location_name=_city_name(chosen.location_id) if chosen.location_id else "Manual Override",
+                valid_city_count=1,
+                observed_at=chosen.updated_at,
+                is_missing=False,
+                note=chosen.note,
+            )
+
+        # Tier 0b: Optional active team BUY orders from tracked_orders
+        if use_my_buy_orders:
+            remaining_for_tracked = [i for i in unique_items if i not in resolved]
+            if remaining_for_tracked:
+                active_tracked = await self._tracking_repo.list_active_for_cache()
+                my_buy_by_item: dict[str, tuple[int, str, datetime]] = {}
+                remaining_set = set(remaining_for_tracked)
+                for tr in active_tracked:
+                    if tr.auction_type != "request" or tr.quality != 1 or tr.item_id not in remaining_set:
+                        continue
+                    prev = my_buy_by_item.get(tr.item_id)
+                    if prev is None or tr.my_price > prev[0]:
+                        my_buy_by_item[tr.item_id] = (tr.my_price, tr.location_id, tr.updated_at)
+                for item_id, (my_price, loc_id, upd_at) in my_buy_by_item.items():
+                    resolved[item_id] = ComponentPriceQuote(
+                        item_id=item_id,
+                        unit_price=my_price,
+                        effective_buy_price=apply_buy_order_fee(my_price, tax),
+                        source="my_buy_order",
+                        strategy="my_buy_order",
+                        location_id=loc_id,
+                        location_name=f"My BUY ({_city_name(loc_id)})",
+                        valid_city_count=1,
+                        observed_at=upd_at,
+                        is_missing=False,
+                    )
+
+        # Tier 1: PostgreSQL market_orders across 5 royal cities
+        remaining_pg = [i for i in unique_items if i not in resolved]
+        pg_quotes_missing: list[str] = []
+        pg_fallback_notes: dict[str, ComponentPriceQuote] = {}
+        if remaining_pg:
+            pg_book = await self._market_repo.get_top_of_book_batch(
+                item_ids=remaining_pg,
+                location_ids=ROYAL_CITY_IDS,
+                now=ts,
+                max_age_hours=max_age,
+                quality=1,
+            )
+            for item_id in remaining_pg:
+                city_quotes: list[CityQuote] = []
+                for loc_id in ROYAL_CITY_IDS:
+                    pg_row = pg_book.get((item_id, loc_id))
+                    if pg_row is None:
+                        continue
+                    city_quotes.append(
+                        CityQuote(
+                            location_id=loc_id,
+                            location_name=_city_name(loc_id),
+                            buy_price_max=pg_row.buy_price_max,
+                            sell_price_min=pg_row.sell_price_min,
+                            observed_at=pg_row.latest_updated_at,
+                            source="market_orders",
+                        )
+                    )
+                quote = resolve_objective_buy_price(item_id, city_quotes, tax)
+                if not quote.is_missing:
+                    resolved[item_id] = quote
+                else:
+                    pg_quotes_missing.append(item_id)
+                    pg_fallback_notes[item_id] = quote
+
+        # Tier 2: Isolated aodp_price_snapshots across 5 royal cities (never mixed into market_orders)
+        if pg_quotes_missing:
+            snapshots = await self._math_repo.get_aodp_snapshots(
+                item_ids=pg_quotes_missing,
+                location_ids=ROYAL_CITY_IDS,
+                now=ts,
+                max_age_hours=max_age,
+                quality=1,
+            )
+            for item_id in pg_quotes_missing:
+                snap_quotes: list[CityQuote] = []
+                for loc_id in ROYAL_CITY_IDS:
+                    snap = snapshots.get((item_id, loc_id))
+                    if snap is None:
+                        continue
+                    snap_quotes.append(
+                        CityQuote(
+                            location_id=loc_id,
+                            location_name=_city_name(loc_id),
+                            buy_price_max=snap.buy_price_max,
+                            sell_price_min=snap.sell_price_min,
+                            observed_at=snap.buy_price_max_at or snap.fetched_at,
+                            source="aodp_snapshot",
+                        )
+                    )
+                snap_quote = resolve_objective_buy_price(item_id, snap_quotes, tax)
+                if not snap_quote.is_missing:
+                    resolved[item_id] = snap_quote
+                else:
+                    # Prefer outlier diagnostic if either Postgres or AODP dropped outliers
+                    pg_q = pg_fallback_notes[item_id]
+                    if snap_quote.outlier_cities_dropped > pg_q.outlier_cities_dropped:
+                        resolved[item_id] = snap_quote
+                    else:
+                        resolved[item_id] = pg_q
+
+        return resolved
+
+    async def _resolve_sell_quotes_batch(
+        self,
+        item_ids: Sequence[str],
+        *,
+        location_ids: Sequence[str],
+        now: datetime,
+        max_age_hours: int,
+    ) -> dict[str, list[CityQuote]]:
+        """Resolve sell quotes per item across ``location_ids`` from Postgres with AODP snapshot fallback."""
+        unique_items = sorted({i.strip() for i in item_ids if i.strip()})
+        if not unique_items:
+            return {}
+
+        pg_book = await self._market_repo.get_top_of_book_batch(
+            item_ids=unique_items,
+            location_ids=location_ids,
+            now=now,
+            max_age_hours=max_age_hours,
+        )
+        snapshots = await self._math_repo.get_aodp_snapshots(
+            item_ids=unique_items,
+            location_ids=location_ids,
+            now=now,
+            max_age_hours=max_age_hours,
+            quality=1,
+        )
+
+        by_item: dict[str, list[CityQuote]] = {}
+        for item_id in unique_items:
+            quotes: list[CityQuote] = []
+            for loc_id in location_ids:
+                pg_row = pg_book.get((item_id, loc_id))
+                if pg_row is not None and pg_row.sell_price_min is not None and pg_row.sell_price_min > 0:
+                    quotes.append(
+                        CityQuote(
+                            location_id=loc_id,
+                            location_name=_city_name(loc_id),
+                            buy_price_max=pg_row.buy_price_max,
+                            sell_price_min=pg_row.sell_price_min,
+                            observed_at=pg_row.latest_updated_at,
+                            source="market_orders",
+                        )
+                    )
+                    continue
+                snap = snapshots.get((item_id, loc_id))
+                if snap is not None and snap.sell_price_min is not None and snap.sell_price_min > 0:
+                    quotes.append(
+                        CityQuote(
+                            location_id=loc_id,
+                            location_name=_city_name(loc_id),
+                            buy_price_max=snap.buy_price_max,
+                            sell_price_min=snap.sell_price_min,
+                            observed_at=snap.sell_price_min_at or snap.fetched_at,
+                            source="aodp_snapshot",
+                        )
+                    )
+            by_item[item_id] = quotes
+        return by_item
+
+    # --- AODP REST Fallback Refresh (with Cooldown) ---
+
+    async def refresh_missing_from_aodp(
+        self,
+        payload: RefreshAodpRequest,
+        *,
+        now: datetime | None = None,
+    ) -> RefreshAodpResponse:
+        """Fetch fallback quotes from AODP REST API into ``aodp_price_snapshots`` with cooldown."""
+        if self._aodp_client is None:
+            raise ValidationError("AODP REST client is not configured.")
+
+        ts = now or datetime.now(UTC)
+        cooldown_sec = settings.AODP_FALLBACK_COOLDOWN_SECONDS
+        unique_items = list(dict.fromkeys(item.strip() for item in payload.item_ids if item.strip()))
+        if not unique_items:
+            raise ValidationError("At least one valid item_id is required.")
+
+        to_fetch: list[str] = []
+        skipped = 0
+        if payload.force or cooldown_sec <= 0:
+            to_fetch = unique_items
+        else:
+            db_last_fetches = await self._math_repo.get_latest_snapshot_fetch_times(unique_items)
+            cutoff = ts - timedelta(seconds=cooldown_sec)
+            for item_id in unique_items:
+                last_db = db_last_fetches.get(item_id)
+                last_mem = self._cooldown_tracker.get(item_id)
+                latest = max((dt for dt in (last_db, last_mem) if dt is not None), default=None)
+                if latest is not None and latest > cutoff:
+                    skipped += 1
+                else:
+                    to_fetch.append(item_id)
+
+        if not to_fetch:
+            return RefreshAodpResponse(
+                requested_count=len(unique_items),
+                fetched_item_count=0,
+                skipped_cooldown_count=skipped,
+                snapshots_upserted=0,
+                cooldown_seconds=cooldown_sec,
+            )
+
+        locations = SELL_CITY_IDS if payload.include_sell_cities else ROYAL_CITY_IDS
+        entries = await self._aodp_client.fetch_prices(to_fetch, location_ids=locations, qualities=(1,))
+        writes = [
+            AodpSnapshotWrite(
+                item_id=e.item_id,
+                location_id=e.location_id,
+                quality=e.quality,
+                sell_price_min=e.sell_price_min,
+                sell_price_min_at=e.sell_price_min_at,
+                buy_price_max=e.buy_price_max,
+                buy_price_max_at=e.buy_price_max_at,
+            )
+            for e in entries
+        ]
+        upserted = await self._math_repo.upsert_aodp_snapshots(writes, fetched_at=ts)
+        self._cooldown_tracker.mark(to_fetch, ts)
+
+        return RefreshAodpResponse(
+            requested_count=len(unique_items),
+            fetched_item_count=len(to_fetch),
+            skipped_cooldown_count=skipped,
+            snapshots_upserted=upserted,
+            cooldown_seconds=cooldown_sec,
+        )
+
+    # --- Primary #1: Black Market Capes ---
+
+    async def calculate_capes_bm(
+        self,
+        *,
+        tiers: Sequence[int] = (5, 6),
+        factions: Sequence[str] | None = None,
+        tax: MarketTaxConfig,
+        use_my_buy_orders: bool = False,
+        only_profitable: bool = False,
+        min_profit: int = 0,
+        now: datetime | None = None,
+    ) -> CapesBmResponse:
+        """Calculate Black Market fast-sell profitability for all requested faction capes."""
+        ts = now or datetime.now(UTC)
+        clean_tiers = sorted({t for t in tiers if 4 <= t <= 8})
+        if not clean_tiers:
+            raise ValidationError("At least one valid cape tier in 4..8 is required.")
+
+        selected_factions: list[CapeFactionSpec]
+        if factions:
+            selected_factions = []
+            for key in factions:
+                spec = CAPE_FACTIONS_BY_KEY.get(key.strip().lower())
+                if spec is None:
+                    raise ValidationError(f"Unknown cape faction key: '{key}'.")
+                if spec not in selected_factions:
+                    selected_factions.append(spec)
+        else:
+            selected_factions = list(ALL_CAPE_FACTIONS)
+
+        component_ids = required_cape_component_ids(clean_tiers, selected_factions)
+        cape_item_ids = [
+            faction_cape_item_id(fac, tier, ench)
+            for tier in clean_tiers
+            for fac in selected_factions
+            for ench in range(4)
+        ]
+
+        quotes = await self.resolve_component_prices(
+            sorted(component_ids),
+            tax=tax,
+            now=ts,
+            use_my_buy_orders=use_my_buy_orders,
+        )
+        bm_books = await self._market_repo.get_bm_buy_orderbooks_batch(
+            item_ids=cape_item_ids,
+            now=ts,
+            bm_location_id=BLACK_MARKET_ID,
+        )
+        bm_volumes = await self._market_repo.get_daily_volumes_batch(
+            item_ids=cape_item_ids,
+            location_ids=(BLACK_MARKET_ID,),
+            now=ts,
+            days=7,
+        )
+        catalog = await self._catalog_repo.get_items_by_unique_names(sorted(component_ids | set(cape_item_ids)))
+
+        base_chains = {tier: evaluate_base_cape_chain(tier, quotes) for tier in clean_tiers}
+
+        all_rows: list[CapeBmRowDTO] = []
+        scanned_fresh = 0
+        scanned_warn = 0
+        profitable_q12 = 0
+        profitable_q34 = 0
+
+        for tier in clean_tiers:
+            for fac in selected_factions:
+                chain = evaluate_faction_cape_chain(fac, tier, quotes, base_chain=base_chains[tier])
+                for ench in range(4):
+                    ev = chain[ench]
+                    bm_orders = bm_books.get(ev.item_id, [])
+                    tuples = [(o.unit_price, o.amount, o.quality) for o in bm_orders]
+
+                    q12_eval = evaluate_bm_fast_sell_bucket("q1_q2", tuples, ev.unit_cost, tax)
+                    q34_eval = evaluate_bm_fast_sell_bucket("q3_q4", tuples, ev.unit_cost, tax)
+
+                    latest_my = max((o.updated_at for o in bm_orders if o.source == "my_client"), default=None)
+                    latest_any = max((o.updated_at for o in bm_orders), default=None)
+                    freshness, age_min = classify_bm_freshness(
+                        latest_my,
+                        latest_any,
+                        ts,
+                        fresh_minutes=settings.MATH_BM_FRESH_MINUTES,
+                        warn_minutes=settings.MATH_BM_WARN_MINUTES,
+                    )
+
+                    if freshness == "fresh":
+                        scanned_fresh += 1
+                    elif freshness == "warn":
+                        scanned_warn += 1
+                    if q12_eval.profitable_qty > 0:
+                        profitable_q12 += 1
+                    if q34_eval.profitable_qty > 0:
+                        profitable_q34 += 1
+
+                    max_bucket_profit = max(q12_eval.total_profit, q34_eval.total_profit)
+                    if only_profitable and q12_eval.profitable_qty == 0 and q34_eval.profitable_qty == 0:
+                        continue
+                    if min_profit > 0 and max_bucket_profit < min_profit:
+                        continue
+
+                    cat_item = catalog.get(ev.item_id)
+                    comp_dtos: list[IngredientBreakdownDTO] = []
+                    for comp in ev.components:
+                        c_quote = quotes.get(comp.item_id)
+                        c_item = catalog.get(comp.item_id)
+                        comp_dtos.append(
+                            IngredientBreakdownDTO(
+                                item_id=comp.item_id,
+                                display_name_ru=c_item.name_ru if c_item is not None else None,
+                                display_name_en=c_item.name_en if c_item is not None else None,
+                                count=comp.count,
+                                returnable=comp.returnable,
+                                unit_price=c_quote.unit_price if c_quote is not None else None,
+                                effective_buy_price=c_quote.effective_buy_price if c_quote is not None else None,
+                                source=c_quote.source if c_quote is not None else "needs_input",
+                                location_name=c_quote.location_name if c_quote is not None else None,
+                            )
+                        )
+
+                    all_rows.append(
+                        CapeBmRowDTO(
+                            item_id=ev.item_id,
+                            faction_key=fac.key,
+                            faction_name_ru=fac.display_name_ru,
+                            faction_name_en=fac.display_name_en,
+                            display_name_ru=cat_item.name_ru if cat_item is not None else None,
+                            display_name_en=cat_item.name_en if cat_item is not None else None,
+                            tier=tier,
+                            enchant=ench,
+                            unit_cost=ev.unit_cost,
+                            craft_method=ev.method,
+                            path_a_cost=ev.path_a_cost,
+                            path_b_cost=ev.path_b_cost,
+                            components=comp_dtos,
+                            missing_items=list(ev.missing_items),
+                            q1_q2=_to_bucket_dto(q12_eval),
+                            q3_q4=_to_bucket_dto(q34_eval),
+                            bm_freshness=freshness,
+                            bm_age_minutes=age_min,
+                            bm_daily_volume=bm_volumes.get((ev.item_id, BLACK_MARKET_ID)),
+                        )
+                    )
+
+        all_rows.sort(
+            key=lambda r: (
+                -(r.q1_q2.total_profit),
+                -(r.q3_q4.total_profit),
+                r.tier,
+                r.faction_key,
+                r.enchant,
+            )
+        )
+
+        checklist = _build_scan_checklist(quotes, catalog)
+        return CapesBmResponse(
+            computed_at=ts,
+            tiers=clean_tiers,
+            total_variants=len(clean_tiers) * len(selected_factions) * 4,
+            scanned_fresh_count=scanned_fresh,
+            scanned_warn_count=scanned_warn,
+            profitable_q1_q2_count=profitable_q12,
+            profitable_q3_q4_count=profitable_q34,
+            rows=all_rows,
+            scan_checklist=checklist,
+        )
+
+    # --- Primary #2: Fish Sauces & Cooking ---
+
+    async def calculate_cooking(
+        self,
+        *,
+        rrr_pct: Decimal = Decimal("47.9"),
+        tax: MarketTaxConfig,
+        query: str | None = None,
+        tiers: Sequence[int] | None = None,
+        manual_fillet_price: int | None = None,
+        fillet_delta: int = 0,
+        use_my_buy_orders: bool = False,
+        limit: int = 100,
+        now: datetime | None = None,
+    ) -> CookingResponse:
+        """Evaluate fish fillet sources, fish sauces (0% RRR), and cooking recipes (RRR on food+sauces)."""
+        if rrr_pct < Decimal("0") or rrr_pct >= Decimal("100"):
+            raise ValidationError("rrr_pct must be in [0, 100).")
+
+        ts = now or datetime.now(UTC)
+        recipes = await self._math_repo.list_recipes(category="food", tiers=tiers)
+
+        # Optional search filter over recipe item_id and catalog RU/EN names
+        if query and query.strip():
+            base_food_catalog = await self._catalog_repo.get_items_by_unique_names([r.item_id for r in recipes])
+            tokens = [tok.casefold() for tok in query.strip().split() if tok.strip()]
+            filtered_recipes: list[CraftRecipeSpec] = []
+            for rec in recipes:
+                cat = base_food_catalog.get(rec.item_id)
+                haystack = " ".join(
+                    part
+                    for part in (
+                        rec.item_id,
+                        cat.name_ru if cat and cat.name_ru else "",
+                        cat.name_en if cat and cat.name_en else "",
+                    )
+                    if part
+                ).casefold()
+                if all(tok in haystack for tok in tokens):
+                    filtered_recipes.append(rec)
+            recipes = filtered_recipes
+        recipe_ids = [r.item_id for r in recipes]
+
+        # Collect all fish/sauce + recipe ingredient IDs in one batch
+        sauce_and_fish_ids: set[str] = {
+            CHOPPED_FISH_ITEM_ID,
+            SEAWEED_ITEM_ID,
+            *(f.item_id for f in FISH_FILLET_TABLE),
+            *(s.item_id for s in SAUCE_SPECS),
+        }
+        ingredient_ids: set[str] = set(sauce_and_fish_ids)
+        for rec in recipes:
+            for ing in rec.ingredients:
+                ingredient_ids.add(ing.item_id)
+
+        quotes = await self.resolve_component_prices(
+            sorted(ingredient_ids),
+            tax=tax,
+            now=ts,
+            use_my_buy_orders=use_my_buy_orders,
+        )
+
+        # Fetch Chopped Fish direct sell price + dish sell prices across 7 sell cities
+        sell_target_ids = sorted({CHOPPED_FISH_ITEM_ID, *(r.item_id for r in recipes)})
+        sell_quotes_by_item = await self._resolve_sell_quotes_batch(
+            sell_target_ids,
+            location_ids=SELL_CITY_IDS,
+            now=ts,
+            max_age_hours=settings.MATH_COMPONENT_STALE_HOURS,
+        )
+        chopped_sells = [
+            q.sell_price_min
+            for q in sell_quotes_by_item.get(CHOPPED_FISH_ITEM_ID, [])
+            if q.sell_price_min is not None and q.sell_price_min > 0
+        ]
+        min_chopped_sell = min(chopped_sells) if chopped_sells else None
+
+        fillet_analysis = evaluate_fillet_sources(
+            quotes,
+            chopped_fish_sell_price=min_chopped_sell,
+            manual_fillet_price=manual_fillet_price,
+            fillet_delta=fillet_delta,
+        )
+        sauce_evals = evaluate_sauces(fillet_analysis.chosen_fillet_price, quotes)
+        sauce_eval_by_id = {s.item_id: s for s in sauce_evals}
+        sauce_cost_overrides = {s.item_id: s.effective_cost for s in sauce_evals if s.effective_cost is not None}
+
+        # Derive source label for crafted fish sauces from underlying fillet/seaweed inputs
+        seaweed_q = quotes.get(SEAWEED_ITEM_ID)
+        best_fillet_id = (
+            fillet_analysis.best_market_option.item_id if fillet_analysis.best_market_option is not None else None
+        )
+        fillet_q = quotes.get(best_fillet_id) if best_fillet_id is not None else None
+        if manual_fillet_price is not None:
+            crafted_sauce_source: PriceSourceKind = "override"
+        elif fillet_q is not None and not fillet_q.is_missing:
+            crafted_sauce_source = fillet_q.source
+        elif seaweed_q is not None and not seaweed_q.is_missing:
+            crafted_sauce_source = seaweed_q.source
+        else:
+            crafted_sauce_source = "postgres"
+
+        volumes = await self._market_repo.get_daily_volumes_batch(
+            item_ids=[r.item_id for r in recipes],
+            location_ids=SELL_CITY_IDS,
+            now=ts,
+            days=7,
+        )
+        all_catalog = await self._catalog_repo.get_items_by_unique_names(sorted(ingredient_ids | set(recipe_ids)))
+
+        dish_rows: list[CookingDishRowDTO] = []
+        for rec in recipes:
+            ev = evaluate_cooking_recipe(
+                rec,
+                quotes,
+                sell_quotes_by_item.get(rec.item_id, []),
+                rrr_pct=rrr_pct,
+                tax=tax,
+                sauce_cost_overrides=sauce_cost_overrides,
+            )
+            cat = all_catalog.get(rec.item_id)
+            base_id = rec.item_id.split("@", 1)[0]
+            is_pinned = base_id in _PINNED_COOKING_BASES
+
+            ing_dtos: list[IngredientBreakdownDTO] = []
+            for ing in rec.ingredients:
+                iq = quotes.get(ing.item_id)
+                icat = all_catalog.get(ing.item_id)
+                sauce_ev = sauce_eval_by_id.get(ing.item_id)
+                if sauce_ev is not None and sauce_ev.recommended_method == "craft" and sauce_ev.effective_cost:
+                    ing_unit_price: int | None = sauce_ev.effective_cost
+                    ing_eff_price: int | None = sauce_ev.effective_cost
+                    ing_source: PriceSourceKind = crafted_sauce_source
+                    ing_loc_name: str | None = "Craft Sauce"
+                else:
+                    ing_unit_price = iq.unit_price if iq is not None else None
+                    ing_eff_price = sauce_cost_overrides.get(ing.item_id)
+                    if ing_eff_price is None and iq is not None:
+                        ing_eff_price = iq.effective_buy_price
+                    ing_source = iq.source if iq is not None else "needs_input"
+                    ing_loc_name = iq.location_name if iq is not None else None
+                ing_dtos.append(
+                    IngredientBreakdownDTO(
+                        item_id=ing.item_id,
+                        display_name_ru=icat.name_ru if icat is not None else None,
+                        display_name_en=icat.name_en if icat is not None else None,
+                        count=ing.count,
+                        returnable=ing.returnable,
+                        unit_price=ing_unit_price,
+                        effective_buy_price=ing_eff_price,
+                        source=ing_source,
+                        location_name=ing_loc_name,
+                    )
+                )
+
+            vol = volumes.get((rec.item_id, ev.best_sell_location_id)) if ev.best_sell_location_id is not None else None
+            dish_rows.append(
+                CookingDishRowDTO(
+                    item_id=rec.item_id,
+                    display_name_ru=cat.name_ru if cat is not None else None,
+                    display_name_en=cat.name_en if cat is not None else None,
+                    tier=ev.tier,
+                    enchant=ev.enchant,
+                    amount_crafted=ev.amount_crafted,
+                    crafting_focus=ev.crafting_focus,
+                    rrr_pct=ev.rrr_pct,
+                    ingredients_cost=ev.ingredients_cost,
+                    station_fee=ev.station_fee,
+                    total_batch_cost=ev.total_batch_cost,
+                    unit_cost=ev.unit_cost,
+                    best_sell_location_id=ev.best_sell_location_id,
+                    best_sell_location_name=ev.best_sell_location_name,
+                    best_sell_price=ev.best_sell_price,
+                    net_unit_revenue=ev.net_unit_revenue,
+                    profit_per_unit=ev.profit_per_unit,
+                    profit_per_batch=ev.profit_per_batch,
+                    roi_pct=ev.roi_pct,
+                    silver_per_focus=ev.silver_per_focus,
+                    daily_volume=vol,
+                    is_pinned=is_pinned,
+                    ingredients=ing_dtos,
+                    missing_items=list(ev.missing_items),
+                )
+            )
+
+        dish_rows.sort(
+            key=lambda d: (
+                not d.is_pinned,
+                d.profit_per_batch is None,
+                -(d.profit_per_batch if d.profit_per_batch is not None else 0),
+                d.tier,
+                d.item_id,
+            )
+        )
+        dish_rows = dish_rows[:limit]
+
+        fillet_dto = FilletAnalysisDTO(
+            options=[
+                FilletSourceOptionDTO(
+                    item_id=opt.item_id,
+                    display_name_ru=all_catalog[opt.item_id].name_ru if opt.item_id in all_catalog else None,
+                    display_name_en=all_catalog[opt.item_id].name_en if opt.item_id in all_catalog else None,
+                    kind=opt.kind,
+                    tier=opt.tier,
+                    fillets_per_unit=opt.fillets_per_unit,
+                    raw_unit_price=opt.raw_unit_price,
+                    cost_per_fillet=opt.cost_per_fillet,
+                    location_name=opt.location_name,
+                )
+                for opt in fillet_analysis.options
+            ],
+            best_market_item_id=(
+                fillet_analysis.best_market_option.item_id if fillet_analysis.best_market_option is not None else None
+            ),
+            best_market_cost_per_fillet=(
+                fillet_analysis.best_market_option.cost_per_fillet
+                if fillet_analysis.best_market_option is not None
+                else None
+            ),
+            chosen_fillet_price=fillet_analysis.chosen_fillet_price,
+            manual_fillet_price=fillet_analysis.manual_fillet_price,
+            fillet_delta=fillet_analysis.fillet_delta,
+        )
+
+        sauce_dtos = [
+            SauceEvaluationDTO(
+                level=s.level,
+                item_id=s.item_id,
+                display_name_ru=all_catalog[s.item_id].name_ru if s.item_id in all_catalog else None,
+                display_name_en=all_catalog[s.item_id].name_en if s.item_id in all_catalog else None,
+                fillets_required=s.fillets_required,
+                seaweed_required=s.seaweed_required,
+                craft_cost=s.craft_cost,
+                buy_cost=s.buy_cost,
+                effective_cost=s.effective_cost,
+                recommended_method=s.recommended_method,
+                savings_vs_buy=s.savings_vs_buy,
+            )
+            for s in sauce_evals
+        ]
+
+        # Include only missing ingredients relevant to returned dishes + seaweed/chopped fish
+        relevant_missing_ids: set[str] = {CHOPPED_FISH_ITEM_ID, SEAWEED_ITEM_ID}
+        for dish in dish_rows:
+            relevant_missing_ids.update(dish.missing_items)
+        checklist = _build_scan_checklist(quotes, all_catalog, only_items=sorted(relevant_missing_ids))
+
+        return CookingResponse(
+            computed_at=ts,
+            rrr_pct=rrr_pct,
+            fillet_analysis=fillet_dto,
+            sauces=sauce_dtos,
+            dishes=dish_rows,
+            scan_checklist=checklist,
+        )
+
+    # --- Secondary: Enchanting Calculator ---
+
+    async def calculate_enchant(
+        self,
+        *,
+        tier: int,
+        artifact_count: int | None = None,
+        item_id: str | None = None,
+        base_price: int | None = None,
+        tax: MarketTaxConfig,
+        sell_tax_mode: str = "sell_order",
+        use_my_buy_orders: bool = False,
+        now: datetime | None = None,
+    ) -> EnchantResponse:
+        """Calculate enchanting costs for ``96 / 192 / 288 / 384`` slots across ``.0 -> .3``."""
+        if tier < 4 or tier > 8:
+            raise ValidationError("Enchanting supports tiers 4..8.")
+
+        clean_item_base = item_id.strip().split("@", 1)[0] if item_id and item_id.strip() else None
+        resolved_slot = artifact_count
+        if resolved_slot is None and clean_item_base is not None:
+            resolved_slot = detect_enchant_slot(clean_item_base)
+        if resolved_slot is None:
+            resolved_slot = 96
+        if resolved_slot not in ENCHANT_SLOT_COUNTS:
+            raise ValidationError(f"artifact_count must be one of {ENCHANT_SLOT_COUNTS}.")
+
+        ts = now or datetime.now(UTC)
+        rune_id = enchant_material_item_id(tier, 1)
+        soul_id = enchant_material_item_id(tier, 2)
+        relic_id = enchant_material_item_id(tier, 3)
+
+        mat_ids = [rune_id, soul_id, relic_id]
+        mat_quotes = await self.resolve_component_prices(
+            mat_ids,
+            tax=tax,
+            now=ts,
+            use_my_buy_orders=use_my_buy_orders,
+        )
+
+        item_prices_by_enchant: dict[int, int | None] = {0: base_price, 1: None, 2: None, 3: None}
+        catalog_ids = list(mat_ids)
+
+        if clean_item_base is not None:
+            variant_ids = [clean_item_base, f"{clean_item_base}@1", f"{clean_item_base}@2", f"{clean_item_base}@3"]
+            catalog_ids.extend(variant_ids)
+            sell_quotes = await self._resolve_sell_quotes_batch(
+                variant_ids,
+                location_ids=ROYAL_CITY_IDS,
+                now=ts,
+                max_age_hours=settings.MATH_COMPONENT_STALE_HOURS,
+            )
+            for idx, vid in enumerate(variant_ids):
+                if idx == 0 and base_price is not None and base_price > 0:
+                    continue
+                prices = [
+                    q.sell_price_min for q in sell_quotes.get(vid, []) if q.sell_price_min and q.sell_price_min > 0
+                ]
+                if prices:
+                    item_prices_by_enchant[idx] = min(prices)
+
+        catalog = await self._catalog_repo.get_items_by_unique_names(catalog_ids)
+        ev = evaluate_enchanting(
+            tier=tier,
+            artifact_count=resolved_slot,
+            item_prices_by_enchant=item_prices_by_enchant,
+            material_prices=mat_quotes,
+            tax=tax,
+            sell_tax_mode=sell_tax_mode,
+        )
+
+        base_cat = catalog.get(clean_item_base) if clean_item_base is not None else None
+        return EnchantResponse(
+            computed_at=ts,
+            item_id=clean_item_base,
+            display_name_ru=base_cat.name_ru if base_cat is not None else None,
+            display_name_en=base_cat.name_en if base_cat is not None else None,
+            tier=tier,
+            artifact_count=resolved_slot,
+            rune_quote=_to_quote_dto(mat_quotes[rune_id], catalog),
+            soul_quote=_to_quote_dto(mat_quotes[soul_id], catalog),
+            relic_quote=_to_quote_dto(mat_quotes[relic_id], catalog),
+            steps=[
+                EnchantStepDTO(
+                    from_enchant=s.from_enchant,
+                    to_enchant=s.to_enchant,
+                    materials_cost=s.materials_cost,
+                    start_item_price=s.start_item_price,
+                    total_cost=s.total_cost,
+                    target_market_price=s.target_market_price,
+                    net_sell_revenue=s.net_sell_revenue,
+                    profit_vs_market=s.profit_vs_market,
+                    roi_pct=s.roi_pct,
+                    savings_vs_buying_target=s.savings_vs_buying_target,
+                    missing_items=list(s.missing_items),
+                )
+                for s in ev.steps
+            ],
+        )
+
+    # --- Live Team Craft Run ('Ходка') with BM Drift Detection ---
+
+    async def get_craft_run(
+        self,
+        *,
+        tax: MarketTaxConfig,
+        use_my_buy_orders: bool = False,
+        now: datetime | None = None,
+    ) -> CraftRunResponse:
+        """Return live team craft run with per-item BM drift warnings and aggregated shopping list."""
+        ts = now or datetime.now(UTC)
+        rows = await self._math_repo.list_run_items()
+        if not rows:
+            return CraftRunResponse(
+                computed_at=ts,
+                items=[],
+                shopping_list=[],
+                total_quantity=0,
+                uncrafted_quantity=0,
+                total_expected_cost=0,
+                total_expected_revenue=0,
+                total_expected_profit=0,
+                drifted_count=0,
+            )
+
+        run_item_ids = sorted({r.item_id for r in rows})
+        component_ids = sorted({comp_id for r in rows for comp_id in r.components_json})
+
+        bm_books = await self._market_repo.get_bm_buy_orderbooks_batch(
+            item_ids=run_item_ids,
+            now=ts,
+            bm_location_id=BLACK_MARKET_ID,
+        )
+        comp_quotes = await self.resolve_component_prices(
+            component_ids,
+            tax=tax,
+            now=ts,
+            use_my_buy_orders=use_my_buy_orders,
+        )
+        catalog = await self._catalog_repo.get_items_by_unique_names(component_ids)
+
+        item_responses: list[CraftRunItemResponse] = []
+        uncrafted_inputs: list[tuple[int, Mapping[str, int]]] = []
+        total_qty = 0
+        uncrafted_qty = 0
+        total_cost = 0
+        total_rev = 0
+        total_profit = 0
+        drifted_count = 0
+
+        for row in rows:
+            total_qty += row.quantity
+            total_cost += row.expected_unit_cost * row.quantity
+            total_rev += row.expected_unit_sell * row.quantity
+            total_profit += row.expected_total_profit
+
+            if not row.is_crafted:
+                uncrafted_qty += row.quantity
+                uncrafted_inputs.append((row.quantity, row.components_json))
+
+            bm_orders = bm_books.get(row.item_id, [])
+            tuples = [(o.unit_price, o.amount, o.quality) for o in bm_orders]
+            bucket: BmQualityBucket = "q3_q4" if row.quality_bucket == "q3_q4" else "q1_q2"
+            bucket_eval = evaluate_bm_fast_sell_bucket(bucket, tuples, row.expected_unit_cost, tax)
+            drift_eval = evaluate_run_item_drift(row.quantity, bucket_eval)
+            if not row.is_crafted and drift_eval.is_drifted:
+                drifted_count += 1
+
+            item_responses.append(
+                CraftRunItemResponse(
+                    id=row.id,
+                    item_id=row.item_id,
+                    display_name=row.display_name,
+                    tier=int(row.tier),
+                    enchant=int(row.enchant),
+                    faction=row.faction,
+                    quantity=int(row.quantity),
+                    quality_bucket=bucket,
+                    craft_method=row.craft_method,
+                    components=dict(row.components_json),
+                    expected_unit_cost=int(row.expected_unit_cost),
+                    expected_unit_sell=int(row.expected_unit_sell),
+                    expected_total_profit=int(row.expected_total_profit),
+                    is_crafted=bool(row.is_crafted),
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                    drift=RunDriftDTO(
+                        planned_qty=drift_eval.planned_qty,
+                        current_profitable_qty=drift_eval.current_profitable_qty,
+                        current_best_buy=drift_eval.current_best_buy,
+                        is_drifted=drift_eval.is_drifted,
+                        shortfall_qty=drift_eval.shortfall_qty,
+                        reason=drift_eval.reason,
+                    ),
+                )
+            )
+
+        shopping_entries = aggregate_craft_run_shopping(uncrafted_inputs, comp_quotes)
+        shopping_dtos = [
+            ShoppingEntryDTO(
+                item_id=e.item_id,
+                display_name_ru=catalog[e.item_id].name_ru if e.item_id in catalog else None,
+                display_name_en=catalog[e.item_id].name_en if e.item_id in catalog else None,
+                quantity=e.quantity,
+                unit_price=e.unit_price,
+                effective_unit_price=e.effective_unit_price,
+                total_cost=e.total_cost,
+                source=e.source,
+                location_id=e.location_id,
+                location_name=e.location_name,
+            )
+            for e in shopping_entries
+        ]
+
+        return CraftRunResponse(
+            computed_at=ts,
+            items=item_responses,
+            shopping_list=shopping_dtos,
+            total_quantity=total_qty,
+            uncrafted_quantity=uncrafted_qty,
+            total_expected_cost=total_cost,
+            total_expected_revenue=total_rev,
+            total_expected_profit=total_profit,
+            drifted_count=drifted_count,
+        )
+
+    async def add_craft_run_item(self, payload: CraftRunItemCreate) -> CraftRunItemResponse:
+        """Persist a new planned item in the shared team craft run."""
+        row = await self._math_repo.create_run_item(
+            item_id=payload.item_id,
+            display_name=payload.display_name,
+            tier=payload.tier,
+            enchant=payload.enchant,
+            faction=payload.faction,
+            quantity=payload.quantity,
+            quality_bucket=payload.quality_bucket,
+            craft_method=payload.craft_method,
+            components_json=payload.components,
+            expected_unit_cost=payload.expected_unit_cost,
+            expected_unit_sell=payload.expected_unit_sell,
+            expected_total_profit=payload.expected_total_profit,
+        )
+        return self._serialize_run_row(row)
+
+    async def update_craft_run_item(
+        self,
+        run_item_id: uuid.UUID,
+        payload: CraftRunItemUpdate,
+    ) -> CraftRunItemResponse:
+        """Update quantity or crafted toggle on a team craft-run item."""
+        row = await self._math_repo.get_run_item(run_item_id)
+        if row is None:
+            raise NotFoundError(f"Craft run item {run_item_id} not found.")
+        updated = await self._math_repo.update_run_item(
+            row,
+            quantity=payload.quantity,
+            is_crafted=payload.is_crafted,
+        )
+        return self._serialize_run_row(updated)
+
+    async def delete_craft_run_item(self, run_item_id: uuid.UUID) -> None:
+        """Delete one item from the team craft run."""
+        deleted = await self._math_repo.delete_run_item(run_item_id)
+        if not deleted:
+            raise NotFoundError(f"Craft run item {run_item_id} not found.")
+
+    async def clear_craft_run(self) -> int:
+        """Clear all items from the current team craft run."""
+        return await self._math_repo.clear_run_items()
+
+    @staticmethod
+    def _serialize_run_row(row: CraftRunItem) -> CraftRunItemResponse:
+        bucket: BmQualityBucket = "q3_q4" if row.quality_bucket == "q3_q4" else "q1_q2"
+        return CraftRunItemResponse(
+            id=row.id,
+            item_id=row.item_id,
+            display_name=row.display_name,
+            tier=int(row.tier),
+            enchant=int(row.enchant),
+            faction=row.faction,
+            quantity=int(row.quantity),
+            quality_bucket=bucket,
+            craft_method=row.craft_method,
+            components=dict(row.components_json),
+            expected_unit_cost=int(row.expected_unit_cost),
+            expected_unit_sell=int(row.expected_unit_sell),
+            expected_total_profit=int(row.expected_total_profit),
+            is_crafted=bool(row.is_crafted),
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            drift=None,
+        )
+
+    # --- Manual Price Overrides & Catalog Search ---
+
+    async def list_overrides(self) -> list[PriceOverrideResponse]:
+        """List all manual team price overrides."""
+        rows = await self._math_repo.list_overrides()
+        return [PriceOverrideResponse.model_validate(row) for row in rows]
+
+    async def upsert_override(self, payload: PriceOverrideUpsert) -> PriceOverrideResponse:
+        """Insert or update a manual team price override."""
+        loc = (normalize_location_id(payload.location_id) or "") if payload.location_id.strip() else ""
+        row = await self._math_repo.upsert_override(
+            item_id=payload.item_id,
+            location_id=loc,
+            unit_price=payload.unit_price,
+            note=payload.note,
+        )
+        return PriceOverrideResponse.model_validate(row)
+
+    async def delete_override(self, *, item_id: str, location_id: str = "") -> None:
+        """Delete a manual team price override."""
+        loc = (normalize_location_id(location_id) or "") if location_id.strip() else ""
+        deleted = await self._math_repo.delete_override(item_id=item_id, location_id=loc)
+        if not deleted:
+            raise NotFoundError(f"Price override for item='{item_id}' location='{loc}' not found.")
+
+    async def search_items(self, query: str, *, limit: int = 15) -> list[MathItemSearchHit]:
+        """Search items catalog by RU/EN/ID/tier.enchant and attach auto-detected enchant slot."""
+        rows = await self._catalog_repo.search_items(query, limit=limit)
+        return [
+            MathItemSearchHit(
+                unique_name=row.unique_name,
+                name_ru=row.name_ru,
+                name_en=row.name_en,
+                tier=row.tier,
+                enchant=row.enchant,
+                enchant_slot=detect_enchant_slot(row.unique_name),
+            )
+            for row in rows
+        ]

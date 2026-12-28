@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`) и **Этап 7.1** (Alembic HEAD `c09d1464f9c1`, `180` тестов / `81%` cov, чистое ядро `app/core/math_engine/` + потоковый парсер `items.xml` и `crafting_recipes`) завершены. Впереди — **Этап 7.2 → 7.3 → 7.4** + финальный аудит 4 субагентами.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`), **Этап 7.1** (`06ae5b2`, чистое ядро `app/core/math_engine/` + `crafting_recipes`) и **Этап 7.2** (Alembic HEAD `78c5fed162fd`, `186` тестов / `79%` cov, `PriceResolver`, `AodpRestClient`, «Живая ходка» + дрейф BM и JSON API `/api/v1/math/*`) завершены. Впереди — **Этап 7.3 → 7.4** + финальный аудит 4 субагентами.
 
 ---
 
@@ -327,19 +327,19 @@
   - `app/infra/dumps_fetcher.py` (потоковая загрузка `ao-bin-dumps/items.xml` через `SpooledTemporaryFile` 2 MB), `app/repositories/math_repo.py` (`upsert_recipes`, `list_recipes`, `get_recipe`, `count_recipes`), `app/services/catalog_service.py`, `scripts/sync_catalog.py` (`--recipes-only` / `--skip-recipes`).
 - [x] **Тесты и приёмка 7.1:** `tests/unit/test_math_{economics,capes,cooking,enchanting}.py`, `tests/unit/test_recipe_parser.py`, `tests/integration/test_stage71_regressions.py`; `ruff check` (с `S`), `ruff format --check` (104 файла), `mypy app` (64 файла, 0 ошибок), `pytest --cov=app` (**`180 passed`, 81% покрытие**), `Stage 7.1 Code Reviewer` (**`VERDICT: APPROVE`**).
 
-#### Этап 7.2 — `PriceResolver`, `AodpRestClient`, «Живая ходка» и JSON API (`/api/v1/math/*`)
-- [ ] **Конфиг, БД и миграция №2 (`app/core/config.py`, `.env.example`, `app/db/models/math.py`):**
-  - Настройки: `AODP_REST_BASE_URL`, `MATH_COMPONENT_STALE_HOURS=24`, `MATH_BM_FRESH_MINUTES=15`, `MATH_BM_WARN_MINUTES=45`, `AODP_FALLBACK_COOLDOWN_SECONDS=300`, `AODP_SNAPSHOT_TTL_DAYS=7`.
-  - Обратимая миграция Alembic: `price_overrides`, `craft_run_items` (с `quality_bucket IN ('q1_q2','q3_q4')`), `aodp_price_snapshots` (проверка обратимости на `albion_db_test`).
-- [ ] **Инфра и батч-репозитории:**
-  - `app/infra/aodp_rest_client.py`: `AodpPriceFetcherProtocol` + `AodpRestClient` (`httpx`, чанкинг URL `<= 2500`, таймаут 15с, изоляция от `market_orders`).
+#### Этап 7.2 — `PriceResolver`, `AodpRestClient`, «Живая ходка» и JSON API (`/api/v1/math/*`) — Готово ✅
+- [x] **Конфиг, БД и миграция №2 (`app/core/config.py`, `.env.example`, `app/db/models/math.py`):**
+  - Настройки: `AODP_REST_BASE_URL` (с авто-выводом по `ALBION_SERVER`), `MATH_COMPONENT_STALE_HOURS=24`, `MATH_BM_FRESH_MINUTES=15`, `MATH_BM_WARN_MINUTES=45` (валидация `warn >= fresh`), `AODP_FALLBACK_COOLDOWN_SECONDS=300`, `AODP_SNAPSHOT_TTL_DAYS=7`.
+  - Обратимая миграция Alembic `78c5fed162fd_stage72_math_pricing_and_craft_run.py`: `price_overrides`, `craft_run_items` (с `quality_bucket IN ('q1_q2','q3_q4')`), `aodp_price_snapshots` (`upgrade → downgrade -1 → upgrade` проверено на `albion_db_test`).
+- [x] **Инфра и батч-репозитории:**
+  - `app/infra/aodp_rest_client.py`: `AodpPriceFetcherProtocol` + `AodpRestClient` (`httpx`, чанкинг URL `<= 2500`, таймаут 15с, `UpstreamServiceError` 502/503 на сетевые/HTTP/JSON ошибки, валидация строк/длин/`INT64`, изоляция от `market_orders`, `90%` покрытие).
   - `app/repositories/market_repo.py`: батч-запросы `get_top_of_book_batch`, `get_bm_buy_orderbooks_batch`, `get_daily_volumes_batch` (0 N+1).
-  - `app/repositories/math_repo.py`: CRUD оверрайдов, ходки, кэша `aodp_price_snapshots` + TTL-чистка старых снапшотов (подключить в суточный cleanup `nats_ingestor.py`).
-- [ ] **Схемы, Сервис и JSON API:**
-  - `app/schemas/math.py` (строгие Pydantic v2 DTO без мутабельных дефолтов).
-  - `app/services/math_service.py`: `MathService` + 3-ступенчатый `PriceResolver` (`override → Postgres <=24ч → AODP 5 королевских с cooldown → needs_input`), тумблер `use_my_buy_orders`, Scan Checklist, «Текущая ходка» + дрейф BM, `refresh_missing_from_aodp`.
-  - `app/api/math.py`, `app/api/dependencies.py`, `app/main.py`: `/api/v1/math/{capes-bm,cooking,enchant,refresh-aodp,run,overrides,items/search}`.
-- [ ] **Тесты и приёмка 7.2:** `tests/integration/test_stage72_regressions.py` (3-ступенчатый каскад, мок `AodpRestClient`, отсутствие записей в `market_orders`, cooldown, полный цикл ходки и дрейф BM), полный Quality Gate, read-only `Stage 7.2 Code Reviewer` (`VERDICT: APPROVE`), обновление `PROGRESS.md`, коммит и пуш в `origin/dev`.
+  - `app/repositories/math_repo.py`: CRUD оверрайдов, ходки (с `Decimal` `ROUND_HALF_UP` пересчётом профита и `INT64`-защитой), кэша `aodp_price_snapshots` + TTL-чистка старых снапшотов подключена в суточный cleanup `app/workers/nats_ingestor.py`.
+- [x] **Схемы, Сервис и JSON API:**
+  - `app/schemas/math.py`: строгие Pydantic v2 DTO (`StringConstraints(strip_whitespace=True, min_length=1)`, 0 мутабельных дефолтов, `100%` покрытие).
+  - `app/services/math_service.py`: `MathService` + 3-ступенчатый `PriceResolver` (`override → my_buy_order Q1 → Postgres Q1 <=24ч → aodp_price_snapshots Q1 <=24ч → needs_input`), `AodpCooldownTracker` + DB cooldown, Scan Checklist, расчёт 14 плащей BM (`q1_q2`/`q3_q4`, `15м/45м`, дрейф BM), Еда/Соусы (с корректной атрибуцией `Craft Sauce`), Зачарование (`96/192/288/384`), «Текущая ходка» и поиск предметов.
+  - `app/api/math.py`, `app/api/dependencies.py`, `app/main.py`: `/api/v1/math/{capes-bm,cooking,enchant,refresh-aodp,run,run/items,overrides,items/search}`.
+- [x] **Тесты и приёмка 7.2:** `tests/unit/test_aodp_rest_client.py` (включая `httpx.MockTransport` на 429/HTML/oversized), `tests/integration/test_stage72_regressions.py` (3-уровневый каскад + защита от Q5 buy-ордера, мок `AodpRestClient`, отсутствие записей в `market_orders`, cooldown, TTL-чистка, полный цикл ходки и дрейф BM); `ruff check` (с `S`), `ruff format --check` (110 файлов), `mypy app` (68 файлов, 0 ошибок), `pytest --cov=app` (**`186 passed`, 79% покрытие**), `Stage 7.2 Code Reviewer` (**`VERDICT: APPROVE`**).
 
 #### Этап 7.3 — Полноценная Auth-подсистема (`Access + Refresh JWT` в `HttpOnly` cookies)
 - [ ] **Зависимость, конфиг и крипто (`requirements.txt`, `app/core/config.py`, `.env.example`, `app/core/security.py`):**

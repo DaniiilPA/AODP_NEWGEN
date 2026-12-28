@@ -1,0 +1,118 @@
+import httpx
+import pytest
+from pydantic import ValidationError as PydanticValidationError
+
+from app.core.config import Settings
+from app.core.exceptions import UpstreamServiceError
+from app.infra.aodp_rest_client import (
+    AODP_CITY_NAME_TO_ID,
+    MAX_AODP_URL_LENGTH,
+    AodpRestClient,
+    _parse_aodp_datetime,
+    chunk_aodp_price_urls,
+)
+
+
+def test_chunk_aodp_price_urls_enforces_2500_char_limit_and_preserves_all_items() -> None:
+    items = [f"T6_CAPEITEM_FW_FORTSTERLING_ITEM_{i:03d}@3" for i in range(180)]
+    urls = chunk_aodp_price_urls(
+        "https://europe.albion-online-data.com",
+        items,
+        location_ids=("0007", "1002", "2004", "3008", "4002"),
+        qualities=(1,),
+        max_url_length=MAX_AODP_URL_LENGTH,
+    )
+    assert len(urls) >= 3
+    for url in urls:
+        assert len(url) <= MAX_AODP_URL_LENGTH
+        assert "Thetford" in url
+        assert "Fort%20Sterling" in url
+
+    # Every unique item appears in at least one URL
+    joined = " ".join(urls)
+    for item_id in items:
+        assert item_id in joined
+
+    assert AODP_CITY_NAME_TO_ID["thetford"] == "0007"
+    assert AODP_CITY_NAME_TO_ID["black market"] == "3003"
+    assert _parse_aodp_datetime("0001-01-01T00:00:00") is None
+    assert _parse_aodp_datetime("2026-12-28T10:00:00Z") is not None
+
+
+def test_settings_aodp_rest_url_and_bm_freshness_validation() -> None:
+    s_eu = Settings(_env_file=None, INGEST_SECRET="a" * 32, ALBION_SERVER="europe")  # type: ignore[call-arg]
+    assert s_eu.resolved_aodp_rest_url() == "https://europe.albion-online-data.com"
+
+    s_west = Settings(_env_file=None, INGEST_SECRET="a" * 32, ALBION_SERVER="west")  # type: ignore[call-arg]
+    assert s_west.resolved_aodp_rest_url() == "https://west.albion-online-data.com"
+
+    s_custom = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        INGEST_SECRET="a" * 32,
+        AODP_REST_BASE_URL="https://custom.example.com/",
+    )
+    assert s_custom.resolved_aodp_rest_url() == "https://custom.example.com"
+
+    with pytest.raises(PydanticValidationError):
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            INGEST_SECRET="a" * 32,
+            MATH_BM_FRESH_MINUTES=30,
+            MATH_BM_WARN_MINUTES=15,
+        )
+
+
+async def test_aodp_rest_client_handles_valid_malformed_oversized_and_http_errors() -> None:
+    payload = [
+        {
+            "item_id": "T5_CAPE",
+            "city": "Thetford",
+            "quality": 1,
+            "sell_price_min": 14_000,
+            "sell_price_min_date": "2026-12-28T10:00:00",
+            "buy_price_max": 10_000,
+            "buy_price_max_date": "2026-12-28T10:05:00",
+        },
+        # Oversized price (> INT64_MAX) becomes None rather than crashing BIGINT upsert
+        {
+            "item_id": "T5_RUNE",
+            "city": "Lymhurst",
+            "quality": 1,
+            "sell_price_min": 10**25,
+            "buy_price_max": 500,
+            "buy_price_max_date": "2026-12-28T10:05:00",
+        },
+        # Malformed types / oversized item_id skipped cleanly
+        {"item_id": 12345, "city": "Thetford", "quality": 1, "buy_price_max": 100},
+        {"item_id": "X" * 129, "city": "Thetford", "quality": 1, "buy_price_max": 100},
+    ]
+
+    ok_client = AodpRestClient(
+        base_url="https://europe.albion-online-data.com",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload)),
+    )
+    entries = await ok_client.fetch_prices(["T5_CAPE", "T5_RUNE"], location_ids=("0007", "1002"))
+    assert len(entries) == 2
+    by_id = {e.item_id: e for e in entries}
+    assert by_id["T5_CAPE"].location_id == "0007"
+    assert by_id["T5_CAPE"].buy_price_max == 10_000
+    assert by_id["T5_RUNE"].sell_price_min is None
+    assert by_id["T5_RUNE"].buy_price_max == 500
+
+    # HTTP 429 -> UpstreamServiceError(503)
+    rate_limited = AodpRestClient(
+        base_url="https://europe.albion-online-data.com",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(429, text="Too Many Requests")),
+    )
+    with pytest.raises(UpstreamServiceError) as exc_429:
+        await rate_limited.fetch_prices(["T5_CAPE"], location_ids=("0007",))
+    assert exc_429.value.status_code == 503
+
+    # Non-JSON Cloudflare HTML error page -> UpstreamServiceError(502)
+    bad_json = AodpRestClient(
+        base_url="https://europe.albion-online-data.com",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text="<html>Cloudflare</html>")),
+    )
+    with pytest.raises(UpstreamServiceError) as exc_json:
+        await bad_json.fetch_prices(["T5_CAPE"], location_ids=("0007",))
+    assert exc_json.value.status_code == 502
