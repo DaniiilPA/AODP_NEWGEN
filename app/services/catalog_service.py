@@ -78,6 +78,10 @@ class CatalogService:
 
             items_count = await self._repo.upsert_items(items)
             locations_count = await self._repo.upsert_locations(locations)
+            del items
+            del locations
+            if include_recipes:
+                await self._repo.commit()
 
         recipes_count = await self.sync_recipes() if include_recipes else 0
         return CatalogSyncResult(

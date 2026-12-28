@@ -8,6 +8,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import TypeVar
 
 from app.core.config import settings
 from app.core.exceptions import RateLimitError, UnauthorizedError
@@ -26,16 +27,18 @@ from app.repositories.auth_repo import AuthRepository, normalize_username
 logger = logging.getLogger(__name__)
 
 _RATE_LIMIT_MAX_KEYS_PER_MAP = 1024
-# Bound concurrent scrypt derivations (~16 MiB each -> <= 32 MiB peak on 1 GB VPS) off the event loop.
-_SCRYPT_SEMAPHORE = asyncio.Semaphore(2)
+_DEFAULT_GLOBAL_USER_MIN_ATTEMPTS = 30
+# Bound concurrent scrypt derivations (~16 MiB peak on 1 GB VPS) off the event loop.
+_SCRYPT_SEMAPHORE = asyncio.Semaphore(1)
+_K = TypeVar("_K", str, tuple[str, str])
 
 
 class LoginRateLimiter:
-    """Bounded in-memory sliding-window rate limiter with separate IP and user buckets.
+    """Bounded in-memory sliding-window rate limiter protecting against brute-force and remote DoS.
 
-    Checks and consumes an attempt atomically before any ``await`` to prevent TOCTOU
-    concurrent burst bypasses, and never evicts actively locked buckets while
-    non-limited buckets remain available.
+    Applies strict ``max_attempts`` per ``(client_ip, username)`` pair and per ``client_ip``,
+    plus a higher global per-username circuit breaker (``>= 30``) so an attacker from a single
+    external IP cannot lock out a teammate's account from another IP.
     """
 
     def __init__(
@@ -43,21 +46,29 @@ class LoginRateLimiter:
         *,
         max_attempts: int | None = None,
         window_seconds: int | None = None,
+        global_user_max_attempts: int | None = None,
         max_keys: int = _RATE_LIMIT_MAX_KEYS_PER_MAP,
     ) -> None:
         self._max_attempts = max_attempts
         self._window_seconds = window_seconds
+        self._global_user_max_attempts = global_user_max_attempts
         self._max_keys = max_keys
         self._ip_buckets: dict[str, deque[datetime]] = {}
-        self._user_buckets: dict[str, deque[datetime]] = {}
+        self._ip_user_buckets: dict[tuple[str, str], deque[datetime]] = {}
+        self._user_global_buckets: dict[str, deque[datetime]] = {}
 
-    def _effective_limits(self) -> tuple[int, int]:
+    def _effective_limits(self) -> tuple[int, int, int]:
         max_att = self._max_attempts if self._max_attempts is not None else settings.AUTH_LOGIN_MAX_ATTEMPTS
         win_sec = self._window_seconds if self._window_seconds is not None else settings.AUTH_LOGIN_WINDOW_SECONDS
-        return max_att, win_sec
+        global_user_max = (
+            self._global_user_max_attempts
+            if self._global_user_max_attempts is not None
+            else max(_DEFAULT_GLOBAL_USER_MIN_ATTEMPTS, max_att * 6)
+        )
+        return max_att, win_sec, global_user_max
 
     @staticmethod
-    def _prune_bucket(buckets: dict[str, deque[datetime]], key: str, cutoff: datetime) -> deque[datetime]:
+    def _prune_bucket(buckets: dict[_K, deque[datetime]], key: _K, cutoff: datetime) -> deque[datetime]:
         dq = buckets.get(key)
         if dq is None:
             return deque()
@@ -67,7 +78,7 @@ class LoginRateLimiter:
             buckets.pop(key, None)
         return dq
 
-    def _evict_if_full(self, buckets: dict[str, deque[datetime]], *, cutoff: datetime, max_att: int) -> None:
+    def _evict_if_full(self, buckets: dict[_K, deque[datetime]], *, cutoff: datetime, limit: int) -> None:
         if len(buckets) <= self._max_keys:
             return
         # First prune all expired buckets across the map.
@@ -77,36 +88,48 @@ class LoginRateLimiter:
         if len(buckets) <= self._max_keys:
             return
         # Prefer evicting oldest non-limited buckets so junk floods cannot clear active lockouts.
-        non_limited = [k for k, dq in buckets.items() if len(dq) < max_att]
+        non_limited = [k for k, dq in buckets.items() if len(dq) < limit]
         candidates = non_limited if non_limited else list(buckets.keys())
         victim = min(candidates, key=lambda k: buckets[k][-1])
         buckets.pop(victim, None)
 
     def check_and_consume(self, *, client_ip: str, username: str, now: datetime) -> bool:
-        """Atomically check and consume one login attempt for ``client_ip`` and ``username``.
+        """Atomically check and consume one login attempt across IP, ``(IP, user)``, and global user buckets.
 
-        Returns ``True`` if allowed, or ``False`` if either bucket is currently rate-limited.
+        Returns ``True`` if allowed, or ``False`` if any bucket is currently rate-limited.
         """
-        max_att, win_sec = self._effective_limits()
+        max_att, win_sec, global_user_max = self._effective_limits()
         cutoff = now - timedelta(seconds=win_sec)
+        pair = (client_ip, username)
         ip_dq = self._prune_bucket(self._ip_buckets, client_ip, cutoff)
-        user_dq = self._prune_bucket(self._user_buckets, username, cutoff)
-        if len(ip_dq) >= max_att or len(user_dq) >= max_att:
+        pair_dq = self._prune_bucket(self._ip_user_buckets, pair, cutoff)
+        global_user_dq = self._prune_bucket(self._user_global_buckets, username, cutoff)
+        if len(ip_dq) >= max_att or len(pair_dq) >= max_att or len(global_user_dq) >= global_user_max:
             return False
 
         ip_dq.append(now)
         self._ip_buckets[client_ip] = ip_dq
-        self._evict_if_full(self._ip_buckets, cutoff=cutoff, max_att=max_att)
+        self._evict_if_full(self._ip_buckets, cutoff=cutoff, limit=max_att)
 
-        user_dq.append(now)
-        self._user_buckets[username] = user_dq
-        self._evict_if_full(self._user_buckets, cutoff=cutoff, max_att=max_att)
+        pair_dq.append(now)
+        self._ip_user_buckets[pair] = pair_dq
+        self._evict_if_full(self._ip_user_buckets, cutoff=cutoff, limit=max_att)
+
+        global_user_dq.append(now)
+        self._user_global_buckets[username] = global_user_dq
+        self._evict_if_full(self._user_global_buckets, cutoff=cutoff, limit=global_user_max)
         return True
 
     def clear(self, *, client_ip: str, username: str) -> None:
-        """Reset failure history for ``client_ip`` and ``username`` after a successful login."""
-        self._ip_buckets.pop(client_ip, None)
-        self._user_buckets.pop(username, None)
+        """Clear ``(client_ip, username)`` history on success without wiping unrelated failures."""
+        self._ip_user_buckets.pop((client_ip, username), None)
+        # Refund only the current successful attempt from shared IP / global-user buckets.
+        for shared_map, key in ((self._ip_buckets, client_ip), (self._user_global_buckets, username)):
+            dq = shared_map.get(key)
+            if dq:
+                dq.pop()
+                if not dq:
+                    shared_map.pop(key, None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,13 +201,17 @@ class AuthService:
             raise RateLimitError("Too many failed login attempts. Please try again later.")
 
         user = await self._repo.get_user_by_username(norm_user)
-        if user is None:
+        password_hash = user.password_hash if user is not None else None
+        # Release the read-only DB transaction/connection before waiting on scrypt semaphore.
+        await self._repo.release_read_transaction()
+
+        if user is None or password_hash is None:
             async with _SCRYPT_SEMAPHORE:
                 await asyncio.to_thread(verify_dummy_password, password)
             raise UnauthorizedError("Invalid username or password.")
 
         async with _SCRYPT_SEMAPHORE:
-            password_ok = await asyncio.to_thread(verify_password, password, user.password_hash)
+            password_ok = await asyncio.to_thread(verify_password, password, password_hash)
         if not password_ok or not user.is_active:
             raise UnauthorizedError("Invalid username or password.")
 
@@ -206,6 +233,7 @@ class AuthService:
             role=user.role,
             secret_key=self._secret(),
             expire_minutes=self._access_minutes(),
+            token_version=user.token_version,
             now=ts,
         )
         return IssuedSession(
@@ -270,6 +298,7 @@ class AuthService:
             role=user.role,
             secret_key=self._secret(),
             expire_minutes=self._access_minutes(),
+            token_version=user.token_version,
             now=ts,
         )
         return RefreshOutcome(
@@ -292,8 +321,9 @@ class AuthService:
             await self._repo.revoke_family(row.family_id, revoked_at=ts)
 
     async def logout_all(self, user_id: uuid.UUID, *, now: datetime | None = None) -> int:
-        """Revoke all active refresh token families for ``user_id``."""
+        """Revoke all active refresh token families and bump ``token_version`` to kill access JWTs."""
         ts = now or datetime.now(UTC)
+        await self._repo.bump_token_version(user_id)
         return await self._repo.revoke_all_for_user(user_id, revoked_at=ts)
 
     async def authenticate_access_token(
@@ -302,11 +332,11 @@ class AuthService:
         *,
         now: datetime | None = None,
     ) -> User:
-        """Validate an access JWT and confirm the user is still active in PostgreSQL."""
+        """Validate an access JWT and confirm the user is still active with matching ``token_version``."""
         if not access_token:
             raise UnauthorizedError("Authentication required.")
         claims = decode_access_token(access_token, secret_key=self._secret(), now=now)
         user = await self._repo.get_user_by_id(claims.user_id)
-        if user is None or not user.is_active:
-            raise UnauthorizedError("User account is inactive or no longer exists.")
+        if user is None or not user.is_active or user.token_version != claims.token_version:
+            raise UnauthorizedError("User session is no longer valid.")
         return user

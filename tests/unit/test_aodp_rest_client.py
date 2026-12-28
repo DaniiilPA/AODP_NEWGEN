@@ -116,3 +116,81 @@ async def test_aodp_rest_client_handles_valid_malformed_oversized_and_http_error
     with pytest.raises(UpstreamServiceError) as exc_json:
         await bad_json.fetch_prices(["T5_CAPE"], location_ids=("0007",))
     assert exc_json.value.status_code == 502
+
+    # Oversized body (via Content-Length header or streamed chunks) -> UpstreamServiceError(502)
+    oversized_cl = AodpRestClient(
+        base_url="https://europe.albion-online-data.com",
+        max_response_bytes=64,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, content=b"[" + b" " * 128 + b"]", headers={"Content-Length": "130"})
+        ),
+    )
+    with pytest.raises(UpstreamServiceError) as exc_cl:
+        await oversized_cl.fetch_prices(["T5_CAPE"], location_ids=("0007",))
+    assert exc_cl.value.status_code == 502
+
+    class _ChunkedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            yield b"[" + b"x" * 50
+            yield b"y" * 50 + b"]"
+
+    oversized_stream = AodpRestClient(
+        base_url="https://europe.albion-online-data.com",
+        max_response_bytes=64,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, stream=_ChunkedStream())),
+    )
+    with pytest.raises(UpstreamServiceError) as exc_stream:
+        await oversized_stream.fetch_prices(["T5_CAPE"], location_ids=("0007",))
+    assert exc_stream.value.status_code == 502
+
+    # Total wall-clock budget exceeded -> UpstreamServiceError(504)
+    expired_budget = AodpRestClient(
+        base_url="https://europe.albion-online-data.com",
+        max_total_seconds=0.0,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=[])),
+    )
+    with pytest.raises(UpstreamServiceError) as exc_budget:
+        await expired_budget.fetch_prices(["T5_CAPE"], location_ids=("0007",))
+    assert exc_budget.value.status_code == 504
+
+
+def test_aodp_cooldown_tracker_inflight_dedup_and_release() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.services.math_service import AodpCooldownTracker
+
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    tracker = AodpCooldownTracker()
+
+    claimed, skipped = tracker.claim_inflight(
+        ["T5_CAPE", "T6_CAPE"],
+        db_last_fetches={},
+        now=now,
+        cooldown_seconds=300,
+    )
+    assert claimed == ["T5_CAPE", "T6_CAPE"]
+    assert skipped == 0
+    assert tracker.is_inflight("T5_CAPE", now=now) is True
+
+    # Concurrent caller skips already in-flight items (even with force=True)
+    claimed2, skipped2 = tracker.claim_inflight(
+        ["T5_CAPE", "T7_CAPE"],
+        db_last_fetches={},
+        now=now + timedelta(seconds=1),
+        cooldown_seconds=300,
+        force=True,
+    )
+    assert claimed2 == ["T7_CAPE"]
+    assert skipped2 == 1
+
+    # Releasing without marking allows retry
+    tracker.release_inflight(["T5_CAPE", "T6_CAPE", "T7_CAPE"])
+    assert tracker.is_inflight("T5_CAPE", now=now) is False
+    claimed3, skipped3 = tracker.claim_inflight(
+        ["T5_CAPE"],
+        db_last_fetches={},
+        now=now + timedelta(seconds=2),
+        cooldown_seconds=300,
+    )
+    assert claimed3 == ["T5_CAPE"]
+    assert skipped3 == 0

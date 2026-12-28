@@ -4,6 +4,7 @@ This module lives in ``app/core/`` and intentionally avoids importing
 FastAPI, SQLAlchemy, NATS, or any upper application layer.
 """
 
+import ipaddress
 from typing import Literal
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
@@ -11,6 +12,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AlbionServer = Literal["europe", "west", "east"]
 AppEnv = Literal["dev", "prod"]
+IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 _PLACEHOLDER_INGEST_SECRET = "change-me-to-a-long-random-secret-at-least-32-chars"  # noqa: S105
 _DEFAULT_DB_PASSWORD = "postgrespassword"  # noqa: S105
@@ -79,6 +81,24 @@ def _parse_chat_ids(raw: str) -> list[int]:
     return ids
 
 
+def _parse_trusted_proxy_networks(raw: str) -> tuple[IpNetwork, ...]:
+    """Parse comma-separated IP addresses or CIDRs into immutable network objects."""
+    networks: list[IpNetwork] = []
+    seen: set[IpNetwork] = set()
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Invalid IP or CIDR '{item}' in TRUSTED_PROXY_IPS.") from exc
+        if net not in seen:
+            seen.add(net)
+            networks.append(net)
+    return tuple(networks)
+
+
 class Settings(BaseSettings):
     """Typed runtime configuration backed by ``.env`` and process env."""
 
@@ -109,6 +129,8 @@ class Settings(BaseSettings):
 
     _cached_ingest_secrets: dict[str, str] | None = PrivateAttr(default=None)
     _cached_ingest_key: tuple[str, str] | None = PrivateAttr(default=None)
+    _cached_trusted_proxies: tuple[IpNetwork, ...] | None = PrivateAttr(default=None)
+    _cached_trusted_proxies_raw: str | None = PrivateAttr(default=None)
 
     ORDER_TTL_HOURS: int = Field(default=48, ge=1)
     COMPETITOR_FRESHNESS_MINUTES: int = Field(default=30, ge=1)
@@ -130,6 +152,7 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=14, ge=1, le=90)
     AUTH_LOGIN_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=100)
     AUTH_LOGIN_WINDOW_SECONDS: int = Field(default=900, ge=10, le=86400)
+    TRUSTED_PROXY_IPS: str = "127.0.0.1,::1,172.16.0.0/12"
 
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_ALLOWED_CHAT_ID: int | None = None
@@ -172,6 +195,8 @@ class Settings(BaseSettings):
 
         self._cached_ingest_secrets = resolved_secrets
         self._cached_ingest_key = (self.INGEST_SECRETS, self.INGEST_SECRET)
+        self._cached_trusted_proxies = _parse_trusted_proxy_networks(self.TRUSTED_PROXY_IPS)
+        self._cached_trusted_proxies_raw = self.TRUSTED_PROXY_IPS
         if self.TELEGRAM_ALLOWED_CHAT_IDS.strip():
             _parse_chat_ids(self.TELEGRAM_ALLOWED_CHAT_IDS)
         if self.MATH_BM_WARN_MINUTES < self.MATH_BM_FRESH_MINUTES:
@@ -208,6 +233,13 @@ class Settings(BaseSettings):
         if self.TELEGRAM_ALLOWED_CHAT_ID is not None and self.TELEGRAM_ALLOWED_CHAT_ID not in ids:
             ids.append(self.TELEGRAM_ALLOWED_CHAT_ID)
         return ids
+
+    def resolved_trusted_proxy_networks(self) -> tuple[IpNetwork, ...]:
+        """Return cached parsed IP/CIDR networks from ``TRUSTED_PROXY_IPS``."""
+        if self._cached_trusted_proxies is None or self._cached_trusted_proxies_raw != self.TRUSTED_PROXY_IPS:
+            self._cached_trusted_proxies = _parse_trusted_proxy_networks(self.TRUSTED_PROXY_IPS)
+            self._cached_trusted_proxies_raw = self.TRUSTED_PROXY_IPS
+        return self._cached_trusted_proxies
 
 
 settings = Settings()

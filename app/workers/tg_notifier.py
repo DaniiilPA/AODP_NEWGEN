@@ -688,8 +688,8 @@ def build_dispatcher(
     """Wire ``AllowedChatsMiddleware`` and all command/callback routers."""
     dp = Dispatcher(storage=MemoryStorage())
     middleware = AllowedChatsMiddleware(frozenset(allowed_chat_ids))
-    dp.message.middleware(middleware)
-    dp.callback_query.middleware(middleware)
+    dp.message.outer_middleware(middleware)
+    dp.callback_query.outer_middleware(middleware)
     dp.include_router(build_alerts_router(session_factory=session_factory, event_bus=event_bus))
     dp.include_router(build_orders_router(session_factory=session_factory, event_bus=event_bus))
     dp.include_router(build_market_router(session_factory=session_factory, event_bus=event_bus))

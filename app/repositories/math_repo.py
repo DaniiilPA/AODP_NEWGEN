@@ -83,6 +83,11 @@ class MathRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def release_read_transaction(self) -> None:
+        """End a read-only transaction so the pooled connection is released before external HTTP I/O."""
+        if self._session.in_transaction():
+            await self._session.commit()
+
     # --- Crafting Recipes (Stage 7.1) ---
 
     async def upsert_recipes(

@@ -24,6 +24,11 @@ class AuthRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def release_read_transaction(self) -> None:
+        """End a read-only transaction so the pooled connection returns before slow CPU work."""
+        if self._session.in_transaction():
+            await self._session.commit()
+
     # --- Users ---
 
     async def get_user_by_username(self, username: str) -> User | None:
@@ -84,6 +89,22 @@ class AuthRepository:
         await self._session.flush()
         await self._session.refresh(user)
         return user
+
+    async def bump_token_version(self, user_id: uuid.UUID) -> int | None:
+        """Atomically increment ``users.token_version`` to immediately revoke active access JWTs."""
+        stmt = (
+            update(User)
+            .where(User.id == user_id)
+            .values(token_version=User.token_version + 1)
+            .returning(User.token_version)
+        )
+        new_version = (await self._session.execute(stmt)).scalar_one_or_none()
+        await self._session.flush()
+        # Keep identity-map User instance synchronized if already loaded in this session.
+        loaded = self._session.identity_map.get((User, (user_id,), None))
+        if loaded is not None and new_version is not None:
+            await self._session.refresh(loaded)
+        return int(new_version) if new_version is not None else None
 
     # --- Refresh Tokens ---
 

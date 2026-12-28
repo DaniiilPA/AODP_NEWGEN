@@ -6,7 +6,9 @@ inserted into ``market_orders``.
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,6 +22,8 @@ from app.core.exceptions import UpstreamServiceError
 logger = logging.getLogger(__name__)
 
 MAX_AODP_URL_LENGTH = 2500
+MAX_AODP_RESPONSE_BYTES = 4 * 1024 * 1024
+DEFAULT_AODP_TOTAL_BUDGET_SECONDS = 25.0
 _INT64_MAX = 9_223_372_036_854_775_807
 
 AODP_LOCATION_ID_TO_NAME: dict[str, str] = {
@@ -130,13 +134,73 @@ class AodpRestClient:
         *,
         base_url: str,
         timeout_seconds: float = 15.0,
+        max_total_seconds: float = DEFAULT_AODP_TOTAL_BUDGET_SECONDS,
+        max_response_bytes: int = MAX_AODP_RESPONSE_BYTES,
         max_url_length: int = MAX_AODP_URL_LENGTH,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
+        self._max_total_seconds = max_total_seconds
+        self._max_response_bytes = max_response_bytes
         self._max_url_length = max_url_length
         self._transport = transport
+
+    async def _fetch_chunk_json(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        deadline: float,
+    ) -> object:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise UpstreamServiceError("AODP REST API request exceeded total time budget.", status_code=504)
+        per_req_timeout = min(self._timeout, remaining)
+        try:
+            async with client.stream("GET", url, timeout=per_req_timeout) as response:
+                response.raise_for_status()
+                raw_len = response.headers.get("content-length")
+                if raw_len is not None:
+                    try:
+                        if int(raw_len) > self._max_response_bytes:
+                            raise UpstreamServiceError(
+                                "AODP REST API response exceeded maximum allowed size.",
+                                status_code=502,
+                            )
+                    except ValueError:
+                        pass
+                buf = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if time.monotonic() > deadline:
+                        raise UpstreamServiceError("AODP REST API request exceeded total time budget.", status_code=504)
+                    if len(buf) + len(chunk) > self._max_response_bytes:
+                        raise UpstreamServiceError(
+                            "AODP REST API response exceeded maximum allowed size.",
+                            status_code=502,
+                        )
+                    buf.extend(chunk)
+        except UpstreamServiceError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            logger.warning("AODP REST API returned HTTP %d.", status_code)
+            raise UpstreamServiceError(
+                f"AODP REST API returned HTTP {status_code}.",
+                status_code=503 if status_code in (429, 503) else 502,
+            ) from exc
+        except httpx.TimeoutException as exc:
+            logger.warning("AODP REST API request timed out: %s", type(exc).__name__)
+            raise UpstreamServiceError("AODP REST API request timed out.", status_code=504) from exc
+        except httpx.HTTPError as exc:
+            logger.warning("AODP REST API request failed: %s", type(exc).__name__)
+            raise UpstreamServiceError("AODP REST API request failed.", status_code=502) from exc
+
+        try:
+            return json.loads(bytes(buf))
+        except ValueError as exc:
+            logger.warning("AODP REST API returned invalid JSON.")
+            raise UpstreamServiceError("AODP REST API returned invalid JSON.", status_code=502) from exc
 
     async def fetch_prices(
         self,
@@ -156,6 +220,7 @@ class AodpRestClient:
         if not urls:
             return []
 
+        deadline = time.monotonic() + self._max_total_seconds
         results: list[AodpPriceEntry] = []
         async with httpx.AsyncClient(
             timeout=self._timeout,
@@ -163,24 +228,7 @@ class AodpRestClient:
             transport=self._transport,
         ) as client:
             for url in urls:
-                try:
-                    response = await client.get(url)
-                    response.raise_for_status()
-                    payload = response.json()
-                except httpx.HTTPStatusError as exc:
-                    status_code = exc.response.status_code
-                    logger.warning("AODP REST API returned HTTP %d.", status_code)
-                    raise UpstreamServiceError(
-                        f"AODP REST API returned HTTP {status_code}.",
-                        status_code=503 if status_code in (429, 503) else 502,
-                    ) from exc
-                except httpx.HTTPError as exc:
-                    logger.warning("AODP REST API request failed: %s", type(exc).__name__)
-                    raise UpstreamServiceError("AODP REST API request failed.", status_code=502) from exc
-                except ValueError as exc:
-                    logger.warning("AODP REST API returned invalid JSON.")
-                    raise UpstreamServiceError("AODP REST API returned invalid JSON.", status_code=502) from exc
-
+                payload = await self._fetch_chunk_json(client, url, deadline=deadline)
                 if not isinstance(payload, list):
                     logger.warning("Unexpected non-list payload from AODP REST API.")
                     continue

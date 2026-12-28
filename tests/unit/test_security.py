@@ -48,12 +48,27 @@ def test_access_jwt_create_decode_and_expiration() -> None:
         role="admin",
         secret_key=secret,
         expire_minutes=15,
+        token_version=3,
         now=now,
     )
     claims = decode_access_token(token, secret_key=secret, now=now + timedelta(minutes=10))
     assert claims.user_id == user_id
     assert claims.username == "daniil"
     assert claims.role == "admin"
+    assert claims.token_version == 3
+
+    # Invalid token_version rejected
+    bad_tv_token = create_access_token(
+        user_id=user_id,
+        username="daniil",
+        role="admin",
+        secret_key=secret,
+        expire_minutes=15,
+        token_version=0,
+        now=now,
+    )
+    with pytest.raises(UnauthorizedError):
+        decode_access_token(bad_tv_token, secret_key=secret, now=now)
 
     # Expired token rejected
     with pytest.raises(UnauthorizedError):
@@ -110,20 +125,82 @@ def test_settings_forbids_default_or_short_jwt_secret_in_prod() -> None:
     assert valid_prod.ENV == "prod"
 
 
-def test_login_rate_limiter_eviction_never_clears_active_lockout() -> None:
+def test_login_rate_limiter_scopes_strict_limit_per_ip_user_with_global_breaker_and_safe_eviction() -> None:
     from app.services.auth_service import LoginRateLimiter
 
     now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
     limiter = LoginRateLimiter(max_attempts=2, window_seconds=900, max_keys=4)
 
-    # Lock out user "daniil"
+    # Lock out (1.1.1.1, "daniil") and IP 1.1.1.1
     assert limiter.check_and_consume(client_ip="1.1.1.1", username="daniil", now=now) is True
-    assert limiter.check_and_consume(client_ip="1.1.1.2", username="daniil", now=now) is True
-    assert limiter.check_and_consume(client_ip="1.1.1.3", username="daniil", now=now) is False
+    assert limiter.check_and_consume(client_ip="1.1.1.1", username="daniil", now=now) is True
+    assert limiter.check_and_consume(client_ip="1.1.1.1", username="daniil", now=now) is False
+
+    # Legitimate user "daniil" from a different IP MUST NOT be locked out (no remote DoS)
+    assert limiter.check_and_consume(client_ip="2.2.2.2", username="daniil", now=now) is True
+    # Successful login clears (2.2.2.2, "daniil") and refunds only its own attempt
+    limiter.clear(client_ip="2.2.2.2", username="daniil")
+    assert limiter.check_and_consume(client_ip="1.1.1.1", username="daniil", now=now) is False
 
     # Flood with 10 junk usernames + IPs to trigger max_keys eviction
     for i in range(10):
-        limiter.check_and_consume(client_ip=f"2.2.2.{i}", username=f"junk_{i}", now=now + timedelta(seconds=i + 1))
+        limiter.check_and_consume(client_ip=f"9.9.9.{i}", username=f"junk_{i}", now=now + timedelta(seconds=i + 1))
 
-    # Active lockout on "daniil" MUST still be enforced!
-    assert limiter.check_and_consume(client_ip="3.3.3.3", username="daniil", now=now + timedelta(seconds=20)) is False
+    # Active lockout on (1.1.1.1, "daniil") MUST still be enforced after eviction!
+    assert limiter.check_and_consume(client_ip="1.1.1.1", username="daniil", now=now + timedelta(seconds=20)) is False
+
+    # Global per-username circuit breaker (>= 30 default) triggers against distributed brute force
+    dist_limiter = LoginRateLimiter(max_attempts=5, window_seconds=900)
+    for i in range(30):
+        assert (
+            dist_limiter.check_and_consume(
+                client_ip=f"10.0.{i // 250}.{i % 250 + 1}",
+                username="target",
+                now=now,
+            )
+            is True
+        )
+    assert dist_limiter.check_and_consume(client_ip="198.51.100.77", username="target", now=now) is False
+
+
+def test_settings_trusted_proxy_ips_and_client_ip_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    from starlette.requests import Request
+
+    from app.api.auth import _client_ip
+    from app.core.config import settings as global_settings
+
+    s_ok = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        INGEST_SECRET="a" * 32,
+        TRUSTED_PROXY_IPS="127.0.0.1, ::1, 172.16.0.0/12",
+    )
+    assert len(s_ok.resolved_trusted_proxy_networks()) == 3
+
+    s_empty = Settings(_env_file=None, INGEST_SECRET="a" * 32, TRUSTED_PROXY_IPS="")  # type: ignore[call-arg]
+    assert s_empty.resolved_trusted_proxy_networks() == ()
+
+    with pytest.raises(PydanticValidationError):
+        Settings(_env_file=None, INGEST_SECRET="a" * 32, TRUSTED_PROXY_IPS="not-a-cidr")  # type: ignore[call-arg]
+
+    def _make_req(peer: str, xff_headers: list[str]) -> Request:
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/auth/login",
+            "headers": [(b"x-forwarded-for", h.encode("latin-1")) for h in xff_headers],
+            "client": (peer, 12345),
+        }
+        return Request(scope)
+
+    monkeypatch.setattr(global_settings, "TRUSTED_PROXY_IPS", "127.0.0.1,172.16.0.0/12")
+    # Multi-header XFF: walks right-to-left, skips trusted proxy 172.18.0.2, returns real client 198.51.100.42
+    req_multi = _make_req("127.0.0.1", ["203.0.113.9", "198.51.100.42, 172.18.0.2"])
+    assert _client_ip(req_multi) == "198.51.100.42"
+
+    # Malformed IP in XFF falls back safely to peer
+    req_bad = _make_req("127.0.0.1", ["198.51.100.42, evil-string"])
+    assert _client_ip(req_bad) == "127.0.0.1"
+
+    # Untrusted RFC1918 peer (10.0.0.5 not in TRUSTED_PROXY_IPS) ignores XFF completely
+    req_untrusted = _make_req("10.0.0.5", ["198.51.100.42"])
+    assert _client_ip(req_untrusted) == "10.0.0.5"

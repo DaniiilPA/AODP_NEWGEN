@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user, get_math_service, verify_csrf
+from app.core.exceptions import ForbiddenError
 from app.core.math_engine.types import MarketTaxConfig
 from app.db.models.auth import User
 from app.db.session import get_db_session
@@ -152,10 +153,13 @@ async def get_enchant(
 @router.post("/refresh-aodp", response_model=RefreshAodpResponse, dependencies=[Depends(verify_csrf)])
 async def refresh_aodp(
     payload: RefreshAodpRequest,
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     service: MathService = Depends(get_math_service),
 ) -> RefreshAodpResponse:
     """Fetch fallback prices from AODP REST API into ``aodp_price_snapshots`` with cooldown."""
+    if payload.force and current_user.role != "admin":
+        raise ForbiddenError("Only admin users may force-refresh AODP bypassing cooldown.")
     result = await service.refresh_missing_from_aodp(payload)
     await session.commit()
     return result

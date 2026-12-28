@@ -94,6 +94,7 @@ _PINNED_COOKING_BASES: tuple[str, ...] = (
     "T8_MEAL_STEW",
 )
 _COOLDOWN_MAX_ENTRIES = 2000
+_INFLIGHT_STALE_SECONDS = 120
 _BM_SCAN_COHERENCE_WINDOW = timedelta(minutes=5)
 
 
@@ -117,14 +118,58 @@ def _filter_bm_orders_for_scan(
 
 
 class AodpCooldownTracker:
-    """Bounded in-memory tracker remembering recent AODP REST attempts per item."""
+    """Bounded in-memory tracker remembering recent and in-flight AODP REST attempts per item."""
 
     def __init__(self, max_entries: int = _COOLDOWN_MAX_ENTRIES) -> None:
         self._max_entries = max_entries
         self._attempts: dict[str, datetime] = {}
+        self._inflight: dict[str, datetime] = {}
 
     def get(self, item_id: str) -> datetime | None:
         return self._attempts.get(item_id)
+
+    def _prune_stale_inflight(self, now: datetime) -> None:
+        stale_before = now - timedelta(seconds=_INFLIGHT_STALE_SECONDS)
+        stale_keys = [k for k, started in self._inflight.items() if started <= stale_before]
+        for key in stale_keys:
+            self._inflight.pop(key, None)
+
+    def is_inflight(self, item_id: str, *, now: datetime) -> bool:
+        self._prune_stale_inflight(now)
+        return item_id in self._inflight
+
+    def claim_inflight(
+        self,
+        item_ids: Sequence[str],
+        *,
+        db_last_fetches: Mapping[str, datetime],
+        now: datetime,
+        cooldown_seconds: int,
+        force: bool = False,
+    ) -> tuple[list[str], int]:
+        """Atomically select items eligible for AODP fetch and mark them in-flight."""
+        self._prune_stale_inflight(now)
+        cutoff = now - timedelta(seconds=cooldown_seconds)
+        to_fetch: list[str] = []
+        skipped = 0
+        for item_id in item_ids:
+            if item_id in self._inflight:
+                skipped += 1
+                continue
+            if not force and cooldown_seconds > 0:
+                last_db = db_last_fetches.get(item_id)
+                last_mem = self._attempts.get(item_id)
+                latest = max((dt for dt in (last_db, last_mem) if dt is not None), default=None)
+                if latest is not None and latest > cutoff:
+                    skipped += 1
+                    continue
+            self._inflight[item_id] = now
+            to_fetch.append(item_id)
+        return to_fetch, skipped
+
+    def release_inflight(self, item_ids: Sequence[str]) -> None:
+        for item_id in item_ids:
+            self._inflight.pop(item_id, None)
 
     def mark(self, item_ids: Sequence[str], ts: datetime) -> None:
         for item_id in item_ids:
@@ -463,11 +508,21 @@ class MathService:
                     and snap.sell_price_min_at is not None
                     and snap.sell_price_min_at >= quote_cutoff
                 ):
+                    fresh_buy = (
+                        snap.buy_price_max
+                        if (
+                            snap.buy_price_max is not None
+                            and snap.buy_price_max > 0
+                            and snap.buy_price_max_at is not None
+                            and snap.buy_price_max_at >= quote_cutoff
+                        )
+                        else None
+                    )
                     quotes.append(
                         CityQuote(
                             location_id=loc_id,
                             location_name=_city_name(loc_id),
-                            buy_price_max=snap.buy_price_max,
+                            buy_price_max=fresh_buy,
                             sell_price_min=snap.sell_price_min,
                             observed_at=snap.sell_price_min_at,
                             source="aodp_snapshot",
@@ -494,21 +549,18 @@ class MathService:
         if not unique_items:
             raise ValidationError("At least one valid item_id is required.")
 
-        to_fetch: list[str] = []
-        skipped = 0
-        if payload.force or cooldown_sec <= 0:
-            to_fetch = unique_items
-        else:
+        db_last_fetches: dict[str, datetime] = {}
+        if not payload.force and cooldown_sec > 0:
             db_last_fetches = await self._math_repo.get_latest_snapshot_fetch_times(unique_items)
-            cutoff = ts - timedelta(seconds=cooldown_sec)
-            for item_id in unique_items:
-                last_db = db_last_fetches.get(item_id)
-                last_mem = self._cooldown_tracker.get(item_id)
-                latest = max((dt for dt in (last_db, last_mem) if dt is not None), default=None)
-                if latest is not None and latest > cutoff:
-                    skipped += 1
-                else:
-                    to_fetch.append(item_id)
+
+        # Synchronously claim eligible items right after DB read so concurrent callers never duplicate HTTP calls.
+        to_fetch, skipped = self._cooldown_tracker.claim_inflight(
+            unique_items,
+            db_last_fetches=db_last_fetches,
+            now=ts,
+            cooldown_seconds=cooldown_sec,
+            force=payload.force,
+        )
 
         if not to_fetch:
             return RefreshAodpResponse(
@@ -520,21 +572,26 @@ class MathService:
             )
 
         locations = SELL_CITY_IDS if payload.include_sell_cities else ROYAL_CITY_IDS
-        entries = await self._aodp_client.fetch_prices(to_fetch, location_ids=locations, qualities=(1,))
-        writes = [
-            AodpSnapshotWrite(
-                item_id=e.item_id,
-                location_id=e.location_id,
-                quality=e.quality,
-                sell_price_min=e.sell_price_min,
-                sell_price_min_at=e.sell_price_min_at,
-                buy_price_max=e.buy_price_max,
-                buy_price_max_at=e.buy_price_max_at,
-            )
-            for e in entries
-        ]
-        upserted = await self._math_repo.upsert_aodp_snapshots(writes, fetched_at=ts)
-        self._cooldown_tracker.mark(to_fetch, ts)
+        try:
+            # Release any read-only DB transaction/connection before external HTTP I/O.
+            await self._math_repo.release_read_transaction()
+            entries = await self._aodp_client.fetch_prices(to_fetch, location_ids=locations, qualities=(1,))
+            writes = [
+                AodpSnapshotWrite(
+                    item_id=e.item_id,
+                    location_id=e.location_id,
+                    quality=e.quality,
+                    sell_price_min=e.sell_price_min,
+                    sell_price_min_at=e.sell_price_min_at,
+                    buy_price_max=e.buy_price_max,
+                    buy_price_max_at=e.buy_price_max_at,
+                )
+                for e in entries
+            ]
+            upserted = await self._math_repo.upsert_aodp_snapshots(writes, fetched_at=ts)
+            self._cooldown_tracker.mark(to_fetch, ts)
+        finally:
+            self._cooldown_tracker.release_inflight(to_fetch)
 
         return RefreshAodpResponse(
             requested_count=len(unique_items),

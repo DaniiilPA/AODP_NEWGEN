@@ -44,6 +44,8 @@ class TopOfBookRow:
     buy_price_max: int | None
     sell_price_min: int | None
     latest_updated_at: datetime | None
+    buy_updated_at: datetime | None = None
+    sell_updated_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,7 +621,7 @@ class MarketRepository:
         item_ids: Sequence[str],
         location_ids: Sequence[str],
         now: datetime,
-        max_age_hours: int = 24,
+        max_age_hours: int | None = 24,
         quality: int | None = None,
     ) -> dict[tuple[str, str], TopOfBookRow]:
         """Fetch top buy/sell prices for many ``(item_id, location_id)`` pairs in batched SQL."""
@@ -628,7 +630,7 @@ class MarketRepository:
         if not unique_items or not unique_locs:
             return {}
 
-        cutoff = now - timedelta(hours=max_age_hours)
+        cutoff = now - timedelta(hours=max_age_hours) if max_age_hours is not None else None
         result: dict[tuple[str, str], TopOfBookRow] = {}
         for start in range(0, len(unique_items), DEFAULT_UPSERT_CHUNK_SIZE):
             chunk = unique_items[start : start + DEFAULT_UPSERT_CHUNK_SIZE]
@@ -636,8 +638,9 @@ class MarketRepository:
                 MarketOrder.item_id.in_(chunk),
                 MarketOrder.location_id.in_(unique_locs),
                 MarketOrder.expires_at > now,
-                MarketOrder.updated_at >= cutoff,
             ]
+            if cutoff is not None:
+                filters.append(MarketOrder.updated_at >= cutoff)
             if quality is not None:
                 filters.append(MarketOrder.quality == quality)
             stmt = (
@@ -651,6 +654,12 @@ class MarketRepository:
                     .filter(MarketOrder.auction_type == "offer")
                     .label("sell_price_min"),
                     func.max(MarketOrder.updated_at).label("latest_updated_at"),
+                    func.max(MarketOrder.updated_at)
+                    .filter(MarketOrder.auction_type == "request")
+                    .label("buy_updated_at"),
+                    func.max(MarketOrder.updated_at)
+                    .filter(MarketOrder.auction_type == "offer")
+                    .label("sell_updated_at"),
                 )
                 .where(*filters)
                 .group_by(MarketOrder.item_id, MarketOrder.location_id)
@@ -663,6 +672,8 @@ class MarketRepository:
                     buy_price_max=int(row.buy_price_max) if row.buy_price_max is not None else None,
                     sell_price_min=int(row.sell_price_min) if row.sell_price_min is not None else None,
                     latest_updated_at=row.latest_updated_at,
+                    buy_updated_at=row.buy_updated_at,
+                    sell_updated_at=row.sell_updated_at,
                 )
         return result
 
@@ -747,6 +758,7 @@ class MarketRepository:
                 .where(
                     MarketHistory.item_id.in_(chunk),
                     MarketHistory.location_id.in_(unique_locs),
+                    MarketHistory.quality.in_((1, 2, 3, 4, 5)),
                     MarketHistory.timescale == 1,
                     MarketHistory.bucket_timestamp >= cutoff,
                 )

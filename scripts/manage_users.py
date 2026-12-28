@@ -2,6 +2,7 @@
 
 Usage (Windows PowerShell):
     .\\.venv\\Scripts\\python.exe -m scripts.manage_users create --username daniil --role admin
+    echo 'StrongPass123!' | .\\.venv\\Scripts\\python.exe -m scripts.manage_users create --username daniil --password-stdin
     .\\.venv\\Scripts\\python.exe -m scripts.manage_users set-password --username daniil
     .\\.venv\\Scripts\\python.exe -m scripts.manage_users deactivate --username friend
     .\\.venv\\Scripts\\python.exe -m scripts.manage_users activate --username friend
@@ -15,6 +16,7 @@ import asyncio
 import getpass
 import logging
 import os
+import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -36,9 +38,13 @@ def _resolve_database_url() -> str:
     return settings.DATABASE_URL
 
 
-def _prompt_password(provided: str | None) -> str:
-    if provided is not None:
-        return provided
+def _prompt_password(*, from_stdin: bool) -> str:
+    if from_stdin:
+        raw = sys.stdin.readline()
+        password = raw.rstrip("\r\n")
+        if not password:
+            raise ValueError("Empty password read from stdin.")
+        return password
     first = getpass.getpass("Password (min 8 chars): ")
     confirm = getpass.getpass("Confirm password: ")
     if first != confirm:
@@ -55,7 +61,7 @@ async def _run_command(args: argparse.Namespace, database_url: str) -> int:
             now = datetime.now(UTC)
 
             if args.command == "create":
-                password = _prompt_password(args.password)
+                password = _prompt_password(from_stdin=bool(args.password_stdin))
                 pw_hash = hash_password(password)
                 user = await repo.create_user(
                     username=args.username,
@@ -72,11 +78,16 @@ async def _run_command(args: argparse.Namespace, database_url: str) -> int:
                 if user_opt is None:
                     logger.error("User '%s' not found.", args.username)
                     return 1
-                password = _prompt_password(args.password)
+                password = _prompt_password(from_stdin=bool(args.password_stdin))
                 await repo.update_password_hash(user_opt, hash_password(password))
+                await repo.bump_token_version(user_opt.id)
                 revoked = await repo.revoke_all_for_user(user_opt.id, revoked_at=now)
                 await session.commit()
-                logger.info("Updated password for '%s' and revoked %d active sessions.", user_opt.username, revoked)
+                logger.info(
+                    "Updated password for '%s', bumped token_version, and revoked %d active sessions.",
+                    user_opt.username,
+                    revoked,
+                )
                 return 0
 
             if args.command in ("deactivate", "activate"):
@@ -86,7 +97,10 @@ async def _run_command(args: argparse.Namespace, database_url: str) -> int:
                     return 1
                 active = args.command == "activate"
                 await repo.set_user_active(user_opt, is_active=active)
-                revoked = 0 if active else await repo.revoke_all_for_user(user_opt.id, revoked_at=now)
+                revoked = 0
+                if not active:
+                    await repo.bump_token_version(user_opt.id)
+                    revoked = await repo.revoke_all_for_user(user_opt.id, revoked_at=now)
                 await session.commit()
                 logger.info("User '%s' active=%s (revoked %d sessions).", user_opt.username, active, revoked)
                 return 0
@@ -117,11 +131,19 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p_create.add_argument("--username", required=True)
     p_create.add_argument("--display-name", default=None)
     p_create.add_argument("--role", choices=("member", "admin"), default="member")
-    p_create.add_argument("--password", default=None, help="Optional password (omit to prompt securely).")
+    p_create.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read password from stdin instead of interactive getpass prompt.",
+    )
 
     p_pw = sub.add_parser("set-password", help="Change password and revoke active sessions.")
     p_pw.add_argument("--username", required=True)
-    p_pw.add_argument("--password", default=None, help="Optional password (omit to prompt securely).")
+    p_pw.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read password from stdin instead of interactive getpass prompt.",
+    )
 
     p_deact = sub.add_parser("deactivate", help="Deactivate user and revoke all sessions.")
     p_deact.add_argument("--username", required=True)

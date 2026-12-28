@@ -36,7 +36,6 @@ from app.repositories.catalog_repo import CatalogRepository
 from app.repositories.market_repo import MarketRepository
 from app.repositories.math_repo import MathRepository
 from app.repositories.tracking_repo import TrackingRepository
-from app.services.market_service import MarketService
 from app.services.math_service import MathService
 from app.workers.tg.callbacks import BookCB
 from app.workers.tg.fsm import clear_input_state
@@ -75,56 +74,76 @@ def build_market_router(
 
     async def _render_book_text(item_id: str, item_label: str) -> str:
         now = datetime.now(UTC)
+        all_loc_ids = [loc_id for loc_id, _ in ALL_BOOK_CITIES]
         async with session_factory() as session:
-            market_service = MarketService(MarketRepository(session))
-            rows: list[FormattedBookRow] = []
-            for loc_id, city_name in ALL_BOOK_CITIES:
-                book = await market_service.get_orderbook(
-                    item_id=item_id, location_id=loc_id, quality=1, limit=5, now=now
+            market_repo = MarketRepository(session)
+            q1_book = await market_repo.get_top_of_book_batch(
+                item_ids=[item_id],
+                location_ids=all_loc_ids,
+                now=now,
+                max_age_hours=None,
+                quality=1,
+            )
+            missing_locs = [
+                loc_id
+                for loc_id in all_loc_ids
+                if (q1_row := q1_book.get((item_id, loc_id))) is None
+                or q1_row.buy_price_max is None
+                or q1_row.sell_price_min is None
+            ]
+            fallback_book = (
+                await market_repo.get_top_of_book_batch(
+                    item_ids=[item_id],
+                    location_ids=missing_locs,
+                    now=now,
+                    max_age_hours=None,
+                    quality=None,
                 )
-                label = city_name
-                best_buy = book.best_buy
-                best_sell = book.best_sell
-                buy_qual = book.buy_orders[0].quality if book.buy_orders else None
-                sell_qual = book.sell_orders[0].quality if book.sell_orders else None
-                timestamps: list[datetime] = []
-                if book.buy_orders:
-                    timestamps.append(book.buy_orders[0].updated_at)
-                if book.sell_orders:
-                    timestamps.append(book.sell_orders[0].updated_at)
+                if missing_locs
+                else {}
+            )
 
-                used_fallback = False
-                if best_buy is None or best_sell is None:
-                    fallback_book = await market_service.get_orderbook(
-                        item_id=item_id, location_id=loc_id, quality=None, limit=5, now=now
-                    )
-                    if best_buy is None and fallback_book.buy_orders:
-                        best_buy = fallback_book.best_buy
-                        buy_qual = fallback_book.buy_orders[0].quality
-                        timestamps.append(fallback_book.buy_orders[0].updated_at)
+        rows: list[FormattedBookRow] = []
+        for loc_id, city_name in ALL_BOOK_CITIES:
+            q1_row = q1_book.get((item_id, loc_id))
+            best_buy = q1_row.buy_price_max if q1_row is not None else None
+            best_sell = q1_row.sell_price_min if q1_row is not None else None
+            timestamps: list[datetime] = []
+            if best_buy is not None and q1_row is not None and q1_row.buy_updated_at is not None:
+                timestamps.append(q1_row.buy_updated_at)
+            if best_sell is not None and q1_row is not None and q1_row.sell_updated_at is not None:
+                timestamps.append(q1_row.sell_updated_at)
+
+            used_fallback = False
+            if best_buy is None or best_sell is None:
+                fb_row = fallback_book.get((item_id, loc_id))
+                if fb_row is not None:
+                    if best_buy is None and fb_row.buy_price_max is not None:
+                        best_buy = fb_row.buy_price_max
+                        if fb_row.buy_updated_at is not None:
+                            timestamps.append(fb_row.buy_updated_at)
                         used_fallback = True
-                    if best_sell is None and fallback_book.sell_orders:
-                        best_sell = fallback_book.best_sell
-                        sell_qual = fallback_book.sell_orders[0].quality
-                        timestamps.append(fallback_book.sell_orders[0].updated_at)
+                    if best_sell is None and fb_row.sell_price_min is not None:
+                        best_sell = fb_row.sell_price_min
+                        if fb_row.sell_updated_at is not None:
+                            timestamps.append(fb_row.sell_updated_at)
                         used_fallback = True
 
-                if used_fallback:
-                    label = f"{city_name} [все кач.]"
-                spread = (
-                    (best_sell - best_buy)
-                    if (best_sell is not None and best_buy is not None and buy_qual == sell_qual)
-                    else None
+            label = f"{city_name} [все кач.]" if used_fallback else city_name
+            spread = (
+                (best_sell - best_buy)
+                if (not used_fallback and best_sell is not None and best_buy is not None)
+                else None
+            )
+            rows.append(
+                FormattedBookRow(
+                    location_name=label,
+                    best_buy=best_buy,
+                    best_sell=best_sell,
+                    spread=spread,
+                    updated_at=_oldest_order_ts(timestamps),
                 )
-                rows.append(
-                    FormattedBookRow(
-                        location_name=label,
-                        best_buy=best_buy,
-                        best_sell=best_sell,
-                        spread=spread,
-                        updated_at=_oldest_order_ts(timestamps),
-                    )
-                )
+            )
         return format_orderbook_card(item_label=item_label, rows=rows, now=now)
 
     @router.message(Command("start", "help"))

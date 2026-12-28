@@ -35,6 +35,7 @@ class AccessTokenClaims:
     role: str
     jti: str
     expires_at: datetime
+    token_version: int = 1
 
 
 def hash_password(password: str) -> str:
@@ -114,9 +115,10 @@ def create_access_token(
     role: str,
     secret_key: str,
     expire_minutes: int,
+    token_version: int = 1,
     now: datetime | None = None,
 ) -> str:
-    """Issue a signed HS256 access JWT with ``sub``, ``username``, ``role``, ``typ``, ``jti``."""
+    """Issue a signed HS256 access JWT with ``sub``, ``username``, ``role``, ``typ``, ``jti``, ``tv``."""
     ts = now or datetime.now(UTC)
     exp = ts + timedelta(minutes=expire_minutes)
     payload = {
@@ -125,6 +127,7 @@ def create_access_token(
         "role": role,
         "typ": "access",
         "jti": str(uuid.uuid4()),
+        "tv": int(token_version),
         "iat": int(ts.timestamp()),
         "exp": int(exp.timestamp()),
     }
@@ -148,7 +151,7 @@ def decode_access_token(
             options={
                 "verify_exp": now is None,
                 "verify_iat": now is None,
-                "require": ["sub", "exp", "iat", "typ", "username", "role", "jti"],
+                "require": ["sub", "exp", "iat", "typ", "username", "role", "jti", "tv"],
             },
         )
     except jwt.ExpiredSignatureError as exc:
@@ -176,6 +179,9 @@ def decode_access_token(
     username = str(decoded.get("username") or "").strip()
     role = str(decoded.get("role") or "").strip()
     jti = str(decoded.get("jti") or "").strip()
+    raw_tv = decoded.get("tv")
+    if isinstance(raw_tv, bool) or not isinstance(raw_tv, int) or raw_tv < 1:
+        raise UnauthorizedError("Malformed access token claims.")
     if not username or not role or not jti:
         raise UnauthorizedError("Malformed access token claims.")
 
@@ -185,6 +191,7 @@ def decode_access_token(
         role=role,
         jti=jti,
         expires_at=expires_at,
+        token_version=raw_tv,
     )
 
 

@@ -61,7 +61,7 @@ services:
     image: nats:2-alpine
     restart: unless-stopped
     logging: *default-logging
-    mem_limit: 48m
+    mem_limit: 32m
     command: ["-m", "8222"]
     ports:
       - "127.0.0.1:4222:4222"
@@ -93,7 +93,7 @@ services:
     build: .
     restart: unless-stopped
     logging: *default-logging
-    mem_limit: 160m
+    mem_limit: 192m
     env_file:
       - path: .env
         required: false
@@ -110,7 +110,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).status==200 else 1)",
+          'import socket,sys; s=socket.create_connection(("127.0.0.1",8000),3); s.sendall(b"GET /health/ready HTTP/1.0\r\nHost: localhost\r\n\r\n"); r=s.recv(64); s.close(); sys.exit(0 if r[:16].startswith((b"HTTP/1.1 200",b"HTTP/1.0 200")) else 1)',
         ]
       interval: 30s
       timeout: 5s
@@ -129,7 +129,7 @@ services:
     build: .
     restart: unless-stopped
     logging: *default-logging
-    mem_limit: 144m
+    mem_limit: 128m
     command: ["python", "-m", "app.workers.nats_ingestor"]
     env_file:
       - path: .env
@@ -153,7 +153,7 @@ services:
     build: .
     restart: unless-stopped
     logging: *default-logging
-    mem_limit: 128m
+    mem_limit: 112m
     command: ["python", "-m", "app.workers.order_watcher"]
     env_file:
       - path: .env
@@ -177,7 +177,7 @@ services:
     build: .
     restart: unless-stopped
     logging: *default-logging
-    mem_limit: 256m
+    mem_limit: 128m
     command: ["python", "-m", "app.workers.tg_notifier"]
     env_file:
       - path: .env
@@ -201,10 +201,10 @@ services:
     profiles: ["prod"]
     restart: unless-stopped
     logging: *default-logging
-    mem_limit: 64m
+    mem_limit: 48m
     environment:
       ALBION_DOMAIN: ${ALBION_DOMAIN:-localhost}
-      GOMEMLIMIT: 48MiB
+      GOMEMLIMIT: 32MiB
     ports:
       - "80:80"
       - "443:443"

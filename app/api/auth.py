@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Sequence
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -16,7 +17,7 @@ from app.api.dependencies import (
     get_current_user,
     verify_csrf,
 )
-from app.core.config import settings
+from app.core.config import IpNetwork, settings
 from app.db.models.auth import User
 from app.db.session import get_db_session
 from app.schemas.auth import LoginRequest, UserResponse
@@ -30,24 +31,33 @@ def _is_secure_cookie(request: Request) -> bool:
     return bool(runtime_env == "prod")
 
 
-def _is_trusted_proxy(host: str) -> bool:
-    """Return ``True`` only when the peer socket is loopback or a private Docker/RFC1918 proxy."""
+def _is_trusted_proxy(host: str, trusted_networks: Sequence[IpNetwork]) -> bool:
+    """Return ``True`` only when ``host`` matches an explicit IP/CIDR in ``TRUSTED_PROXY_IPS``."""
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return addr.is_loopback or addr.is_private
+    return any(addr in net for net in trusted_networks)
 
 
 def _client_ip(request: Request) -> str:
     peer = request.client.host if (request.client is not None and request.client.host) else ""
-    if peer and _is_trusted_proxy(peer):
-        forwarded = request.headers.get("x-forwarded-for", "").strip()
-        if forwarded:
-            # Take the rightmost proxy-appended IP so clients cannot spoof the leftmost entry.
-            rightmost = forwarded.rsplit(",", 1)[-1].strip()
-            if rightmost:
-                return rightmost
+    trusted_networks = settings.resolved_trusted_proxy_networks()
+    if peer and _is_trusted_proxy(peer, trusted_networks):
+        candidates: list[str] = []
+        for header_val in request.headers.getlist("x-forwarded-for"):
+            for part in header_val.split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    candidates.append(cleaned)
+        # Walk right-to-left skipping explicitly trusted proxy hops and validate every hop as an IP.
+        for candidate in reversed(candidates):
+            try:
+                parsed = ipaddress.ip_address(candidate)
+            except ValueError:
+                return peer
+            if not any(parsed in net for net in trusted_networks):
+                return str(parsed)
     return peer or "unknown"
 
 
@@ -156,7 +166,7 @@ async def logout(
     raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
     await service.logout(raw_refresh)
     await session.commit()
-    resp = Response(status_code=status.HTTP_204_NO_CONTENT)
+    resp = Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})
     _clear_auth_cookies(resp, secure=_is_secure_cookie(request))
     return resp
 
@@ -172,7 +182,7 @@ async def logout_all(
     """Revoke all active sessions for the current user across all browsers/devices."""
     await service.logout_all(current_user.id)
     await session.commit()
-    resp = Response(status_code=status.HTTP_204_NO_CONTENT)
+    resp = Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})
     _clear_auth_cookies(resp, secure=_is_secure_cookie(request))
     return resp
 

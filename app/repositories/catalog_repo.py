@@ -20,6 +20,11 @@ class CatalogRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def commit(self) -> None:
+        """Commit the active transaction so subsequent long I/O holds no DB locks."""
+        if self._session.in_transaction():
+            await self._session.commit()
+
     async def upsert_items(
         self,
         items: Sequence[CatalogItemRecord],
@@ -163,12 +168,17 @@ class CatalogRepository:
         return {albion_idx: name for albion_idx, name in result.all() if albion_idx is not None}
 
     async def get_items_by_unique_names(self, unique_names: Sequence[str]) -> dict[str, Item]:
-        """Fetch catalog items keyed by ``unique_name``."""
+        """Fetch catalog items keyed by ``unique_name`` in bounded chunks."""
         names = list(set(unique_names))
         if not names:
             return {}
-        rows = (await self._session.execute(select(Item).where(Item.unique_name.in_(names)))).scalars().all()
-        return {row.unique_name: row for row in rows}
+        result: dict[str, Item] = {}
+        for start in range(0, len(names), DEFAULT_CHUNK_SIZE):
+            chunk = names[start : start + DEFAULT_CHUNK_SIZE]
+            rows = (await self._session.execute(select(Item).where(Item.unique_name.in_(chunk)))).scalars().all()
+            for row in rows:
+                result[row.unique_name] = row
+        return result
 
     async def get_locations_by_ids(self, location_ids: Sequence[str]) -> dict[str, Location]:
         """Fetch catalog locations keyed by string ``location_id``."""

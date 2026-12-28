@@ -6,11 +6,19 @@
             fields {
                 request>uri replace [REDACTED]
                 request>orig_uri replace [REDACTED]
+                request>headers>X-Csrf-Token replace [REDACTED]
+                request>headers>Cookie replace [REDACTED]
             }
         }
     }
 
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+    }
+
     @allowed {
+        path /
         path /health
         path /*/marketorders.ingest
         path /*/markethistories.ingest
