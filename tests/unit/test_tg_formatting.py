@@ -446,6 +446,28 @@ def test_format_food_and_enchant_cards_escape_html() -> None:
     assert "371.75/фок" in food
     assert "(×10)" in food and "(×1)" in food
     assert "батч 10 шт." not in food
+    assert "профит батча" in food
+    assert "<code>210</code>" in food
+
+    food_thousands = format_food_card(
+        query=None,
+        rrr_pct="47.9",
+        chosen_fillet_price="1250.50",
+        sauces=[],
+        dishes=[],
+        total_recipes=0,
+    )
+    assert "<code>1 250.50</code>" in food_thousands
+
+    from app.core.tg_formatting import parse_silver_input as core_parse
+    from app.workers.tg.fsm import parse_silver_input as fsm_parse
+
+    assert fsm_parse is core_parse
+    assert core_parse(None) is None
+    assert core_parse("+1000") is None
+    assert core_parse("١٢٣") is None
+    assert core_parse("9" * 5000) is None
+    assert core_parse("135 000") == 135_000
 
     ench = format_enchant_card(
         title="<b>Броня</b>",

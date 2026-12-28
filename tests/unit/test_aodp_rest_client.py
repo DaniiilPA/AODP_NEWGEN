@@ -7,10 +7,12 @@ from app.core.exceptions import UpstreamServiceError
 from app.infra.aodp_rest_client import (
     AODP_CITY_NAME_TO_ID,
     MAX_AODP_URL_LENGTH,
+    AodpPartialFetchError,
     AodpRestClient,
     _parse_aodp_datetime,
     chunk_aodp_price_urls,
 )
+from app.infra.dumps_fetcher import DumpsFetcher
 
 
 def test_chunk_aodp_price_urls_enforces_2500_char_limit_and_preserves_all_items() -> None:
@@ -36,6 +38,7 @@ def test_chunk_aodp_price_urls_enforces_2500_char_limit_and_preserves_all_items(
     assert AODP_CITY_NAME_TO_ID["thetford"] == "0007"
     assert AODP_CITY_NAME_TO_ID["black market"] == "3003"
     assert _parse_aodp_datetime("0001-01-01T00:00:00") is None
+    assert _parse_aodp_datetime("9999-12-31T23:59:59-14:00") is None
     assert _parse_aodp_datetime("2026-12-28T10:00:00Z") is not None
 
 
@@ -194,3 +197,75 @@ def test_aodp_cooldown_tracker_inflight_dedup_and_release() -> None:
     )
     assert claimed3 == ["T5_CAPE"]
     assert skipped3 == 0
+
+
+async def test_aodp_rest_client_partial_chunk_failure_preserves_earlier_chunks() -> None:
+    call_idx = 0
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "item_id": "T5_CAPE_ITEM_AAA",
+                        "city": "Thetford",
+                        "quality": 1,
+                        "buy_price_max": 12_000,
+                        "buy_price_max_date": "2026-12-28T10:00:00",
+                    }
+                ],
+            )
+        return httpx.Response(429, text="rate limited")
+
+    client = AodpRestClient(
+        base_url="https://europe.albion-online-data.com",
+        max_url_length=115,
+        transport=httpx.MockTransport(_handler),
+    )
+    with pytest.raises(AodpPartialFetchError) as exc_info:
+        await client.fetch_prices(
+            ["T5_CAPE_ITEM_AAA", "T6_CAPE_ITEM_BBB"],
+            location_ids=("0007",),
+        )
+    err = exc_info.value
+    assert err.status_code == 503
+    assert err.failed_chunk_index == 1
+    assert err.total_chunks == 2
+    assert err.succeeded_item_ids == ["T5_CAPE_ITEM_AAA"]
+    assert len(err.entries) == 1
+    assert err.entries[0].buy_price_max == 12_000
+
+
+async def test_dumps_fetcher_streams_items_json_and_strips_unused_locales() -> None:
+    raw_items = [
+        {
+            "Index": "101",
+            "UniqueName": "T6_ARMOR_PLATE_HELL",
+            "LocalizationNameVariable": "@ITEMS_T6_ARMOR_PLATE_HELL",
+            "LocalizedNames": {
+                "EN-US": "Master's Demon Armor",
+                "RU-RU": "Демоническая броня",
+                "DE-DE": "Dämonenrüstung",
+                "FR-FR": "Armure démoniaque",
+            },
+            "LocalizedDescriptions": {
+                "EN-US": "Long description text to drop",
+                "RU-RU": "Длинное описание",
+            },
+        }
+    ]
+    fetcher = DumpsFetcher(
+        items_url="https://dumps.example/items.json",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=raw_items)),
+    )
+    parsed = await fetcher.fetch_items_json()
+    assert len(parsed) == 1
+    assert set(parsed[0].keys()) == {"UniqueName", "Index", "LocalizedNames"}
+    assert "LocalizedDescriptions" not in parsed[0]
+    assert parsed[0]["LocalizedNames"] == {
+        "EN-US": "Master's Demon Armor",
+        "RU-RU": "Демоническая броня",
+    }

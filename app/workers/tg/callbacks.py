@@ -39,9 +39,16 @@ class IgnoredCB(CallbackData, prefix="ig"):
     action: str  # "rm" | "pg"
     idx: int = 0
     page: int = 0
+    key: str = ""
 
 
 class BookCB(CallbackData, prefix="bk"):
     """Item selection callback when ``/book`` matches multiple catalog items."""
+
+    idx: int
+
+
+class EnchCB(CallbackData, prefix="en"):
+    """Item selection callback when ``/ench`` matches multiple enchantable items."""
 
     idx: int

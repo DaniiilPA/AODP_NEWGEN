@@ -797,7 +797,11 @@ function initCapesPage() {
         method: "POST",
         body: JSON.stringify({ item_ids: lastMissingIds.slice(0, 200) }),
       });
-      showToast("AODP: обновлено " + res.snapshots_upserted + " снапшотов (пропущено по cooldown: " + res.skipped_cooldown_count + ")");
+      showToast(
+        res.partial_failure && res.warning
+          ? res.warning
+          : "AODP: обновлено " + res.snapshots_upserted + " снапшотов (пропущено по cooldown: " + res.skipped_cooldown_count + ")",
+      );
       await loadCapes();
     } catch (err) {
       showToast(err.message);
@@ -1035,7 +1039,11 @@ function initCookingPage() {
         method: "POST",
         body: JSON.stringify({ item_ids: lastAodpIds.slice(0, 200), include_sell_cities: true }),
       });
-      showToast("AODP: обновлено " + res.snapshots_upserted + " снапшотов (пропущено по cooldown: " + res.skipped_cooldown_count + ")");
+      showToast(
+        res.partial_failure && res.warning
+          ? res.warning
+          : "AODP: обновлено " + res.snapshots_upserted + " снапшотов (пропущено по cooldown: " + res.skipped_cooldown_count + ")",
+      );
       await loadCooking();
     } catch (err) {
       showToast(err.message);
@@ -1208,7 +1216,11 @@ function initEnchantPage() {
         method: "POST",
         body: JSON.stringify({ item_ids: itemIds }),
       });
-      showToast("AODP: обновлено " + res.snapshots_upserted + " снапшотов (пропущено по cooldown: " + res.skipped_cooldown_count + ")");
+      showToast(
+        res.partial_failure && res.warning
+          ? res.warning
+          : "AODP: обновлено " + res.snapshots_upserted + " снапшотов (пропущено по cooldown: " + res.skipped_cooldown_count + ")",
+      );
       await loadEnchant();
     } catch (err) {
       showToast(err.message);

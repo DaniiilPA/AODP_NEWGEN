@@ -36,6 +36,13 @@ def test_detect_enchant_slot_for_all_four_groups() -> None:
     assert detect_enchant_slot("T6_ARMOR_GATHERER_FIBER") is None
     assert detect_enchant_slot("T6_HEAD_GATHERER_ORE") is None
     assert detect_enchant_slot("T6_MEAL_OMELETTE") is None
+    assert detect_enchant_slot("T6_FURNITUREITEM_TROPHY_HEAD_BEAR") is None
+    assert detect_enchant_slot("T6_MOUNT_ARMORED_HORSE") is None
+    assert detect_enchant_slot("T6_VANITY_CAPE_TEST") is None
+    assert detect_enchant_slot("T6_SKIN_ARMOR_KNIGHT") is None
+    assert detect_enchant_slot("T6_JOURNAL_ARMOR_EMPTY") is None
+    assert detect_enchant_slot("T6_TOKEN_HEAD_ARENA") is None
+    assert detect_enchant_slot("T3_ARMOR_PLATE_SET1") is None
 
 
 def test_evaluate_enchanting_192_armor_and_validation() -> None:
@@ -52,8 +59,8 @@ def test_evaluate_enchanting_192_armor_and_validation() -> None:
         material_prices=materials,
         tax=tax,
     )
-    assert len(ev.steps) == 5
-    s01, s12, s23, s02, s03 = ev.steps
+    assert len(ev.steps) == 6
+    s01, s12, s23, s02, s13, s03 = ev.steps
 
     assert s01.materials_cost == 19_200
     assert s01.total_cost == 119_200
@@ -69,6 +76,14 @@ def test_evaluate_enchanting_192_armor_and_validation() -> None:
     assert s02.savings_vs_buying_target == 32_800
     # net_sell = 200_000 * 0.935 = 187_000 -> profit = 19_800
     assert s02.profit_vs_market == 19_800
+
+    assert (s13.from_enchant, s13.to_enchant) == (1, 3)
+    assert s13.materials_cost == 48_000 + 192_000
+    assert s13.start_item_price == 140_000
+    assert s13.total_cost == 140_000 + 240_000
+    assert s13.savings_vs_buying_target == 450_000 - 380_000
+    # net_sell = 450_000 * 0.935 = 420_750 -> profit = 40_750
+    assert s13.profit_vs_market == 40_750
 
     assert s03.materials_cost == 19_200 + 48_000 + 192_000
     assert s03.total_cost == 359_200
@@ -90,6 +105,8 @@ def test_evaluate_enchanting_192_armor_and_validation() -> None:
     assert bm_01.target_market_price == 160_000
     assert bm_01.net_sell_revenue == 153_600  # 160_000 * 0.96
     assert bm_01.profit_vs_market == 153_600 - 119_200
+    # Savings vs buying target uses royal-city market price (140_000), not BM buy (160_000)
+    assert bm_01.savings_vs_buying_target == 140_000 - 119_200
 
     with pytest.raises(ValueError):
         enchant_material_item_id(3, 1)

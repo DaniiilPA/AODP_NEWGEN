@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -216,23 +215,28 @@ async def test_single_batch_cleanup_orders_and_histories(db_session: AsyncSessio
     assert (h1, h2, h3) == (2, 2, 1)
 
 
-async def test_dumps_fetcher_decodes_from_response_content(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = [{"UniqueName": "T4_RUNE", "Index": 1, "LocalizedNames": {"EN-US": "Rune"}}]
-    mock_response = httpx.Response(
-        200,
-        content=json.dumps(payload).encode("utf-8"),
-        request=httpx.Request("GET", "https://example.com/items.json"),
-    )
+async def test_dumps_fetcher_decodes_from_response_content() -> None:
+    payload = [
+        {
+            "UniqueName": "T4_RUNE",
+            "Index": 1,
+            "LocalizedNames": {"EN-US": "Rune", "RU-RU": "Руна", "DE-DE": "RuneDE"},
+            "LocalizedDescriptions": {"EN-US": "Unused"},
+        }
+    ]
+    raw_bytes = json.dumps(payload).encode("utf-8")
 
-    def _forbid_json() -> None:
-        raise AssertionError("response.json() must not be called")
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        resp = httpx.Response(200, content=raw_bytes)
 
-    monkeypatch.setattr(mock_response, "json", _forbid_json)
-    mock_client = AsyncMock()
-    mock_client.__aenter__.return_value = mock_client
-    mock_client.__aexit__.return_value = None
-    mock_client.get.return_value = mock_response
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: mock_client)
+        def _forbid_json() -> None:
+            raise AssertionError("response.json() must not be called")
 
-    result = await DumpsFetcher().fetch_items_json()
-    assert len(result) == 1 and result[0]["UniqueName"] == "T4_RUNE"
+        resp.json = _forbid_json  # type: ignore[method-assign]
+        return resp
+
+    result = await DumpsFetcher(transport=httpx.MockTransport(_handler)).fetch_items_json()
+    assert len(result) == 1
+    assert result[0]["UniqueName"] == "T4_RUNE"
+    assert result[0]["LocalizedNames"] == {"EN-US": "Rune", "RU-RU": "Руна"}
+    assert "LocalizedDescriptions" not in result[0]

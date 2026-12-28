@@ -39,9 +39,9 @@ from app.repositories.market_repo import MarketRepository
 from app.repositories.math_repo import MathRepository
 from app.repositories.tracking_repo import TrackingRepository
 from app.services.math_service import MathService
-from app.workers.tg.callbacks import BookCB
+from app.workers.tg.callbacks import BookCB, EnchCB
 from app.workers.tg.fsm import clear_input_state
-from app.workers.tg.keyboards import build_book_items_keyboard
+from app.workers.tg.keyboards import build_book_items_keyboard, build_ench_items_keyboard
 
 HELP_TEXT = (
     "<b>Albion Market Bot</b>\n\n"
@@ -421,6 +421,51 @@ def build_market_router(
         )
         await message.answer(text, parse_mode="HTML")
 
+    async def _render_ench_text(
+        *,
+        tier: int,
+        slot: int,
+        item_id: str | None,
+        base_price: int | None,
+        title: str,
+    ) -> str:
+        async with session_factory() as session:
+            math_service = MathService(
+                market_repo=MarketRepository(session),
+                math_repo=MathRepository(session),
+                catalog_repo=CatalogRepository(session),
+                tracking_repo=TrackingRepository(session),
+            )
+            result = await math_service.calculate_enchant(
+                tier=tier,
+                artifact_count=slot,
+                item_id=item_id,
+                base_price=base_price,
+                tax=MarketTaxConfig(is_premium=True),
+            )
+
+        steps = [
+            FormattedEnchantStep(
+                from_enchant=s.from_enchant,
+                to_enchant=s.to_enchant,
+                materials_cost=s.materials_cost,
+                total_cost=s.total_cost,
+                target_market_price=s.target_market_price,
+                savings_vs_buying_target=s.savings_vs_buying_target,
+                profit_vs_market=s.profit_vs_market,
+            )
+            for s in result.steps
+        ]
+        return format_enchant_card(
+            title=title,
+            tier=result.tier,
+            artifact_count=result.artifact_count,
+            rune_price=result.rune_quote.effective_buy_price,
+            soul_price=result.soul_quote.effective_buy_price,
+            relic_price=result.relic_quote.effective_buy_price,
+            steps=steps,
+        )
+
     @router.message(Command("ench"))
     async def cmd_ench(message: Message, state: FSMContext) -> None:
         await clear_input_state(state)
@@ -470,63 +515,103 @@ def build_market_router(
         else:
             search_query, base_price = _extract_ench_item_query_and_price(tokens)
             async with session_factory() as session:
-                hits = await CatalogRepository(session).search_items(search_query, limit=30)
-            enchantable_hits = [
-                h
-                for h in hits
-                if h.tier is not None
-                and 4 <= h.tier <= 8
-                and detect_enchant_slot(h.unique_name.split("@", 1)[0]) is not None
-            ]
-            if not enchantable_hits:
+                hits = await CatalogRepository(session).search_items(
+                    search_query,
+                    limit=50,
+                    base_only=True,
+                    min_tier=4,
+                )
+            deduped_hits: dict[str, tuple[str, int, int, str, str | None, str | None]] = {}
+            for h in hits:
+                if h.tier is None or not (4 <= h.tier <= 8):
+                    continue
+                base_id = h.unique_name.split("@", 1)[0]
+                detected_slot = detect_enchant_slot(base_id)
+                if detected_slot is None:
+                    continue
+                if base_id not in deduped_hits or h.enchant == 0:
+                    deduped_hits[base_id] = (
+                        base_id,
+                        int(h.tier),
+                        detected_slot,
+                        resolve_item_label(base_id, h.name_ru, h.name_en),
+                        h.name_ru,
+                        h.name_en,
+                    )
+            enchantable = list(deduped_hits.values())
+            if not enchantable:
                 await message.answer(
                     "Не нашёл зачаровываемый предмет <b>T4–T8</b> (артефакты, рецепты и инструменты не зачаровываются). "
                     "Пример: <code>/ench 192 6 135 000</code>",
                     parse_mode="HTML",
                 )
                 return
-            chosen = next((h for h in enchantable_hits if h.enchant == 0), enchantable_hits[0])
-            item_id = chosen.unique_name.split("@", 1)[0]
-            tier = int(chosen.tier)  # type: ignore[arg-type]
-            slot = detect_enchant_slot(item_id) or 96
-            title = resolve_item_label(item_id, chosen.name_ru, chosen.name_en)
 
-        async with session_factory() as session:
-            math_service = MathService(
-                market_repo=MarketRepository(session),
-                math_repo=MathRepository(session),
-                catalog_repo=CatalogRepository(session),
-                tracking_repo=TrackingRepository(session),
-            )
-            result = await math_service.calculate_enchant(
-                tier=tier,
-                artifact_count=slot,
-                item_id=item_id,
-                base_price=base_price,
-                tax=MarketTaxConfig(is_premium=True),
-            )
+            raw_query_base = search_query.strip().split("@", 1)[0].upper()
+            exact = next((e for e in enchantable if e[0].upper() == raw_query_base), None)
+            if exact is None and len(enchantable) > 1:
+                truncated = len(enchantable) > 8
+                display_items = enchantable[:8]
+                candidates = [(e[0], e[1], e[2], e[3], base_price) for e in display_items]
+                btn_labels = [(idx, format_item_button_label(e[0], e[4], e[5])) for idx, e in enumerate(display_items)]
+                prompt = "Нашёл несколько зачаровываемых предметов, выбери нужный:"
+                if truncated:
+                    prompt += "\n<i>Показаны первые 8 — уточни запрос (напр. 6)</i>"
+                sent = await message.answer(
+                    prompt,
+                    parse_mode="HTML",
+                    reply_markup=build_ench_items_keyboard(btn_labels),
+                )
+                data = await state.get_data()
+                by_msg: dict[str, list[list[object]]] = {
+                    str(k): [list(p) for p in v] for k, v in dict(data.get("ench_candidates_by_msg", {})).items()
+                }
+                sent_msg_id = getattr(sent, "message_id", None)
+                if isinstance(sent_msg_id, int):
+                    by_msg[str(sent_msg_id)] = [list(c) for c in candidates]
+                    while len(by_msg) > _MAX_BOOK_PICKERS:
+                        oldest_key = next(iter(by_msg))
+                        by_msg.pop(oldest_key, None)
+                await state.update_data(ench_candidates=[list(c) for c in candidates], ench_candidates_by_msg=by_msg)
+                return
 
-        steps = [
-            FormattedEnchantStep(
-                from_enchant=s.from_enchant,
-                to_enchant=s.to_enchant,
-                materials_cost=s.materials_cost,
-                total_cost=s.total_cost,
-                target_market_price=s.target_market_price,
-                savings_vs_buying_target=s.savings_vs_buying_target,
-                profit_vs_market=s.profit_vs_market,
-            )
-            for s in result.steps
-        ]
-        text = format_enchant_card(
-            title=title,
-            tier=result.tier,
-            artifact_count=result.artifact_count,
-            rune_price=result.rune_quote.effective_buy_price,
-            soul_price=result.soul_quote.effective_buy_price,
-            relic_price=result.relic_quote.effective_buy_price,
-            steps=steps,
-        )
+            chosen = exact if exact is not None else enchantable[0]
+            item_id, tier, slot, title = chosen[0], chosen[1], chosen[2], chosen[3]
+
+        text = await _render_ench_text(tier=tier, slot=slot, item_id=item_id, base_price=base_price, title=title)
         await message.answer(text, parse_mode="HTML")
+
+    @router.callback_query(EnchCB.filter())
+    async def on_ench_select(callback: CallbackQuery, callback_data: EnchCB, state: FSMContext) -> None:
+        data = await state.get_data()
+        by_msg = dict(data.get("ench_candidates_by_msg", {}))
+        raw_candidates = None
+        if callback.message is not None:
+            raw_candidates = by_msg.get(str(callback.message.message_id))
+        if raw_candidates is None and not by_msg:
+            raw_candidates = data.get("ench_candidates", [])
+        candidates = list(raw_candidates or [])
+        if not (0 <= callback_data.idx < len(candidates)):
+            await callback.answer("Список устарел, повтори /ench", show_alert=True)
+            return
+        cand = candidates[callback_data.idx]
+        item_id, tier, slot, title, base_price = str(cand[0]), int(cand[1]), int(cand[2]), str(cand[3]), cand[4]
+        text = await _render_ench_text(
+            tier=tier,
+            slot=slot,
+            item_id=item_id,
+            base_price=int(base_price) if isinstance(base_price, int) else None,
+            title=title,
+        )
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_text(text, parse_mode="HTML", reply_markup=None)
+            except TelegramBadRequest as exc:
+                err = str(exc).lower()
+                if "message is not modified" not in err and "message to edit not found" not in err:
+                    raise
+        elif callback.message is not None and callback.bot is not None:
+            await callback.bot.send_message(callback.message.chat.id, text, parse_mode="HTML")
+        await callback.answer()
 
     return router

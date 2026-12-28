@@ -195,3 +195,55 @@ def test_cooking_filters_high_sell_outliers_and_applies_focus_cost_efficiency() 
     assert ev.base_crafting_focus == 1000
     assert ev.crafting_focus == 500
     assert ev.silver_per_focus == Decimal("2.04")  # (1122 - 104) / 500 = 1018 / 500 = 2.036 -> 2.04
+
+
+def test_cooking_t1_t2_zero_station_fee_two_city_sell_outlier_and_chopped_city() -> None:
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    tax = MarketTaxConfig(is_premium=True, station_fee_per_100_nutrition=400)
+
+    # T1 and T2 dishes are exempt from station usage fees in Albion Online (0 silver)
+    t2_recipe = CraftRecipeSpec(
+        item_id="T2_MEAL_SALAD@2",
+        category="food",
+        tier=2,
+        enchant=2,
+        amount_crafted=10,
+        crafting_focus=300,
+        item_value=500,
+        ingredients=(IngredientNeed("T2_CARROT", 10, returnable=True),),
+    )
+    prices = {"T2_CARROT": _q("T2_CARROT", 100)}
+    # 2 cities where one has a 500_000 troll sell listing (> 2.5x min)
+    two_sells = [
+        CityQuote("0007", "Thetford", None, 1_500, now),
+        CityQuote("3005", "Caerleon", None, 500_000, now),
+    ]
+    ev_t2 = evaluate_cooking_recipe(t2_recipe, prices, two_sells, rrr_pct=Decimal("47.9"), tax=tax)
+    assert ev_t2.station_fee == 0
+    assert ev_t2.best_sell_location_id == "0007"
+    assert ev_t2.best_sell_price == 1_500
+
+    # T3+ dish still pays station fee
+    t3_recipe = CraftRecipeSpec(
+        item_id="T3_MEAL_SOUP",
+        category="food",
+        tier=3,
+        enchant=0,
+        amount_crafted=10,
+        crafting_focus=300,
+        item_value=500,
+        ingredients=(IngredientNeed("T3_WHEAT", 10, returnable=True),),
+    )
+    ev_t3 = evaluate_cooking_recipe(
+        t3_recipe, {"T3_WHEAT": _q("T3_WHEAT", 100)}, two_sells, rrr_pct=Decimal("47.9"), tax=tax
+    )
+    assert ev_t3.station_fee > 0
+
+    # Chopped fish sell option preserves real city name
+    fillet = evaluate_fillet_sources(
+        {},
+        chopped_fish_sell_price=240,
+        chopped_fish_sell_location_name="Lymhurst",
+    )
+    chopped_sell_opt = next(o for o in fillet.options if o.kind == "chopped_sell")
+    assert chopped_sell_opt.location_name == "Lymhurst"

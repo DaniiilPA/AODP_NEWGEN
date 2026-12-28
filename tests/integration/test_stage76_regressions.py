@@ -372,7 +372,7 @@ async def test_sql_chunking_daily_volumes_cli_password_stdin_and_outer_middlewar
         ]
     )
     vols = await market_repo.get_daily_volumes_batch(item_ids=["T4_RUNE"], location_ids=["3003"], now=now, days=7)
-    assert vols[("T4_RUNE", "3003")] == 4  # 28 / 7
+    assert vols[("T4_RUNE", "3003")] == 14  # 28 / 2 observed days (yesterday..today)
 
     # 3. manage_users CLI rejects old --password flag and supports --password-stdin
     with pytest.raises(SystemExit):

@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user, get_math_service, verify_csrf
-from app.core.exceptions import ForbiddenError
+from app.core.exceptions import ForbiddenError, ValidationError
 from app.core.math_engine.types import MarketTaxConfig
 from app.db.models.auth import User
 from app.db.session import get_db_session
@@ -74,6 +74,20 @@ def _parse_str_csv(raw: str | None) -> list[str] | None:
     return parts or None
 
 
+def _parse_strict_int_csv(raw: str, *, field_name: str) -> tuple[int, ...]:
+    values: list[int] = []
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if not (cleaned.isascii() and cleaned.isdigit()):
+            raise ValidationError(f"Invalid integer token '{cleaned}' in {field_name}.")
+        values.append(int(cleaned))
+    if not values:
+        raise ValidationError(f"{field_name} must contain at least one integer.")
+    return tuple(values)
+
+
 @router.get("/capes-bm", response_model=CapesBmResponse)
 async def get_capes_bm(
     tiers: str | None = Query(default="5,6", description="Comma-separated tiers in 4..8"),
@@ -112,7 +126,7 @@ async def get_cooking(
     service: MathService = Depends(get_math_service),
 ) -> CookingResponse:
     """Evaluate fish fillet sources, fish sauces (0% RRR), and cooking recipes."""
-    parsed_tiers = _parse_int_csv(tiers, default=()) if tiers and tiers.strip() else None
+    parsed_tiers = _parse_strict_int_csv(tiers, field_name="tiers") if tiers is not None and tiers.strip() else None
     return await service.calculate_cooking(
         rrr_pct=rrr_pct,
         tax=tax,
@@ -129,7 +143,7 @@ async def get_cooking(
 
 @router.get("/enchant", response_model=EnchantResponse)
 async def get_enchant(
-    tier: int = Query(default=6, ge=4, le=8),
+    tier: int | None = Query(default=None, ge=4, le=8),
     artifact_count: int | None = Query(default=None, description="96 | 192 | 288 | 384"),
     item_id: str | None = Query(default=None, max_length=128),
     base_price: int | None = Query(default=None, gt=0),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import math
 import uuid
@@ -155,6 +156,9 @@ def build_orders_router(
             extra_locations=extra_locations,
         )
 
+    def _ignored_entry_key(item_id: str, location_id: str) -> str:
+        return hashlib.sha256(f"{item_id}\x00{location_id}".encode()).hexdigest()[:10]
+
     async def _render_ignored_view(
         *,
         page: int = 0,
@@ -174,7 +178,7 @@ def build_orders_router(
         page_rows = rows[start : start + PAGE_SIZE]
 
         formatted: list[tuple[str, str, str]] = []
-        buttons: list[tuple[int, str]] = []
+        buttons: list[tuple[int, str, str]] = []
         for offset, r in enumerate(page_rows):
             idx = start + offset
             it = items_map.get(r.item_id)
@@ -193,7 +197,7 @@ def build_orders_router(
                 it.name_en if it else None,
                 max_len=max(10, 38 - len(suffix)),
             )
-            buttons.append((idx, f"{btn_name}{suffix}"))
+            buttons.append((idx, f"{btn_name}{suffix}", _ignored_entry_key(r.item_id, r.location_id)))
         text = format_ignored_list(formatted)
         if total_pages > 1:
             text += f"\n\n<i>Стр. {safe_page + 1} / {total_pages}</i>"
@@ -293,11 +297,24 @@ def build_orders_router(
             raw_candidates = by_msg.get(str(msg_id))
         if raw_candidates is None and not by_msg:
             raw_candidates = data.get("ignored_candidates", [])
-        candidates: list[tuple[str, str]] = [tuple(pair) for pair in (raw_candidates or [])]
-        if not (0 <= callback_data.idx < len(candidates)):
+        if raw_candidates is None:
             await callback.answer("Список устарел, повтори /ignored", show_alert=True)
             return
-        item_id, location_id = candidates[callback_data.idx]
+        candidates: list[tuple[str, str]] = [tuple(pair) for pair in raw_candidates]
+        if callback_data.key:
+            matched = next(
+                ((iid, loc) for iid, loc in candidates if _ignored_entry_key(iid, loc) == callback_data.key),
+                None,
+            )
+            if matched is None:
+                await callback.answer("Уже убрано из ЧС", show_alert=False)
+                return
+            item_id, location_id = matched
+        else:
+            if not (0 <= callback_data.idx < len(candidates)):
+                await callback.answer("Список устарел, повтори /ignored", show_alert=True)
+                return
+            item_id, location_id = candidates[callback_data.idx]
         async with session_factory() as session:
             service = TrackedOrderService(TrackingRepository(session), event_bus)
             try:

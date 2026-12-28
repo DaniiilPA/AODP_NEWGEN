@@ -100,10 +100,12 @@ def format_silver(amount: int) -> str:
     return f"{amount:,}".replace(",", " ")
 
 
-def parse_silver_input(raw: str) -> int | None:
+def parse_silver_input(raw: str | None) -> int | None:
     """Parse user-entered positive integer silver supporting spaces/underscores/commas (e.g. ``135 000``)."""
+    if not raw:
+        return None
     cleaned = _SILVER_STRIP_RE.sub("", raw.strip())
-    if not cleaned or not cleaned.isascii() or not cleaned.isdigit():
+    if not cleaned or len(cleaned) > 19 or not cleaned.isascii() or not cleaned.isdigit():
         return None
     val = int(cleaned)
     if val <= 0 or val > _MAX_PG_INT64:
@@ -591,6 +593,19 @@ class FormattedEnchantStep:
     profit_vs_market: int | None
 
 
+def _format_decimal_silver(raw: str) -> str:
+    """Format a decimal silver string like ``'1250.50'`` as ``'1 250.50'`` (or ``'1 250'`` for ``.00``)."""
+    cleaned = raw.strip()
+    if "." in cleaned:
+        int_part, frac_part = cleaned.split(".", 1)
+        if int_part.isascii() and int_part.isdigit():
+            fmt_int = format_silver(int(int_part))
+            return fmt_int if set(frac_part) <= {"0"} else f"{fmt_int}.{frac_part}"
+    elif cleaned.isascii() and cleaned.isdigit():
+        return format_silver(int(cleaned))
+    return cleaned
+
+
 def format_food_card(
     *,
     query: str | None,
@@ -602,7 +617,9 @@ def format_food_card(
 ) -> str:
     """Render compact Fish Sauces + Cooking profitability card for Telegram ``/food``."""
     header = f"🍲 <b>Еда и Соусы: {html.escape(query)}</b>" if query else "🍲 <b>Еда и Рыбные соусы</b>"
-    fillet_str = f"<code>{html.escape(chosen_fillet_price)}</code>" if chosen_fillet_price else "—"
+    fillet_str = (
+        f"<code>{html.escape(_format_decimal_silver(chosen_fillet_price))}</code>" if chosen_fillet_price else "—"
+    )
     lines = [header, f"RRR: <b>{html.escape(rrr_pct)}%</b> · 1 филе: {fillet_str}", "", "<b>Соусы (RRR 0%):</b>"]
     for s in sauces:
         craft_s = f"<code>{format_silver(s.craft_cost)}</code>" if s.craft_cost is not None else "—"
@@ -628,7 +645,7 @@ def format_food_card(
                 sign = "+" if d.profit_per_batch > 0 else ""
                 roi_s = f" {d.roi_pct}%" if d.roi_pct else ""
                 foc_s = f" · {d.silver_per_focus}/фок" if d.silver_per_focus else ""
-                prof_s = f"<b>{sign}{format_silver(d.profit_per_batch)}</b>{roi_s}{foc_s}"
+                prof_s = f"профит батча <b>{sign}{format_silver(d.profit_per_batch)}</b>{roi_s}{foc_s}"
             else:
                 prof_s = "нет цен"
             lines.append(

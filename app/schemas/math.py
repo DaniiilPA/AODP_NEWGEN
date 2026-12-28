@@ -268,6 +268,8 @@ class RefreshAodpResponse(BaseModel):
     skipped_cooldown_count: int
     snapshots_upserted: int
     cooldown_seconds: int
+    partial_failure: bool = False
+    warning: str | None = None
 
 
 class CraftRunItemCreate(BaseModel):

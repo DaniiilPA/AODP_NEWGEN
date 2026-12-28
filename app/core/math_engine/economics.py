@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 
 from app.core.math_engine.types import (
@@ -81,6 +81,10 @@ def station_usage_fee(item_value: int, amount_crafted: int, fee_per_100_nutritio
     return max(0, round_silver(total))
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
 def _is_outlier_buy_quote(
     quote: CityQuote,
     outlier_ratio: Decimal,
@@ -102,13 +106,30 @@ def _is_outlier_buy_quote(
     if sell_ref is not None and sell_ref > 0 and Decimal(quote.buy_price_max) < outlier_ratio * Decimal(sell_ref):
         return True
     if sell_ref is None:
-        if max_buy is not None and max_buy > 0 and Decimal(quote.buy_price_max) < outlier_ratio * Decimal(max_buy):
+        # With >=3 cities lacking sell quotes, anchor to median ref_buy so a single buy spike
+        # cannot disqualify all normal cities; with <3 cities fall back to max_buy to drop 1-silver trolls.
+        no_sell_anchor = ref_buy if ref_buy is not None else max_buy
+        if (
+            no_sell_anchor is not None
+            and no_sell_anchor > 0
+            and Decimal(quote.buy_price_max) < outlier_ratio * Decimal(no_sell_anchor)
+        ):
             return True
         return False
     # When sell quotes exist, only cross-check against buy orders if sell_ref is below a robust buy
-    # reference (median buy for >=3 cities, or max_buy for <3 cities ONLY when an actual inverted book exists),
-    # so a single inflated buy spike in one city can never disqualify normal cities.
-    buy_anchor = ref_buy if ref_buy is not None else (max_buy if has_inverted_book else None)
+    # reference: median buy for >=3 cities, or max_buy for <3 cities ONLY when an inverted book exists
+    # and this city does not itself have a tight, healthy two-sided book (buy <= local_sell <= 1.35 * buy).
+    has_tight_healthy_local_book = (
+        local_sell is not None
+        and quote.buy_price_max <= local_sell
+        and Decimal(local_sell) <= SPREAD_AVERAGE_THRESHOLD * Decimal(quote.buy_price_max)
+    )
+    if ref_buy is not None:
+        buy_anchor: int | None = ref_buy
+    elif has_inverted_book and not has_tight_healthy_local_book:
+        buy_anchor = max_buy
+    else:
+        buy_anchor = None
     if (
         buy_anchor is not None
         and buy_anchor > 0
@@ -236,7 +257,7 @@ def resolve_objective_buy_price(
 
     if raw_spread <= spread_threshold:
         avg_price = round_silver(Decimal(sum(prices)) / Decimal(len(prices)))
-        latest_obs = max((q.observed_at for q in valid if q.observed_at is not None), default=None)
+        latest_obs = max((_ensure_utc(q.observed_at) for q in valid if q.observed_at is not None), default=None)
         src_kind: PriceSourceKind = _quote_source_kind(valid)
         return ComponentPriceQuote(
             item_id=item_id,
@@ -258,7 +279,7 @@ def resolve_objective_buy_price(
         valid,
         key=lambda q: (
             q.buy_price_max or 0,
-            -(q.observed_at.timestamp() if q.observed_at is not None else 0.0),
+            -(_ensure_utc(q.observed_at).timestamp() if q.observed_at is not None else 0.0),
             q.location_id,
         ),
     )
@@ -453,13 +474,14 @@ def classify_bm_freshness(
     Only ``my_client`` scans can be ``fresh`` (<= 15m), ``warn`` (15-45m), or ``stale`` (> 45m).
     Public NATS or missing data is always ``unverified``.
     """
+    now_utc = _ensure_utc(now)
     if latest_my_client_at is None:
         if latest_any_at is None:
             return "unverified", None
-        age = max(0, int((now - latest_any_at).total_seconds() // 60))
+        age = max(0, int((now_utc - _ensure_utc(latest_any_at)).total_seconds() // 60))
         return "unverified", age
 
-    age = max(0, int((now - latest_my_client_at).total_seconds() // 60))
+    age = max(0, int((now_utc - _ensure_utc(latest_my_client_at)).total_seconds() // 60))
     if age <= fresh_minutes:
         return "fresh", age
     if age <= warn_minutes:

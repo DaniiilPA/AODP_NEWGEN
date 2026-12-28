@@ -327,3 +327,112 @@ async def test_nats_clients_timeout_after_connect_retries_and_close_client(
         for c in created_clients
     )
     assert aodp.is_connected is False
+
+
+@pytest.mark.asyncio
+async def test_nats_ingestor_backoff_prevents_retry_storm_and_preserves_history_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.workers import nats_ingestor as ni_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(ni_mod.time, "monotonic", lambda: clock[0])
+
+    db_down = True
+    order_attempts = 0
+    history_attempts = 0
+
+    class DummySession:
+        async def commit(self) -> None:
+            return None
+
+    @asynccontextmanager
+    async def session_factory() -> Any:
+        yield DummySession()
+
+    class FlakyIngestService:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        async def ingest_orders(self, batch: list[Any], **_kwargs: Any) -> tuple[Any, list[Any]]:
+            nonlocal order_attempts
+            order_attempts += 1
+            if db_down:
+                raise RuntimeError("postgres restarting")
+            return SimpleNamespace(received=len(batch), accepted=len(batch), skipped=0), []
+
+        async def publish_orders(self, _persisted: list[Any]) -> None:
+            return None
+
+        async def ingest_histories(self, batch: list[Any], **_kwargs: Any) -> tuple[Any, list[Any]]:
+            nonlocal history_attempts
+            history_attempts += 1
+            if db_down:
+                raise RuntimeError("postgres restarting")
+            return SimpleNamespace(received=len(batch), accepted=len(batch), skipped=0), []
+
+        async def publish_histories(self, _persisted: list[Any]) -> None:
+            return None
+
+    monkeypatch.setattr(ni_mod, "IngestService", FlakyIngestService)
+
+    worker = NatsIngestorWorker(
+        session_factory=session_factory,  # type: ignore[arg-type]
+        event_bus=FakeEventBus(),
+        aodp_client=AsyncMock(),
+        batch_size=2,
+        history_batch_size=2,
+        max_buffer_size=5,
+        max_history_buffer_size=5,
+        retry_backoff_base_seconds=2.0,
+        retry_backoff_max_seconds=15.0,
+    )
+
+    sample_order = RawMarketOrderPayload(
+        Id=1,
+        ItemTypeId="T4_RUNE",
+        LocationId=2004,
+        QualityLevel=1,
+        EnchantmentLevel=0,
+        UnitPriceSilver=100,
+        Amount=10,
+        AuctionType="request",
+        Expires="2027-01-20T12:00:00",
+    )
+    sample_hist = RawMarketHistoryPayload(
+        AlbionId=939,
+        AlbionIdString="T4_RUNE",
+        LocationId=2004,
+        QualityLevel=1,
+    )
+
+    # First order batch fails -> enters 2s backoff; subsequent orders MUST NOT storm DB
+    await worker.handle_order(sample_order)
+    with pytest.raises(RuntimeError, match="postgres restarting"):
+        await worker.handle_order(sample_order.model_copy(update={"Id": 2}))
+    assert order_attempts == 1
+
+    for idx in range(3, 8):
+        await worker.handle_order(sample_order.model_copy(update={"Id": idx}))
+    assert order_attempts == 1
+    assert await worker.flush_pending_orders(respect_backoff=True) == 0
+    assert order_attempts == 1
+    assert len(worker._order_buffer) == 5  # bounded to max_buffer_size during backoff
+
+    # History batch also preserves failed items and backs off
+    await worker.handle_history(sample_hist)
+    with pytest.raises(RuntimeError, match="postgres restarting"):
+        await worker.handle_history(sample_hist)
+    assert history_attempts == 1
+    assert len(worker._history_buffer) == 2
+    await worker.handle_history(sample_hist)
+    assert history_attempts == 1  # no storm during backoff
+    assert await worker.flush_pending_histories(respect_backoff=True) == 0
+
+    # Once backoff expires and Postgres recovers, buffered orders & histories flush cleanly
+    db_down = False
+    clock[0] += 2.5
+    assert await worker.flush_pending_orders(respect_backoff=True) == 5
+    assert await worker.flush_pending_histories(respect_backoff=True) == 3
+    assert worker._order_retry_failures == 0
+    assert worker._history_retry_failures == 0

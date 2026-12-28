@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from app.core.catalog_parser import parse_item_search_query
+from app.core.catalog_parser import parse_item_metadata, parse_item_search_query
 from app.core.config import settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.math_engine.capes import (
@@ -56,7 +56,7 @@ from app.core.math_engine.types import (
 from app.core.normalization import normalize_location_id
 from app.db.models.catalog import Item
 from app.db.models.math import CraftRunItem, PriceOverride
-from app.infra.aodp_rest_client import AODP_LOCATION_ID_TO_NAME, AodpPriceFetcherProtocol
+from app.infra.aodp_rest_client import AODP_LOCATION_ID_TO_NAME, AodpPartialFetchError, AodpPriceFetcherProtocol
 from app.repositories.catalog_repo import CatalogRepository
 from app.repositories.market_repo import BmOrderbookRow, MarketRepository
 from app.repositories.math_repo import AodpSnapshotWrite, MathRepository
@@ -573,10 +573,20 @@ class MathService:
             )
 
         locations = SELL_CITY_IDS if payload.include_sell_cities else ROYAL_CITY_IDS
+        partial_warning: str | None = None
+        succeeded_items: list[str] = list(to_fetch)
         try:
             # Release any read-only DB transaction/connection before external HTTP I/O.
             await self._math_repo.release_read_transaction()
-            entries = await self._aodp_client.fetch_prices(to_fetch, location_ids=locations, qualities=(1,))
+            try:
+                entries = await self._aodp_client.fetch_prices(to_fetch, location_ids=locations, qualities=(1,))
+            except AodpPartialFetchError as exc:
+                entries = exc.entries
+                succeeded_items = list(exc.succeeded_item_ids)
+                partial_warning = (
+                    f"Partial AODP refresh: saved {len(succeeded_items)}/{len(to_fetch)} items "
+                    f"(chunk {exc.failed_chunk_index + 1}/{exc.total_chunks} failed: {exc.message})"
+                )
             writes = [
                 AodpSnapshotWrite(
                     item_id=e.item_id,
@@ -590,16 +600,19 @@ class MathService:
                 for e in entries
             ]
             upserted = await self._math_repo.upsert_aodp_snapshots(writes, fetched_at=ts)
-            self._cooldown_tracker.mark(to_fetch, ts)
+            if succeeded_items:
+                self._cooldown_tracker.mark(succeeded_items, ts)
         finally:
             self._cooldown_tracker.release_inflight(to_fetch)
 
         return RefreshAodpResponse(
             requested_count=len(unique_items),
-            fetched_item_count=len(to_fetch),
+            fetched_item_count=len(succeeded_items),
             skipped_cooldown_count=skipped,
             snapshots_upserted=upserted,
             cooldown_seconds=cooldown_sec,
+            partial_failure=partial_warning is not None,
+            warning=partial_warning,
         )
 
     # --- Primary #1: Black Market Capes ---
@@ -805,8 +818,15 @@ class MathService:
         if focus_cost_efficiency < 0 or focus_cost_efficiency > 50_000:
             raise ValidationError("focus_cost_efficiency must be in [0, 50000].")
 
+        clean_tiers: list[int] | None = None
+        if tiers is not None:
+            raw_tiers = list(tiers)
+            if not raw_tiers or any(t < 1 or t > 8 for t in raw_tiers):
+                raise ValidationError("Food tiers must be integers in 1..8.")
+            clean_tiers = sorted(set(raw_tiers))
+
         ts = now or datetime.now(UTC)
-        recipes = await self._math_repo.list_recipes(category="food", tiers=tiers)
+        recipes = await self._math_repo.list_recipes(category="food", tiers=clean_tiers)
         total_recipes = len(recipes)
 
         # Smart search filter using parse_item_search_query (supports 'омлет 7.2', 'рагу 8.1', 'T7_MEAL_...', RU/EN)
@@ -864,16 +884,44 @@ class MathService:
             now=ts,
             max_age_hours=settings.MATH_COMPONENT_STALE_HOURS,
         )
-        chopped_sells = [
-            q.sell_price_min
+        chopped_sell_quotes = [
+            q
             for q in sell_quotes_by_item.get(CHOPPED_FISH_ITEM_ID, [])
             if q.sell_price_min is not None and q.sell_price_min > 0
         ]
-        min_chopped_sell = min(chopped_sells) if chopped_sells else None
+        # Filter extreme low snipe/troll sell outliers for Chopped Fish before taking minimum.
+        if len(chopped_sell_quotes) >= 3:
+            sorted_cs = sorted(q.sell_price_min for q in chopped_sell_quotes if q.sell_price_min is not None)
+            mid_cs = len(sorted_cs) // 2
+            med_cs = sorted_cs[mid_cs] if len(sorted_cs) % 2 == 1 else (sorted_cs[mid_cs - 1] + sorted_cs[mid_cs]) // 2
+            filtered_cs = [
+                q
+                for q in chopped_sell_quotes
+                if q.sell_price_min is not None and Decimal(q.sell_price_min) >= Decimal("0.25") * Decimal(med_cs)
+            ]
+            if filtered_cs:
+                chopped_sell_quotes = filtered_cs
+        chopped_buy_q = quotes.get(CHOPPED_FISH_ITEM_ID)
+        if chopped_buy_q is not None and not chopped_buy_q.is_missing and chopped_buy_q.unit_price:
+            min_plausible_sell = Decimal("0.5") * Decimal(chopped_buy_q.unit_price)
+            plausible_cs = [
+                q
+                for q in chopped_sell_quotes
+                if q.sell_price_min is not None and Decimal(q.sell_price_min) >= min_plausible_sell
+            ]
+            chopped_sell_quotes = plausible_cs
+        best_chopped_sell = (
+            min(chopped_sell_quotes, key=lambda q: (q.sell_price_min or 0, q.location_id))
+            if chopped_sell_quotes
+            else None
+        )
 
         fillet_analysis = evaluate_fillet_sources(
             quotes,
-            chopped_fish_sell_price=min_chopped_sell,
+            chopped_fish_sell_price=best_chopped_sell.sell_price_min if best_chopped_sell is not None else None,
+            chopped_fish_sell_location_name=(
+                best_chopped_sell.location_name if best_chopped_sell is not None else None
+            ),
             manual_fillet_price=manual_fillet_price,
             fillet_delta=fillet_delta,
         )
@@ -887,7 +935,7 @@ class MathService:
             fillet_analysis.best_market_option.item_id if fillet_analysis.best_market_option is not None else None
         )
         fillet_q = quotes.get(best_fillet_id) if best_fillet_id is not None else None
-        if manual_fillet_price is not None:
+        if manual_fillet_price is not None and manual_fillet_price > 0:
             crafted_sauce_source: PriceSourceKind = "override"
         elif fillet_q is not None and not fillet_q.is_missing:
             crafted_sauce_source = fillet_q.source
@@ -1097,7 +1145,7 @@ class MathService:
     async def calculate_enchant(
         self,
         *,
-        tier: int,
+        tier: int | None = None,
         artifact_count: int | None = None,
         item_id: str | None = None,
         base_price: int | None = None,
@@ -1107,10 +1155,26 @@ class MathService:
         now: datetime | None = None,
     ) -> EnchantResponse:
         """Calculate enchanting costs for ``96 / 192 / 288 / 384`` slots across ``.0 -> .3``."""
-        if tier < 4 or tier > 8:
+        clean_item_base = item_id.strip().split("@", 1)[0].upper() if item_id and item_id.strip() else None
+        resolved_tier = tier
+        if clean_item_base is not None:
+            item_tier, _, _ = parse_item_metadata(clean_item_base)
+            if item_tier is not None:
+                if item_tier < 4 or item_tier > 8:
+                    raise ValidationError(
+                        f"Item '{clean_item_base}' tier T{item_tier} is not enchantable (must be T4..T8)."
+                    )
+                if resolved_tier is None:
+                    resolved_tier = item_tier
+                elif resolved_tier != item_tier:
+                    raise ValidationError(
+                        f"Tier {resolved_tier} does not match item_id '{clean_item_base}' (T{item_tier})."
+                    )
+        if resolved_tier is None:
+            resolved_tier = 6
+        if resolved_tier < 4 or resolved_tier > 8:
             raise ValidationError("Enchanting supports tiers 4..8.")
 
-        clean_item_base = item_id.strip().split("@", 1)[0] if item_id and item_id.strip() else None
         resolved_slot = artifact_count
         if resolved_slot is None and clean_item_base is not None:
             resolved_slot = detect_enchant_slot(clean_item_base)
@@ -1120,13 +1184,16 @@ class MathService:
             raise ValidationError(f"artifact_count must be one of {ENCHANT_SLOT_COUNTS}.")
 
         ts = now or datetime.now(UTC)
-        rune_id = enchant_material_item_id(tier, 1)
-        soul_id = enchant_material_item_id(tier, 2)
-        relic_id = enchant_material_item_id(tier, 3)
+        rune_id = enchant_material_item_id(resolved_tier, 1)
+        soul_id = enchant_material_item_id(resolved_tier, 2)
+        relic_id = enchant_material_item_id(resolved_tier, 3)
 
         mat_ids = [rune_id, soul_id, relic_id]
+        resolve_ids = list(mat_ids)
+        if use_my_buy_orders and clean_item_base is not None and (base_price is None or base_price <= 0):
+            resolve_ids.append(clean_item_base)
         mat_quotes = await self.resolve_component_prices(
-            mat_ids,
+            resolve_ids,
             tax=tax,
             now=ts,
             use_my_buy_orders=use_my_buy_orders,
@@ -1150,6 +1217,17 @@ class MathService:
             for idx, vid in enumerate(variant_ids):
                 if idx == 0 and base_price is not None and base_price > 0:
                     continue
+                if idx == 0 and use_my_buy_orders:
+                    base_buy_q = mat_quotes.get(clean_item_base)
+                    if (
+                        base_buy_q is not None
+                        and not base_buy_q.is_missing
+                        and base_buy_q.source == "my_buy_order"
+                        and base_buy_q.effective_buy_price is not None
+                        and base_buy_q.effective_buy_price > 0
+                    ):
+                        item_prices_by_enchant[0] = base_buy_q.effective_buy_price
+                        continue
                 prices = [
                     q.sell_price_min for q in sell_quotes.get(vid, []) if q.sell_price_min and q.sell_price_min > 0
                 ]
@@ -1173,7 +1251,7 @@ class MathService:
 
         catalog = await self._catalog_repo.get_items_by_unique_names(catalog_ids)
         ev = evaluate_enchanting(
-            tier=tier,
+            tier=resolved_tier,
             artifact_count=resolved_slot,
             item_prices_by_enchant=item_prices_by_enchant,
             material_prices=mat_quotes,
@@ -1188,7 +1266,7 @@ class MathService:
             item_id=clean_item_base,
             display_name_ru=base_cat.name_ru if base_cat is not None else None,
             display_name_en=base_cat.name_en if base_cat is not None else None,
-            tier=tier,
+            tier=resolved_tier,
             artifact_count=resolved_slot,
             rune_quote=_to_quote_dto(mat_quotes[rune_id], catalog),
             soul_quote=_to_quote_dto(mat_quotes[soul_id], catalog),

@@ -8,6 +8,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
 
 from app.core.math_engine.economics import (
+    _ensure_utc,
     calculate_roi_pct,
     effective_recipe_cost,
     net_sell_revenue,
@@ -157,6 +158,7 @@ def evaluate_fillet_sources(
     prices: Mapping[str, ComponentPriceQuote],
     *,
     chopped_fish_sell_price: int | None = None,
+    chopped_fish_sell_location_name: str | None = None,
     manual_fillet_price: int | None = None,
     fillet_delta: int = 0,
 ) -> FilletAnalysis:
@@ -198,7 +200,7 @@ def evaluate_fillet_sources(
                 fillets_per_unit=1,
                 raw_unit_price=chopped_fish_sell_price,
                 cost_per_fillet=Decimal(chopped_fish_sell_price).quantize(_TWO_DECIMALS, rounding=ROUND_HALF_UP),
-                location_name="Direct Sell",
+                location_name=chopped_fish_sell_location_name or "Direct Sell",
             )
         )
 
@@ -337,10 +339,14 @@ def _filter_high_sell_outliers(
     *,
     multiplier: Decimal = SELL_OUTLIER_MEDIAN_MULTIPLIER,
 ) -> list[CityQuote]:
-    """Drop extreme high troll sell listings (> 2.5x median) when >= 3 cities have quotes."""
-    if len(valid_sells) < 3:
+    """Drop extreme high troll sell listings (> 2.5x median for >=3 cities, or > 2.5x min for 2 cities)."""
+    if len(valid_sells) < 2:
         return list(valid_sells)
     sorted_prices = sorted(q.sell_price_min for q in valid_sells if q.sell_price_min is not None)
+    if len(sorted_prices) == 2:
+        cap = Decimal(sorted_prices[0]) * multiplier
+        filtered = [q for q in valid_sells if q.sell_price_min is not None and Decimal(q.sell_price_min) <= cap]
+        return filtered or list(valid_sells)
     n = len(sorted_prices)
     mid = n // 2
     if n % 2 == 1:
@@ -367,7 +373,7 @@ def evaluate_cooking_recipe(
 
     RRR applies strictly to ingredients marked ``returnable=True`` (base crops/meats AND
     ``T1_FISHSAUCE_LEVEL1..3``) and NEVER applies to non-returnable items such as
-    ``QUESTITEM_TOKEN_AVALON``.
+    ``QUESTITEM_TOKEN_AVALON``. In Albion Online, T1-T2 crafting has 0 station usage fee.
     """
     ing_cost, missing = effective_recipe_cost(
         recipe.ingredients,
@@ -375,7 +381,11 @@ def evaluate_cooking_recipe(
         rrr_pct,
         unit_cost_overrides=sauce_cost_overrides,
     )
-    st_fee = station_usage_fee(recipe.item_value, recipe.amount_crafted, tax.station_fee_per_100_nutrition)
+    st_fee = (
+        0
+        if recipe.tier <= 2
+        else station_usage_fee(recipe.item_value, recipe.amount_crafted, tax.station_fee_per_100_nutrition)
+    )
     focus = (
         focus_cost_override
         if focus_cost_override is not None
@@ -396,7 +406,7 @@ def evaluate_cooking_recipe(
             filtered_sells,
             key=lambda q: (
                 q.sell_price_min or 0,
-                q.observed_at.timestamp() if q.observed_at is not None else 0.0,
+                _ensure_utc(q.observed_at).timestamp() if q.observed_at is not None else 0.0,
                 q.location_id,
             ),
         )

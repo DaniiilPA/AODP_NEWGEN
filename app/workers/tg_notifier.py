@@ -79,7 +79,7 @@ class TgNotifierService:
         self._allowed_chat_ids = list(allowed_chat_ids)
         self._debounce_seconds = debounce_seconds
         self._order_locks: dict[uuid.UUID, _LockEntry] = {}
-        self._pending_events: dict[uuid.UUID, tuple[datetime, bytes]] = {}
+        self._pending_events: dict[uuid.UUID, tuple[int, int, datetime, bytes]] = {}
         self._debounce_tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._inflight_tasks: set[asyncio.Task[None]] = set()
         self._unreachable_until: dict[int, float] = {}
@@ -130,7 +130,15 @@ class TgNotifierService:
             return
 
         oid = event.tracked_order_id
-        self._pending_events[oid] = (event.detected_at, raw)
+        prev = self._pending_events.get(oid)
+        if prev is None:
+            should_replace = True
+        elif event.my_price == prev[0]:
+            should_replace = (event.outbid_count, event.detected_at) >= (prev[1], prev[2])
+        else:
+            should_replace = event.detected_at >= prev[2]
+        if should_replace:
+            self._pending_events[oid] = (event.my_price, event.outbid_count, event.detected_at, raw)
         if oid not in self._debounce_tasks or self._debounce_tasks[oid].done():
             self._debounce_tasks[oid] = asyncio.create_task(self._flush_debounced_order(oid))
 
@@ -144,7 +152,7 @@ class TgNotifierService:
                 self._debounce_tasks.pop(oid, None)
             entry = self._pending_events.pop(oid, None)
             if entry is not None:
-                _, raw = entry
+                _, _, _, raw = entry
                 if current is not None:
                     self._inflight_tasks.add(current)
                 await self.handle_outbid_event_bytes(raw)
@@ -174,7 +182,7 @@ class TgNotifierService:
 
         pending = list(self._pending_events.values())
         self._pending_events.clear()
-        for _, raw in pending:
+        for _, _, _, raw in pending:
             with suppress(Exception):
                 await self.handle_outbid_event_bytes(raw)
 
@@ -326,7 +334,7 @@ class TgNotifierService:
         if event.reason != "dismissed":
             # Cancel any queued debounced outbid event that is not newer than this resolution.
             pending = self._pending_events.get(event.tracked_order_id)
-            if pending is None or pending[0] <= event.resolved_at:
+            if pending is None or pending[2] <= event.resolved_at:
                 self._pending_events.pop(event.tracked_order_id, None)
                 pending_task = self._debounce_tasks.pop(event.tracked_order_id, None)
                 if pending_task is not None:
@@ -340,7 +348,7 @@ class TgNotifierService:
                     if order_row is not None and order_row.status == "outbid" and not order_row.alert_dismissed:
                         return 0
                     pending = self._pending_events.get(event.tracked_order_id)
-                    if pending is None or pending[0] <= event.resolved_at:
+                    if pending is None or pending[2] <= event.resolved_at:
                         self._pending_events.pop(event.tracked_order_id, None)
                         pending_task = self._debounce_tasks.pop(event.tracked_order_id, None)
                         if pending_task is not None:

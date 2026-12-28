@@ -373,7 +373,7 @@ async def test_enchant_q1_isolation_0_to_2_and_bm_fast_sell_orders(
         )
         assert r_std.status_code == 200
         steps_std = {(s["from_enchant"], s["to_enchant"]): s for s in r_std.json()["steps"]}
-        assert set(steps_std) == {(0, 1), (1, 2), (2, 3), (0, 2), (0, 3)}
+        assert set(steps_std) == {(0, 1), (1, 2), (2, 3), (0, 2), (1, 3), (0, 3)}
         assert steps_std[(0, 1)]["target_market_price"] == 140_000  # Q5 90k ignored!
         assert steps_std[(0, 2)]["materials_cost"] == 192 * (100 + 250)
         assert steps_std[(0, 2)]["target_market_price"] == 210_000

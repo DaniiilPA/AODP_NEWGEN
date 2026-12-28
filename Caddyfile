@@ -17,24 +17,44 @@
         X-Content-Type-Options "nosniff"
     }
 
-    @allowed {
-        path /
-        path /health
+    @ingest {
         path /*/marketorders.ingest
         path /*/markethistories.ingest
         path /*/goldprices.ingest
         path /*/myorders.ingest
+    }
+
+    @auth {
+        path /api/v1/auth/*
+    }
+
+    @web {
+        path /
+        path /health
         path /login
         path /dashboard
         path /dashboard/*
         path /static/*
-        path /api/v1/auth/*
         path /api/v1/math/*
     }
 
-    handle @allowed {
+    handle @ingest {
         request_body {
             max_size 5MiB
+        }
+        reverse_proxy api:8000
+    }
+
+    handle @auth {
+        request_body {
+            max_size 16KiB
+        }
+        reverse_proxy api:8000
+    }
+
+    handle @web {
+        request_body {
+            max_size 256KiB
         }
         reverse_proxy api:8000
     }

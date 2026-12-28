@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.core.tg_formatting import EXTRA_CITIES, QUALITY_NAMES, ROYAL_CITIES, format_silver
-from app.workers.tg.callbacks import AlertActionCB, BookCB, IgnoredCB, OrderItemCB, OrdersNavCB, WatchCB
+from app.workers.tg.callbacks import AlertActionCB, BookCB, EnchCB, IgnoredCB, OrderItemCB, OrdersNavCB, WatchCB
 
 
 def build_outbid_keyboard(
@@ -274,21 +274,27 @@ def build_watch_quality_keyboard() -> InlineKeyboardMarkup:
 
 
 def build_ignored_keyboard(
-    items: Sequence[tuple[int, str]],
+    items: Sequence[tuple[int, str]] | Sequence[tuple[int, str, str]],
     *,
     page: int = 0,
     total_pages: int = 1,
 ) -> InlineKeyboardMarkup:
     """Build paginated remove buttons for the ``/ignored`` blacklist manager."""
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=f"❌ {label[:38]}",
-                callback_data=IgnoredCB(action="rm", idx=idx, page=page).pack(),
-            )
-        ]
-        for idx, label in items
-    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    for entry in items:
+        if len(entry) == 3:
+            idx, label, item_key = entry
+        else:
+            idx, label = entry
+            item_key = ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"❌ {label[:38]}",
+                    callback_data=IgnoredCB(action="rm", idx=idx, page=page, key=item_key).pack(),
+                )
+            ]
+        )
     if total_pages > 1:
         nav_row: list[InlineKeyboardButton] = []
         if page > 0:
@@ -316,6 +322,21 @@ def build_book_items_keyboard(items: Sequence[tuple[int, str]]) -> InlineKeyboar
                 InlineKeyboardButton(
                     text=label[:40],
                     callback_data=BookCB(idx=idx).pack(),
+                )
+            ]
+            for idx, label in items
+        ]
+    )
+
+
+def build_ench_items_keyboard(items: Sequence[tuple[int, str]]) -> InlineKeyboardMarkup:
+    """Build item selection buttons when ``/ench`` matches multiple enchantable items."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=label[:40],
+                    callback_data=EnchCB(idx=idx).pack(),
                 )
             ]
             for idx, label in items

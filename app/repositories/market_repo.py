@@ -252,6 +252,14 @@ class MarketRepository:
         if not keep_order_ids or not observed_qualities:
             return PruneResult(deleted=0, trusted=False)
         qualities = sorted(set(observed_qualities))
+        # On SELL ('offer'), Albion's UI quality filter is always minimum-or-higher (e.g. Q1+, Q2+);
+        # when >=2 distinct qualities appear in one scan, an exact single-quality filter is NOT active,
+        # so any vanished competitor with quality >= min(qualities) can safely be pruned immediately.
+        if auction_type == "offer" and len(qualities) >= 2:
+            min_q = qualities[0]
+            prune_qualities = [q for q in (1, 2, 3, 4, 5) if q >= min_q]
+        else:
+            prune_qualities = qualities
         if observed_prices:
             best_price = max(observed_prices) if auction_type == "request" else min(observed_prices)
             worst_price = min(observed_prices) if auction_type == "request" else max(observed_prices)
@@ -270,7 +278,7 @@ class MarketRepository:
                             MarketOrder.item_id == item_id,
                             MarketOrder.location_id == location_id,
                             MarketOrder.auction_type == auction_type,
-                            MarketOrder.quality.in_(qualities),
+                            MarketOrder.quality.in_(prune_qualities),
                             MarketOrder.source == "my_client",
                             MarketOrder.updated_at >= recent_cutoff,
                             better_cmp,
@@ -287,7 +295,7 @@ class MarketRepository:
             MarketOrder.item_id == item_id,
             MarketOrder.location_id == location_id,
             MarketOrder.auction_type == auction_type,
-            MarketOrder.quality.in_(qualities),
+            MarketOrder.quality.in_(prune_qualities),
             MarketOrder.order_id.notin_(keep_order_ids),
             MarketOrder.updated_at < stale_before,
         ]
@@ -739,7 +747,12 @@ class MarketRepository:
         now: datetime,
         days: int = 7,
     ) -> dict[tuple[str, str], int]:
-        """Compute average daily sold volume from ``market_histories`` (``timescale=1``) in batch."""
+        """Compute average daily sold volume from ``market_histories`` (``timescale=1``, fallback ``timescale=2``).
+
+        Divides by the actual observed day span ``max(1, min(days, span_days))`` so Day-1 VPS
+        deployments do not under-report daily volume by up to 7x, and never mixes timescales
+        for the same ``(item_id, location_id)`` pair.
+        """
         unique_items = sorted({item.strip() for item in item_ids if item.strip()})
         unique_locs = sorted({loc.strip() for loc in location_ids if loc.strip()})
         if not unique_items or not unique_locs or days <= 0:
@@ -747,25 +760,43 @@ class MarketRepository:
 
         cutoff = now - timedelta(days=days)
         volumes: dict[tuple[str, str], int] = {}
-        for start in range(0, len(unique_items), DEFAULT_UPSERT_CHUNK_SIZE):
-            chunk = unique_items[start : start + DEFAULT_UPSERT_CHUNK_SIZE]
-            stmt = (
-                select(
-                    MarketHistory.item_id,
-                    MarketHistory.location_id,
-                    func.coalesce(func.sum(MarketHistory.item_count), 0).label("total_count"),
+
+        async def _query_timescale(target_items: list[str], timescale: int) -> None:
+            for start in range(0, len(target_items), DEFAULT_UPSERT_CHUNK_SIZE):
+                chunk = target_items[start : start + DEFAULT_UPSERT_CHUNK_SIZE]
+                stmt = (
+                    select(
+                        MarketHistory.item_id,
+                        MarketHistory.location_id,
+                        func.coalesce(func.sum(MarketHistory.item_count), 0).label("total_count"),
+                        func.min(MarketHistory.bucket_timestamp).label("min_bucket"),
+                    )
+                    .where(
+                        MarketHistory.item_id.in_(chunk),
+                        MarketHistory.location_id.in_(unique_locs),
+                        MarketHistory.quality.in_((1, 2, 3, 4, 5)),
+                        MarketHistory.timescale == timescale,
+                        MarketHistory.bucket_timestamp >= cutoff,
+                    )
+                    .group_by(MarketHistory.item_id, MarketHistory.location_id)
                 )
-                .where(
-                    MarketHistory.item_id.in_(chunk),
-                    MarketHistory.location_id.in_(unique_locs),
-                    MarketHistory.quality.in_((1, 2, 3, 4, 5)),
-                    MarketHistory.timescale == 1,
-                    MarketHistory.bucket_timestamp >= cutoff,
-                )
-                .group_by(MarketHistory.item_id, MarketHistory.location_id)
-            )
-            for row in (await self._session.execute(stmt)).all():
-                total = int(row.total_count)
-                if total > 0:
-                    volumes[(str(row.item_id), str(row.location_id))] = max(1, total // days)
+                for row in (await self._session.execute(stmt)).all():
+                    key = (str(row.item_id), str(row.location_id))
+                    if key in volumes:
+                        continue
+                    total = int(row.total_count)
+                    if total > 0:
+                        min_bucket = row.min_bucket
+                        if min_bucket is not None:
+                            span_days = max(
+                                1, min(days, int(max(0.0, (now - min_bucket).total_seconds()) // 86400) + 1)
+                            )
+                        else:
+                            span_days = days
+                        volumes[key] = max(1, total // span_days)
+
+        await _query_timescale(unique_items, timescale=1)
+        missing_items = [item for item in unique_items if any((item, loc) not in volumes for loc in unique_locs)]
+        if missing_items:
+            await _query_timescale(missing_items, timescale=2)
         return volumes

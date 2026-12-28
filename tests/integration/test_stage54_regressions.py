@@ -493,7 +493,7 @@ async def test_reconcile_alerts_closes_stale_and_sends_missing(
         source="aodp_nats",
         detected_at=newer_ts,
     )
-    notifier._pending_events[outbid_order.id] = (newer_ts, newer_evt.model_dump_json().encode("utf-8"))
+    notifier._pending_events[outbid_order.id] = (1000, 1, newer_ts, newer_evt.model_dump_json().encode("utf-8"))
     stale_resolved = TrackedResolvedEvent(
         tracked_order_id=outbid_order.id,
         reason="repriced",

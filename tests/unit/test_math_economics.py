@@ -296,3 +296,36 @@ def test_classify_bm_freshness_thresholds() -> None:
     assert classify_bm_freshness(now - timedelta(minutes=46), now, now) == ("stale", 46)
     assert classify_bm_freshness(None, now - timedelta(minutes=3), now) == ("unverified", 3)
     assert classify_bm_freshness(None, None, now) == ("unverified", None)
+
+    # Naive vs aware datetimes must never raise TypeError
+    naive_ts = datetime(2026, 12, 28, 11, 50)
+    assert classify_bm_freshness(naive_ts, naive_ts, now) == ("fresh", 10)
+
+
+def test_outlier_buy_filter_survives_no_sell_spike_and_two_city_inverted_spike() -> None:
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    naive_now = datetime(2026, 12, 28, 12, 0)
+    tax = MarketTaxConfig(is_premium=True, include_buy_order_fee=False)
+
+    # Scenario A: 5 cities without sell orders; 4 normal 10_000 + 1 spike 50_000 -> normal cities survive
+    no_sell_spike = [
+        CityQuote("0007", "Thetford", 10_000, None, now, "market_orders"),
+        CityQuote("1002", "Lymhurst", 10_000, None, naive_now, "market_orders"),
+        CityQuote("2004", "Bridgewatch", 10_000, None, now, "market_orders"),
+        CityQuote("3008", "Martlock", 10_000, None, now, "market_orders"),
+        CityQuote("4002", "Fort Sterling", 50_000, None, now, "market_orders"),
+    ]
+    res_a = resolve_objective_buy_price("T6_CREST", no_sell_spike, tax)
+    assert res_a.is_missing is False
+    assert res_a.unit_price == 10_000
+    assert res_a.outlier_cities_dropped == 0
+
+    # Scenario B: 2 cities where city A is healthy (buy 1000, sell 1200) and city B is inverted spike (buy 100k, sell 100)
+    two_city_inverted = [
+        CityQuote("0007", "Thetford", 1_000, 1_200, now, "market_orders"),
+        CityQuote("1002", "Lymhurst", 100_000, 100, now, "market_orders"),
+    ]
+    res_b = resolve_objective_buy_price("T6_HEART", two_city_inverted, tax)
+    assert res_b.is_missing is False
+    assert res_b.unit_price == 1_000
+    assert res_b.location_id == "0007"

@@ -20,9 +20,11 @@ import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.core.exceptions import AppException
 from app.core.security import hash_password
 from app.repositories.auth_repo import AuthRepository
 
@@ -127,6 +129,12 @@ async def _run_command(args: argparse.Namespace, database_url: str) -> int:
                 return 0
 
             return 2
+    except (ValueError, AppException) as exc:
+        logger.error("ERROR: %s", exc)
+        return 1
+    except IntegrityError:
+        logger.error("ERROR: User '%s' already exists.", getattr(args, "username", ""))
+        return 1
     finally:
         await engine.dispose()
 

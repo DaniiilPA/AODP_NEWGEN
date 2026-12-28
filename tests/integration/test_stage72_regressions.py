@@ -272,7 +272,7 @@ async def test_price_cascade_aodp_isolation_cooldown_and_ttl_cleanup(db_session:
         body = r_capes.json()
         row0 = next(r for r in body["rows"] if r["item_id"] == "T5_CAPEITEM_FW_THETFORD")
         assert row0["bm_freshness"] == "fresh"
-        assert row0["bm_daily_volume"] == 10  # 70 // 7
+        assert row0["bm_daily_volume"] == 35  # 70 // 2 observed days (yesterday..today)
         assert row0["q1_q2"]["profitable_qty"] == 3
         assert row0["q3_q4"]["profitable_qty"] == 2
         sources = {c["item_id"]: c["source"] for c in row0["components"]}

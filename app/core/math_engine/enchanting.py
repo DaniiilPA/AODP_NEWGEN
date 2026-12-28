@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -11,6 +12,30 @@ from app.core.math_engine.types import ComponentPriceQuote, MarketTaxConfig
 
 ENCHANT_SLOT_COUNTS: tuple[int, ...] = (96, 192, 288, 384)
 _MATERIAL_SUFFIX: Mapping[int, str] = {1: "RUNE", 2: "SOUL", 3: "RELIC"}
+_ENCHANTABLE_PREFIX_RE = re.compile(r"^T[4-8]_(2H|MAIN|OFF|HEAD|ARMOR|SHOES|BAG|CAPEITEM|CAPE)(?:_|$)")
+_NON_ENCHANTABLE_TOKENS: tuple[str, ...] = (
+    "_ARTEFACT_",
+    "_TOOL_",
+    "_GATHERER_",
+    "_FURNITUREITEM_",
+    "_MOUNT_",
+    "_JOURNAL_",
+    "_VANITY_",
+    "_SKIN_",
+    "_TROPHY_",
+    "_TOKEN_",
+)
+_SLOT_BY_PREFIX: Mapping[str, int] = {
+    "2H": 384,
+    "MAIN": 288,
+    "ARMOR": 192,
+    "BAG": 192,
+    "HEAD": 96,
+    "SHOES": 96,
+    "OFF": 96,
+    "CAPEITEM": 96,
+    "CAPE": 96,
+}
 
 
 def enchant_material_item_id(tier: int, target_enchant: int) -> str:
@@ -25,23 +50,18 @@ def enchant_material_item_id(tier: int, target_enchant: int) -> str:
 
 def detect_enchant_slot(unique_name: str) -> int | None:
     """Infer artifact count (``96``, ``192``, ``288``, ``384``) from an Albion ``unique_name``."""
-    base = unique_name.split("@", 1)[0].upper()
-    if base.endswith("_BP") or "_ARTEFACT_" in base or "_TOOL_" in base or "_GATHERER_" in base:
+    base = unique_name.strip().split("@", 1)[0].upper()
+    if base.endswith("_BP") or any(token in base for token in _NON_ENCHANTABLE_TOKENS):
         return None
-    if "_2H_" in base:
-        return 384
-    if "_MAIN_" in base:
-        return 288
-    if "_ARMOR_" in base or "_BAG" in base:
-        return 192
-    if any(token in base for token in ("_HEAD_", "_SHOES_", "_OFF_", "_CAPEITEM_", "_CAPE")):
-        return 96
-    return None
+    match = _ENCHANTABLE_PREFIX_RE.match(base)
+    if match is None:
+        return None
+    return _SLOT_BY_PREFIX.get(match.group(1))
 
 
 @dataclass(frozen=True, slots=True)
 class EnchantStepEvaluation:
-    """Cost and market comparison for one enchant transition (``0->1``, ``1->2``, ``2->3``, ``0->2``, ``0->3``)."""
+    """Cost and market comparison for one enchant transition (``0->1``, ``1->2``, ``2->3``, ``0->2``, ``1->3``, ``0->3``)."""
 
     from_enchant: int
     to_enchant: int
@@ -114,6 +134,7 @@ def evaluate_enchanting(
         (1, 2, ((soul_id, soul_price),)),
         (2, 3, ((relic_id, relic_price),)),
         (0, 2, ((rune_id, rune_price), (soul_id, soul_price))),
+        (1, 3, ((soul_id, soul_price), (relic_id, relic_price))),
         (0, 3, ((rune_id, rune_price), (soul_id, soul_price), (relic_id, relic_price))),
     )
 
@@ -130,13 +151,17 @@ def evaluate_enchanting(
         if target_price is not None and target_price <= 0:
             target_price = None
 
+        buy_target_price = item_prices_by_enchant.get(dst_e)
+        if buy_target_price is not None and buy_target_price <= 0:
+            buy_target_price = None
+
         total_cost = (
             (start_price + materials_cost) if (start_price is not None and materials_cost is not None) else None
         )
         net_rev = net_sell_revenue(target_price, sell_tax_pct) if target_price is not None else None
         profit = (net_rev - total_cost) if (net_rev is not None and total_cost is not None) else None
         roi = calculate_roi_pct(profit, total_cost) if (profit is not None and total_cost is not None) else None
-        savings = (target_price - total_cost) if (target_price is not None and total_cost is not None) else None
+        savings = (buy_target_price - total_cost) if (buy_target_price is not None and total_cost is not None) else None
 
         steps.append(
             EnchantStepEvaluation(

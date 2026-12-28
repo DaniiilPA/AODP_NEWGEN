@@ -52,6 +52,26 @@ class AodpPriceEntry:
     buy_price_max_at: datetime | None
 
 
+class AodpPartialFetchError(UpstreamServiceError):
+    """Raised when chunk ``k > 0`` fails after earlier AODP chunks already succeeded."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 502,
+        entries: list[AodpPriceEntry],
+        succeeded_item_ids: list[str],
+        failed_chunk_index: int,
+        total_chunks: int,
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.entries = entries
+        self.succeeded_item_ids = succeeded_item_ids
+        self.failed_chunk_index = failed_chunk_index
+        self.total_chunks = total_chunks
+
+
 class AodpPriceFetcherProtocol(Protocol):
     """Protocol for fetching fallback market quotes from AODP REST API."""
 
@@ -74,9 +94,9 @@ def _parse_aodp_datetime(raw: object) -> datetime | None:
         cleaned = cleaned[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(cleaned)
-    except ValueError:
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
 def _parse_positive_int(raw: object) -> int | None:
@@ -85,15 +105,15 @@ def _parse_positive_int(raw: object) -> int | None:
     return raw if 0 < raw <= _INT64_MAX else None
 
 
-def chunk_aodp_price_urls(
+def _chunk_aodp_price_requests(
     base_url: str,
     item_ids: Sequence[str],
     *,
     location_ids: Sequence[str],
     qualities: Sequence[int] = (1,),
     max_url_length: int = MAX_AODP_URL_LENGTH,
-) -> list[str]:
-    """Split ``item_ids`` into AODP REST URLs guaranteed to be ``<= max_url_length`` chars."""
+) -> list[tuple[list[str], str]]:
+    """Split ``item_ids`` into ``(raw_chunk_item_ids, url)`` pairs guaranteed ``<= max_url_length`` chars."""
     clean_base = base_url.rstrip("/")
     city_names = [AODP_LOCATION_ID_TO_NAME[loc_id] for loc_id in location_ids if loc_id in AODP_LOCATION_ID_TO_NAME]
     if not city_names or not item_ids:
@@ -105,25 +125,49 @@ def chunk_aodp_price_urls(
     suffix = f".json?locations={locs_param}&qualities={quals_param}"
 
     unique_items = list(dict.fromkeys(item.strip() for item in item_ids if item.strip() and len(item.strip()) <= 128))
-    urls: list[str] = []
-    current_chunk: list[str] = []
+    chunks: list[tuple[list[str], str]] = []
+    current_raw: list[str] = []
+    current_encoded: list[str] = []
     current_items_len = 0
 
     for item_id in unique_items:
         encoded = quote(item_id, safe="@_")
-        added_len = len(encoded) + (1 if current_chunk else 0)
+        added_len = len(encoded) + (1 if current_encoded else 0)
         projected = len(prefix) + current_items_len + added_len + len(suffix)
-        if current_chunk and projected > max_url_length:
-            urls.append(f"{prefix}{','.join(current_chunk)}{suffix}")
-            current_chunk = [encoded]
+        if current_encoded and projected > max_url_length:
+            chunks.append((current_raw, f"{prefix}{','.join(current_encoded)}{suffix}"))
+            current_raw = [item_id]
+            current_encoded = [encoded]
             current_items_len = len(encoded)
         else:
-            current_chunk.append(encoded)
+            current_raw.append(item_id)
+            current_encoded.append(encoded)
             current_items_len += added_len
 
-    if current_chunk:
-        urls.append(f"{prefix}{','.join(current_chunk)}{suffix}")
-    return urls
+    if current_encoded:
+        chunks.append((current_raw, f"{prefix}{','.join(current_encoded)}{suffix}"))
+    return chunks
+
+
+def chunk_aodp_price_urls(
+    base_url: str,
+    item_ids: Sequence[str],
+    *,
+    location_ids: Sequence[str],
+    qualities: Sequence[int] = (1,),
+    max_url_length: int = MAX_AODP_URL_LENGTH,
+) -> list[str]:
+    """Split ``item_ids`` into AODP REST URLs guaranteed to be ``<= max_url_length`` chars."""
+    return [
+        url
+        for _, url in _chunk_aodp_price_requests(
+            base_url,
+            item_ids,
+            location_ids=location_ids,
+            qualities=qualities,
+            max_url_length=max_url_length,
+        )
+    ]
 
 
 class AodpRestClient:
@@ -209,26 +253,52 @@ class AodpRestClient:
         location_ids: Sequence[str],
         qualities: Sequence[int] = (1,),
     ) -> list[AodpPriceEntry]:
-        """Fetch latest AODP REST price snapshots across ``location_ids`` with URL chunking."""
-        urls = chunk_aodp_price_urls(
+        """Fetch latest AODP REST price snapshots across ``location_ids`` with URL chunking.
+
+        If chunk ``k > 0`` fails after earlier chunks already succeeded, raises
+        ``AodpPartialFetchError`` carrying the already-collected entries and item IDs
+        so callers can persist partial progress instead of discarding earlier chunks.
+        """
+        chunks = _chunk_aodp_price_requests(
             self._base_url,
             item_ids,
             location_ids=location_ids,
             qualities=qualities,
             max_url_length=self._max_url_length,
         )
-        if not urls:
+        if not chunks:
             return []
 
         deadline = time.monotonic() + self._max_total_seconds
         results: list[AodpPriceEntry] = []
+        succeeded_items: list[str] = []
         async with httpx.AsyncClient(
             timeout=self._timeout,
             follow_redirects=True,
             transport=self._transport,
         ) as client:
-            for url in urls:
-                payload = await self._fetch_chunk_json(client, url, deadline=deadline)
+            for chunk_idx, (chunk_item_ids, url) in enumerate(chunks):
+                try:
+                    payload = await self._fetch_chunk_json(client, url, deadline=deadline)
+                except UpstreamServiceError as exc:
+                    if succeeded_items:
+                        logger.warning(
+                            "AODP REST chunk %d/%d failed after %d items succeeded (%s).",
+                            chunk_idx + 1,
+                            len(chunks),
+                            len(succeeded_items),
+                            exc.message,
+                        )
+                        raise AodpPartialFetchError(
+                            exc.message,
+                            status_code=exc.status_code,
+                            entries=results,
+                            succeeded_item_ids=succeeded_items,
+                            failed_chunk_index=chunk_idx,
+                            total_chunks=len(chunks),
+                        ) from exc
+                    raise
+                succeeded_items.extend(chunk_item_ids)
                 if not isinstance(payload, list):
                     logger.warning("Unexpected non-list payload from AODP REST API.")
                     continue

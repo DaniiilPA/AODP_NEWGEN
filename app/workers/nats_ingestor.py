@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import time
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +40,9 @@ class NatsIngestorWorker:
         batch_size: int = 100,
         history_batch_size: int = 25,
         max_buffer_size: int = 5000,
+        max_history_buffer_size: int = 500,
+        retry_backoff_base_seconds: float = 2.0,
+        retry_backoff_max_seconds: float = 15.0,
         publish_history_events: bool = False,
         flush_interval_seconds: float = 2.0,
         cleanup_interval_seconds: float = 1800.0,
@@ -59,6 +63,9 @@ class NatsIngestorWorker:
         self._batch_size = batch_size
         self._history_batch_size = history_batch_size
         self._max_buffer_size = max_buffer_size
+        self._max_history_buffer_size = max_history_buffer_size
+        self._retry_backoff_base = retry_backoff_base_seconds
+        self._retry_backoff_max = retry_backoff_max_seconds
         self._publish_history_events = publish_history_events
         self._flush_interval = flush_interval_seconds
         self._cleanup_interval = cleanup_interval_seconds
@@ -76,22 +83,42 @@ class NatsIngestorWorker:
         self._history_buffer: list[RawMarketHistoryPayload] = []
         self._buffer_lock = asyncio.Lock()
         self._history_lock = asyncio.Lock()
+        self._order_retry_after: float = 0.0
+        self._order_retry_failures: int = 0
+        self._history_retry_after: float = 0.0
+        self._history_retry_failures: int = 0
+
+    def _compute_backoff_delay(self, failures: int) -> float:
+        exponent = min(max(failures - 1, 0), 10)
+        return float(min(self._retry_backoff_max, self._retry_backoff_base * (2**exponent)))
 
     async def handle_order(self, payload: RawMarketOrderPayload) -> None:
-        """Buffer an incoming order and flush immediately once ``batch_size`` is reached."""
+        """Buffer an incoming order and flush immediately once ``batch_size`` is reached (unless in backoff)."""
         to_flush: list[RawMarketOrderPayload] = []
+        now_mono = time.monotonic()
         async with self._buffer_lock:
             self._order_buffer.append(payload)
-            if len(self._order_buffer) >= self._batch_size:
+            if len(self._order_buffer) > self._max_buffer_size:
+                dropped = len(self._order_buffer) - self._max_buffer_size
+                self._order_buffer = self._order_buffer[-self._max_buffer_size :]
+                logger.warning(
+                    "Order buffer cap (%d) reached during backoff; dropping %d oldest orders.",
+                    self._max_buffer_size,
+                    dropped,
+                )
+            if len(self._order_buffer) >= self._batch_size and now_mono >= self._order_retry_after:
                 to_flush = self._order_buffer
                 self._order_buffer = []
         if to_flush:
             await self._persist_order_batch(to_flush)
 
-    async def flush_pending_orders(self) -> int:
+    async def flush_pending_orders(self, *, respect_backoff: bool = False) -> int:
         """Flush all currently buffered orders to PostgreSQL and local NATS."""
+        now_mono = time.monotonic()
         async with self._buffer_lock:
             if not self._order_buffer:
+                return 0
+            if respect_backoff and now_mono < self._order_retry_after:
                 return 0
             batch = self._order_buffer
             self._order_buffer = []
@@ -105,6 +132,9 @@ class NatsIngestorWorker:
                 await session.commit()
         except Exception:
             async with self._buffer_lock:
+                self._order_retry_failures += 1
+                delay = self._compute_backoff_delay(self._order_retry_failures)
+                self._order_retry_after = time.monotonic() + delay
                 combined = batch + self._order_buffer
                 if len(combined) > self._max_buffer_size:
                     dropped = len(combined) - self._max_buffer_size
@@ -113,7 +143,17 @@ class NatsIngestorWorker:
                     )
                     combined = combined[-self._max_buffer_size :]
                 self._order_buffer = combined
+            logger.warning(
+                "Order batch persist failed (attempt=%d); backing off %.1fs (buffered=%d).",
+                self._order_retry_failures,
+                delay,
+                len(combined),
+            )
             raise
+
+        async with self._buffer_lock:
+            self._order_retry_failures = 0
+            self._order_retry_after = 0.0
 
         await service.publish_orders(persisted)
         logger.debug(
@@ -125,35 +165,75 @@ class NatsIngestorWorker:
         return stats.accepted
 
     async def handle_history(self, payload: RawMarketHistoryPayload) -> None:
-        """Buffer an incoming history payload and flush in bounded batches."""
+        """Buffer an incoming history payload and flush in bounded batches (unless in backoff)."""
         to_flush: list[RawMarketHistoryPayload] = []
+        now_mono = time.monotonic()
         async with self._history_lock:
             self._history_buffer.append(payload)
-            if len(self._history_buffer) >= self._history_batch_size:
+            if len(self._history_buffer) > self._max_history_buffer_size:
+                dropped = len(self._history_buffer) - self._max_history_buffer_size
+                self._history_buffer = self._history_buffer[-self._max_history_buffer_size :]
+                logger.warning(
+                    "History buffer cap (%d) reached during backoff; dropping %d oldest histories.",
+                    self._max_history_buffer_size,
+                    dropped,
+                )
+            if len(self._history_buffer) >= self._history_batch_size and now_mono >= self._history_retry_after:
                 to_flush = self._history_buffer
                 self._history_buffer = []
         if to_flush:
             await self._persist_history_batch(to_flush)
 
-    async def flush_pending_histories(self) -> int:
+    async def flush_pending_histories(self, *, respect_backoff: bool = False) -> int:
         """Flush all currently buffered market histories to PostgreSQL."""
+        now_mono = time.monotonic()
         async with self._history_lock:
             if not self._history_buffer:
+                return 0
+            if respect_backoff and now_mono < self._history_retry_after:
                 return 0
             batch = self._history_buffer
             self._history_buffer = []
         return await self._persist_history_batch(batch)
 
     async def _persist_history_batch(self, batch: list[RawMarketHistoryPayload]) -> int:
-        async with self._session_factory() as session:
-            service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
-            stats, persisted = await service.ingest_histories(
-                batch,
-                source="aodp_nats",
-                intraday_ttl_days=self._history_ttl_days_intraday,
-                daily_ttl_days=self._history_ttl_days_daily,
+        try:
+            async with self._session_factory() as session:
+                service = IngestService(MarketRepository(session), CatalogRepository(session), self._event_bus)
+                stats, persisted = await service.ingest_histories(
+                    batch,
+                    source="aodp_nats",
+                    intraday_ttl_days=self._history_ttl_days_intraday,
+                    daily_ttl_days=self._history_ttl_days_daily,
+                )
+                await session.commit()
+        except Exception:
+            async with self._history_lock:
+                self._history_retry_failures += 1
+                delay = self._compute_backoff_delay(self._history_retry_failures)
+                self._history_retry_after = time.monotonic() + delay
+                combined = batch + self._history_buffer
+                if len(combined) > self._max_history_buffer_size:
+                    dropped = len(combined) - self._max_history_buffer_size
+                    logger.warning(
+                        "History buffer cap (%d) reached; dropping %d oldest histories.",
+                        self._max_history_buffer_size,
+                        dropped,
+                    )
+                    combined = combined[-self._max_history_buffer_size :]
+                self._history_buffer = combined
+            logger.warning(
+                "History batch persist failed (attempt=%d); backing off %.1fs (buffered=%d).",
+                self._history_retry_failures,
+                delay,
+                len(combined),
             )
-            await session.commit()
+            raise
+
+        async with self._history_lock:
+            self._history_retry_failures = 0
+            self._history_retry_after = 0.0
+
         if self._publish_history_events:
             await service.publish_histories(persisted)
         return stats.accepted
@@ -239,11 +319,11 @@ class NatsIngestorWorker:
             if stop_event.is_set():
                 break
             try:
-                await self.flush_pending_orders()
+                await self.flush_pending_orders(respect_backoff=True)
             except Exception:
                 logger.exception("Error during periodic order batch flush.")
             try:
-                await self.flush_pending_histories()
+                await self.flush_pending_histories(respect_backoff=True)
             except Exception:
                 logger.exception("Error during periodic history batch flush.")
             if self._event_bus.is_connected and self._aodp_client.is_connected:
