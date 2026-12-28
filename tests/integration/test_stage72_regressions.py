@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncGenerator, Sequence
 from datetime import UTC, datetime, timedelta
 
@@ -10,9 +11,11 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies import get_current_user, verify_csrf
 from app.core.catalog_parser import CatalogItemRecord
 from app.core.math_engine.types import CraftRecipeSpec, IngredientNeed
 from app.core.normalization import NormalizedMarketHistory, NormalizedMarketOrder
+from app.db.models.auth import User
 from app.db.models.market import MarketOrder
 from app.db.session import get_db_session
 from app.infra.aodp_rest_client import AodpPriceEntry
@@ -64,7 +67,17 @@ def _build_client(
     async def _override_db() -> AsyncGenerator[AsyncSession, None]:
         yield db_session
 
+    fake_user = User(
+        id=uuid.uuid4(),
+        username="test_math_user",
+        display_name="Test Math User",
+        password_hash="scrypt$n=16384,r=8,p=1$00$00",
+        role="admin",
+        is_active=True,
+    )
     app.dependency_overrides[get_db_session] = _override_db
+    app.dependency_overrides[get_current_user] = lambda: fake_user
+    app.dependency_overrides[verify_csrf] = lambda: None
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 

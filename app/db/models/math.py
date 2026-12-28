@@ -61,6 +61,7 @@ class PriceOverride(Base):
     location_id: Mapped[str] = mapped_column(String(64), primary_key=True, server_default="")
     unit_price: Mapped[int] = mapped_column(BigInteger, nullable=False)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -97,6 +98,7 @@ class CraftRunItem(Base):
     expected_unit_sell: Mapped[int] = mapped_column(BigInteger, nullable=False)
     expected_total_profit: Mapped[int] = mapped_column(BigInteger, nullable=False)
     is_crafted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

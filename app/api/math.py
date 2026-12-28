@@ -8,8 +8,9 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_math_service
+from app.api.dependencies import get_current_user, get_math_service, verify_csrf
 from app.core.math_engine.types import MarketTaxConfig
+from app.db.models.auth import User
 from app.db.session import get_db_session
 from app.schemas.math import (
     CapesBmResponse,
@@ -27,7 +28,11 @@ from app.schemas.math import (
 )
 from app.services.math_service import MathService
 
-router = APIRouter(prefix="/api/v1/math", tags=["math"])
+router = APIRouter(
+    prefix="/api/v1/math",
+    tags=["math"],
+    dependencies=[Depends(get_current_user)],
+)
 
 
 def _build_tax_config(
@@ -138,7 +143,7 @@ async def get_enchant(
     )
 
 
-@router.post("/refresh-aodp", response_model=RefreshAodpResponse)
+@router.post("/refresh-aodp", response_model=RefreshAodpResponse, dependencies=[Depends(verify_csrf)])
 async def refresh_aodp(
     payload: RefreshAodpRequest,
     session: AsyncSession = Depends(get_db_session),
@@ -160,19 +165,29 @@ async def get_craft_run(
     return await service.get_craft_run(tax=tax, use_my_buy_orders=use_my_buy_orders)
 
 
-@router.post("/run/items", response_model=CraftRunItemResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/run/items",
+    response_model=CraftRunItemResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(verify_csrf)],
+)
 async def add_craft_run_item(
     payload: CraftRunItemCreate,
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     service: MathService = Depends(get_math_service),
 ) -> CraftRunItemResponse:
     """Add an item to the shared live craft run."""
-    created = await service.add_craft_run_item(payload)
+    created = await service.add_craft_run_item(payload, created_by=current_user.username)
     await session.commit()
     return created
 
 
-@router.patch("/run/items/{run_item_id}", response_model=CraftRunItemResponse)
+@router.patch(
+    "/run/items/{run_item_id}",
+    response_model=CraftRunItemResponse,
+    dependencies=[Depends(verify_csrf)],
+)
 async def update_craft_run_item(
     run_item_id: uuid.UUID,
     payload: CraftRunItemUpdate,
@@ -185,7 +200,11 @@ async def update_craft_run_item(
     return updated
 
 
-@router.delete("/run/items/{run_item_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/run/items/{run_item_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(verify_csrf)],
+)
 async def delete_craft_run_item(
     run_item_id: uuid.UUID,
     session: AsyncSession = Depends(get_db_session),
@@ -197,7 +216,7 @@ async def delete_craft_run_item(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.delete("/run", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/run", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(verify_csrf)])
 async def clear_craft_run(
     session: AsyncSession = Depends(get_db_session),
     service: MathService = Depends(get_math_service),
@@ -216,19 +235,20 @@ async def list_overrides(
     return await service.list_overrides()
 
 
-@router.put("/overrides", response_model=PriceOverrideResponse)
+@router.put("/overrides", response_model=PriceOverrideResponse, dependencies=[Depends(verify_csrf)])
 async def upsert_override(
     payload: PriceOverrideUpsert,
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     service: MathService = Depends(get_math_service),
 ) -> PriceOverrideResponse:
     """Create or update a manual team price override."""
-    saved = await service.upsert_override(payload)
+    saved = await service.upsert_override(payload, updated_by=current_user.username)
     await session.commit()
     return saved
 
 
-@router.delete("/overrides", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/overrides", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(verify_csrf)])
 async def delete_override(
     item_id: str = Query(..., min_length=1, max_length=128),
     location_id: str = Query(default="", max_length=64),

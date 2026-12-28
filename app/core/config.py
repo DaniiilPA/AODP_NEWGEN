@@ -14,6 +14,7 @@ AppEnv = Literal["dev", "prod"]
 
 _PLACEHOLDER_INGEST_SECRET = "change-me-to-a-long-random-secret-at-least-32-chars"  # noqa: S105
 _DEFAULT_DB_PASSWORD = "postgrespassword"  # noqa: S105
+_DEFAULT_JWT_SECRET = "dev-insecure-jwt-secret-change-in-prod-at-least-32-chars"  # noqa: S105
 
 DEFAULT_AODP_NATS_PORTS: dict[AlbionServer, int] = {
     "west": 4222,
@@ -117,11 +118,18 @@ class Settings(BaseSettings):
     GOLD_TTL_DAYS: int = Field(default=90, ge=1)
     DONE_ORDER_TTL_DAYS: int = Field(default=30, ge=1)
     AODP_SNAPSHOT_TTL_DAYS: int = Field(default=7, ge=1)
+    REFRESH_TOKEN_RETENTION_DAYS: int = Field(default=7, ge=1)
 
     MATH_COMPONENT_STALE_HOURS: int = Field(default=24, ge=1)
     MATH_BM_FRESH_MINUTES: int = Field(default=15, ge=1)
     MATH_BM_WARN_MINUTES: int = Field(default=45, ge=1)
     AODP_FALLBACK_COOLDOWN_SECONDS: int = Field(default=300, ge=0)
+
+    JWT_SECRET_KEY: str = _DEFAULT_JWT_SECRET
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15, ge=1, le=1440)
+    REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=14, ge=1, le=90)
+    AUTH_LOGIN_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=100)
+    AUTH_LOGIN_WINDOW_SECONDS: int = Field(default=900, ge=10, le=86400)
 
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_ALLOWED_CHAT_ID: int | None = None
@@ -150,12 +158,17 @@ class Settings(BaseSettings):
                 raise ValueError("INGEST_SECRET must be at least 16 characters when INGEST_SECRETS is not set.")
             resolved_secrets = {"default": self.INGEST_SECRET}
 
+        if len(self.JWT_SECRET_KEY.strip()) < 32:
+            raise ValueError("JWT_SECRET_KEY must be at least 32 characters.")
+
         if self.ENV == "prod":
             for label, secret in resolved_secrets.items():
                 if secret == _PLACEHOLDER_INGEST_SECRET:
                     raise ValueError(f"Placeholder INGEST_SECRET is forbidden in ENV=prod (label='{label}').")
             if f":{_DEFAULT_DB_PASSWORD}@" in self.DATABASE_URL:
                 raise ValueError("Default DATABASE_URL password is forbidden in ENV=prod.")
+            if self.JWT_SECRET_KEY == _DEFAULT_JWT_SECRET or self.JWT_SECRET_KEY.startswith("change-me"):
+                raise ValueError("Default or placeholder JWT_SECRET_KEY is forbidden in ENV=prod.")
 
         self._cached_ingest_secrets = resolved_secrets
         self._cached_ingest_key = (self.INGEST_SECRETS, self.INGEST_SECRET)

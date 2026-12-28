@@ -32,6 +32,7 @@ def test_prod_settings_reject_placeholders_and_allow_ingest_secrets_only() -> No
         DATABASE_URL="postgresql+asyncpg://postgres:StrongPass123!@postgres:5432/albion_db",
         INGEST_SECRET="",
         INGEST_SECRETS="pc1:super-strong-random-token-123456,pc2:another-strong-random-token-7890",
+        JWT_SECRET_KEY="p" * 48,
     )
     assert set(cfg.resolved_ingest_secrets().keys()) == {"pc1", "pc2"}
 
@@ -42,6 +43,7 @@ def test_prod_settings_reject_placeholders_and_allow_ingest_secrets_only() -> No
             ENV="prod",
             DATABASE_URL="postgresql+asyncpg://postgres:StrongPass123!@postgres:5432/albion_db",
             INGEST_SECRET="change-me-to-a-long-random-secret-at-least-32-chars",
+            JWT_SECRET_KEY="p" * 48,
         )
 
     # Default postgrespassword forbidden in prod.
@@ -51,6 +53,7 @@ def test_prod_settings_reject_placeholders_and_allow_ingest_secrets_only() -> No
             ENV="prod",
             DATABASE_URL="postgresql+asyncpg://postgres:postgrespassword@postgres:5432/albion_db",
             INGEST_SECRET="super-strong-random-token-123456",
+            JWT_SECRET_KEY="p" * 48,
         )
 
 

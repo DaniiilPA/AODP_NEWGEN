@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`), **Этап 7.1** (`06ae5b2`, чистое ядро `app/core/math_engine/` + `crafting_recipes`) и **Этап 7.2** (Alembic HEAD `78c5fed162fd`, `186` тестов / `79%` cov, `PriceResolver`, `AodpRestClient`, «Живая ходка» + дрейф BM и JSON API `/api/v1/math/*`) завершены. Впереди — **Этап 7.3 → 7.4** + финальный аудит 4 субагентами.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`), **Этап 7.1** (`06ae5b2`), **Этап 7.2** (`d1b8a8c`, + фикс NATS timeout `309d9d5`) и **Этап 7.3** (Alembic HEAD `c0a578656072`, `195` тестов / `80%` cov, Auth: `users` + `scrypt`, Access+Refresh JWT в `HttpOnly` cookies, CSRF, rate-limit, CLI `manage_users.py`, закрытие `/api/v1/math/*`) завершены. Впереди — **Этап 7.4** (Web UI + `Caddyfile` + Telegram `/food` и `/ench`) + финальный аудит 4 субагентами.
 
 ---
 
@@ -341,19 +341,19 @@
   - `app/api/math.py`, `app/api/dependencies.py`, `app/main.py`: `/api/v1/math/{capes-bm,cooking,enchant,refresh-aodp,run,run/items,overrides,items/search}`.
 - [x] **Тесты и приёмка 7.2:** `tests/unit/test_aodp_rest_client.py` (включая `httpx.MockTransport` на 429/HTML/oversized), `tests/integration/test_stage72_regressions.py` (3-уровневый каскад + защита от Q5 buy-ордера, мок `AodpRestClient`, отсутствие записей в `market_orders`, cooldown, TTL-чистка, полный цикл ходки и дрейф BM); `ruff check` (с `S`), `ruff format --check` (110 файлов), `mypy app` (68 файлов, 0 ошибок), `pytest --cov=app` (**`186 passed`, 79% покрытие**), `Stage 7.2 Code Reviewer` (**`VERDICT: APPROVE`**).
 
-#### Этап 7.3 — Полноценная Auth-подсистема (`Access + Refresh JWT` в `HttpOnly` cookies)
-- [ ] **Зависимость, конфиг и крипто (`requirements.txt`, `app/core/config.py`, `.env.example`, `app/core/security.py`):**
-  - Добавить `PyJWT` в `requirements.txt`.
-  - Настройки: `JWT_SECRET_KEY` (в `ENV=prod` запрещён пустой/дефолтный ключ, мин. 32 символа), `ACCESS_TOKEN_EXPIRE_MINUTES=15`, `REFRESH_TOKEN_EXPIRE_DAYS=14`, `AUTH_LOGIN_MAX_ATTEMPTS=5`, `AUTH_LOGIN_WINDOW_SECONDS=900`.
-  - `app/core/security.py`: `hash_password`/`verify_password` (`hashlib.scrypt` + `hmac.compare_digest`), JWT HS256 access token, генерация и SHA-256 хеш refresh token, CSRF-токен.
-- [ ] **БД, миграция №3, AuthService, API и CLI:**
-  - `app/db/models/auth.py` (`User`, `RefreshToken` с `family_id`, `token_hash`, `revoked_at`, `expires_at`) + `created_by`/`updated_by` в `craft_run_items` и `price_overrides` + обратимая миграция Alembic (проверка на `albion_db_test`).
-  - `app/repositories/auth_repo.py` (CRUD юзеров, ротация refresh-токена, **family revocation при reuse отозванного токена**, TTL-чистка истёкших/отозванных токенов в `nats_ingestor.py`).
-  - `app/schemas/auth.py`, `app/services/auth_service.py` (login + sliding-window rate-limit, refresh rotation, logout, logout-all).
-  - `app/api/auth.py`: `POST /api/v1/auth/{login,refresh,logout}`, `GET /api/v1/auth/me` (`HttpOnly; SameSite=Lax` для `access_token`, `HttpOnly; SameSite=Strict; Path=/api/v1/auth/refresh` для `refresh_token`, `Secure` в `ENV=prod`, double-submit `csrf_token` cookie).
-  - Закрытие всех `/api/v1/math/*` через `get_current_user` + `verify_csrf` на мутации.
-  - `scripts/manage_users.py`: CLI создания/деактивации юзеров и смены пароля.
-- [ ] **Тесты и приёмка 7.3:** `tests/unit/test_security.py`, `tests/integration/test_stage73_auth_regressions.py` (login, refresh rotation, reuse family revocation, CSRF 403, rate-limit 429, fail-closed prod JWT secret, 401 на `/api/v1/math/*`), полный Quality Gate, read-only `Stage 7.3 Security Code Reviewer` (`VERDICT: APPROVE`), обновление `PROGRESS.md`, коммит и пуш в `origin/dev`.
+#### Этап 7.3 — Полноценная Auth-подсистема (`Access + Refresh JWT` в `HttpOnly` cookies) — Готово ✅
+- [x] **Зависимость, конфиг и крипто (`requirements.txt`, `app/core/config.py`, `.env.example`, `app/core/security.py`):**
+  - Добавлен `PyJWT==2.15.1` в `requirements.txt`.
+  - Настройки: `JWT_SECRET_KEY` (в `ENV=prod` запрещён дефолтный/плейсхолдерный ключ, мин. 32 символа), `ACCESS_TOKEN_EXPIRE_MINUTES=15`, `REFRESH_TOKEN_EXPIRE_DAYS=14`, `REFRESH_TOKEN_RETENTION_DAYS=7`, `AUTH_LOGIN_MAX_ATTEMPTS=5`, `AUTH_LOGIN_WINDOW_SECONDS=900`.
+  - `app/core/security.py`: `hash_password`/`verify_password` (`hashlib.scrypt` + `hmac.compare_digest` + статический `_DUMMY_SCRYPT_HASH`), HS256 JWT access token (`jwt` разрешён строго только здесь), генерация 384-битного и SHA-256 хеш refresh token, double-submit CSRF-токен.
+- [x] **БД, миграция №3, AuthService, API и CLI:**
+  - `app/db/models/auth.py` (`User`, `RefreshToken` с `family_id`, `token_hash`, `revoked_at`, `expires_at`) + `created_by`/`updated_by` в `craft_run_items` и `price_overrides` + обратимая миграция Alembic `c0a578656072_stage73_auth_users_and_refresh_tokens.py` (`upgrade → downgrade -1 → upgrade` проверено на `albion_db_test`).
+  - `app/repositories/auth_repo.py` (CRUD юзеров с валидацией длины имени `2..64`, `FOR UPDATE` ротация refresh-токена, **family revocation при reuse отозванного токена**, TTL-чистка истёкших/отозванных токенов строго после `expires_at < now`, подключённая в `nats_ingestor.py`).
+  - `app/schemas/auth.py`, `app/services/auth_service.py` (атомарный pre-`await` sliding-window `LoginRateLimiter` с раздельными IP/user картами и защитой активных блокировок от вытеснения; off-loop `scrypt` через `asyncio.to_thread` + `Semaphore(2)`).
+  - `app/api/auth.py`: `POST /api/v1/auth/{login,refresh,logout,logout-all}`, `GET /api/v1/auth/me` (`HttpOnly; SameSite=Lax` для access, `HttpOnly; SameSite=Strict; Path=/api/v1/auth` для refresh, `Secure` в `ENV=prod`, double-submit `albion_csrf_token`, `Cache-Control: no-store`, доверенная проверка прокси + правый `X-Forwarded-For`, очистка cookies и commit family revocation при 401 refresh).
+  - Закрытие всех `/api/v1/math/*` через `get_current_user` + `verify_csrf` на мутации, запись `created_by`/`updated_by` из `current_user.username`.
+  - `scripts/manage_users.py`: CLI `create` / `set-password` / `deactivate` / `activate` / `list`.
+- [x] **Тесты и приёмка 7.3:** `tests/unit/test_security.py`, `tests/integration/test_stage73_auth_regressions.py` (login, cookie-флаги `dev`/`prod`, 401 очистка, refresh rotation, reuse family revocation, CSRF 403, rate-limit 429, защита `X-Forwarded-For`, `logout-all`, TTL retention, fail-closed prod JWT secret, 401 на `/api/v1/math/*`); `ruff check` (с `S`), `ruff format --check` (118 файлов), `mypy app` (74 файла, 0 ошибок), `pytest --cov=app` (**`195 passed`, 80% покрытие**), `Stage 7.3 Security Code Reviewer` (**`VERDICT: APPROVE`**).
 
 #### Этап 7.4 — Лёгкий Web UI (`/dashboard` + `/login`), `Caddyfile` и Telegram `/food` + `/ench`
 - [ ] **Web UI (`requirements.txt`, `app/api/dashboard.py`, `app/web/templates/`, `app/web/static/`):**

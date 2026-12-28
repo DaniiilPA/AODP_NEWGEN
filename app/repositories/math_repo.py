@@ -178,22 +178,26 @@ class MathRepository:
         location_id: str = "",
         unit_price: int,
         note: str | None = None,
+        updated_by: str | None = None,
     ) -> PriceOverride:
         """Insert or update a manual team price override."""
         clean_item = item_id.strip()
         clean_loc = location_id.strip()
         clean_note = note.strip() if note is not None and note.strip() else None
+        clean_author = updated_by.strip()[:64] if updated_by and updated_by.strip() else None
         stmt = pg_insert(PriceOverride).values(
             item_id=clean_item,
             location_id=clean_loc,
             unit_price=unit_price,
             note=clean_note,
+            updated_by=clean_author,
         )
         stmt = stmt.on_conflict_do_update(
             index_elements=[PriceOverride.item_id, PriceOverride.location_id],
             set_={
                 "unit_price": stmt.excluded.unit_price,
                 "note": stmt.excluded.note,
+                "updated_by": stmt.excluded.updated_by,
                 "updated_at": func.now(),
             },
         )
@@ -245,8 +249,10 @@ class MathRepository:
         expected_unit_cost: int,
         expected_unit_sell: int,
         expected_total_profit: int,
+        created_by: str | None = None,
     ) -> CraftRunItem:
         """Add an item to the shared live craft run."""
+        clean_author = created_by.strip()[:64] if created_by and created_by.strip() else None
         row = CraftRunItem(
             item_id=item_id.strip(),
             display_name=display_name.strip()[:200],
@@ -261,6 +267,7 @@ class MathRepository:
             expected_unit_sell=expected_unit_sell,
             expected_total_profit=expected_total_profit,
             is_crafted=False,
+            created_by=clean_author,
         )
         self._session.add(row)
         await self._session.flush()

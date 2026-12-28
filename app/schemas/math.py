@@ -316,6 +316,7 @@ class CraftRunItemResponse(BaseModel):
     expected_unit_sell: int
     expected_total_profit: int
     is_crafted: bool
+    created_by: str | None = None
     created_at: datetime
     updated_at: datetime
     drift: RunDriftDTO | None = None
@@ -368,6 +369,7 @@ class PriceOverrideResponse(BaseModel):
     location_id: str
     unit_price: int
     note: str | None = None
+    updated_by: str | None = None
     updated_at: datetime
 
 

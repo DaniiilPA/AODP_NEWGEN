@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.api.auth import router as auth_router
 from app.api.health import router as health_router
 from app.api.ingest import router as ingest_router
 from app.api.market import router as market_router
@@ -17,6 +18,7 @@ from app.core.exceptions import AppException
 from app.db.session import dispose_engine
 from app.infra.aodp_rest_client import AodpPriceFetcherProtocol, AodpRestClient
 from app.infra.nats_bus import EventBus, NatsEventBus, NullEventBus
+from app.services.auth_service import LoginRateLimiter
 from app.services.math_service import AodpCooldownTracker
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,7 @@ def create_app(
         app.state.env = runtime_env
         app.state.aodp_rest_client = aodp_client or AodpRestClient(base_url=settings.resolved_aodp_rest_url())
         app.state.aodp_cooldown_tracker = AodpCooldownTracker()
+        app.state.login_rate_limiter = LoginRateLimiter()
         try:
             yield
         finally:
@@ -69,6 +72,7 @@ def create_app(
         redoc_url=None if is_prod else "/redoc",
         openapi_url=None if is_prod else "/openapi.json",
     )
+    app.state.env = runtime_env
 
     @app.exception_handler(AppException)
     async def handle_app_exception(_request: Request, exc: AppException) -> JSONResponse:
@@ -78,6 +82,7 @@ def create_app(
         )
 
     app.include_router(health_router)
+    app.include_router(auth_router)
     app.include_router(ingest_router)
     app.include_router(market_router)
     app.include_router(math_router)

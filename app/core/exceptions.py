@@ -49,3 +49,24 @@ class UpstreamServiceError(AppException):
 
     status_code = 502
     code = "UPSTREAM_ERROR"
+
+
+class UnauthorizedError(AppException):
+    """Raised when authentication credentials or tokens are missing, invalid, or expired."""
+
+    status_code = 401
+    code = "UNAUTHORIZED"
+
+
+class ForbiddenError(AppException):
+    """Raised when an authenticated request fails authorization or CSRF validation."""
+
+    status_code = 403
+    code = "FORBIDDEN"
+
+
+class RateLimitError(AppException):
+    """Raised when a client exceeds a sliding-window rate limit."""
+
+    status_code = 429
+    code = "RATE_LIMITED"

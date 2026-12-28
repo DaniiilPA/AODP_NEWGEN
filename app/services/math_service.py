@@ -1097,6 +1097,7 @@ class MathService:
                     expected_unit_sell=int(row.expected_unit_sell),
                     expected_total_profit=int(row.expected_total_profit),
                     is_crafted=bool(row.is_crafted),
+                    created_by=row.created_by,
                     created_at=row.created_at,
                     updated_at=row.updated_at,
                     drift=RunDriftDTO(
@@ -1139,7 +1140,12 @@ class MathService:
             drifted_count=drifted_count,
         )
 
-    async def add_craft_run_item(self, payload: CraftRunItemCreate) -> CraftRunItemResponse:
+    async def add_craft_run_item(
+        self,
+        payload: CraftRunItemCreate,
+        *,
+        created_by: str | None = None,
+    ) -> CraftRunItemResponse:
         """Persist a new planned item in the shared team craft run."""
         row = await self._math_repo.create_run_item(
             item_id=payload.item_id,
@@ -1154,6 +1160,7 @@ class MathService:
             expected_unit_cost=payload.expected_unit_cost,
             expected_unit_sell=payload.expected_unit_sell,
             expected_total_profit=payload.expected_total_profit,
+            created_by=created_by,
         )
         return self._serialize_run_row(row)
 
@@ -1201,6 +1208,7 @@ class MathService:
             expected_unit_sell=int(row.expected_unit_sell),
             expected_total_profit=int(row.expected_total_profit),
             is_crafted=bool(row.is_crafted),
+            created_by=row.created_by,
             created_at=row.created_at,
             updated_at=row.updated_at,
             drift=None,
@@ -1213,7 +1221,12 @@ class MathService:
         rows = await self._math_repo.list_overrides()
         return [PriceOverrideResponse.model_validate(row) for row in rows]
 
-    async def upsert_override(self, payload: PriceOverrideUpsert) -> PriceOverrideResponse:
+    async def upsert_override(
+        self,
+        payload: PriceOverrideUpsert,
+        *,
+        updated_by: str | None = None,
+    ) -> PriceOverrideResponse:
         """Insert or update a manual team price override."""
         loc = (normalize_location_id(payload.location_id) or "") if payload.location_id.strip() else ""
         row = await self._math_repo.upsert_override(
@@ -1221,6 +1234,7 @@ class MathService:
             location_id=loc,
             unit_price=payload.unit_price,
             note=payload.note,
+            updated_by=updated_by,
         )
         return PriceOverrideResponse.model_validate(row)
 
