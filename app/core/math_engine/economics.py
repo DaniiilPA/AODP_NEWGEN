@@ -85,22 +85,37 @@ def _is_outlier_buy_quote(
     quote: CityQuote,
     outlier_ratio: Decimal,
     *,
-    ref_sell_min: int | None,
+    ref_sell: int | None,
+    ref_buy: int | None,
     max_buy: int | None,
+    has_inverted_book: bool,
 ) -> bool:
     if quote.buy_price_max is None or quote.buy_price_max <= 0:
         return True
     local_sell = quote.sell_price_min if (quote.sell_price_min is not None and quote.sell_price_min > 0) else None
-    if local_sell is not None and ref_sell_min is not None and ref_sell_min > 0:
-        sell_ref: int | None = min(local_sell, ref_sell_min)
+    if local_sell is not None and ref_sell is not None and ref_sell > 0:
+        sell_ref: int | None = min(local_sell, ref_sell)
     elif local_sell is not None:
         sell_ref = local_sell
     else:
-        sell_ref = ref_sell_min
-    if sell_ref is not None and sell_ref > 0:
-        return Decimal(quote.buy_price_max) < outlier_ratio * Decimal(sell_ref)
-    if max_buy is not None and max_buy > 0:
-        return Decimal(quote.buy_price_max) < outlier_ratio * Decimal(max_buy)
+        sell_ref = ref_sell
+    if sell_ref is not None and sell_ref > 0 and Decimal(quote.buy_price_max) < outlier_ratio * Decimal(sell_ref):
+        return True
+    if sell_ref is None:
+        if max_buy is not None and max_buy > 0 and Decimal(quote.buy_price_max) < outlier_ratio * Decimal(max_buy):
+            return True
+        return False
+    # When sell quotes exist, only cross-check against buy orders if sell_ref is below a robust buy
+    # reference (median buy for >=3 cities, or max_buy for <3 cities ONLY when an actual inverted book exists),
+    # so a single inflated buy spike in one city can never disqualify normal cities.
+    buy_anchor = ref_buy if ref_buy is not None else (max_buy if has_inverted_book else None)
+    if (
+        buy_anchor is not None
+        and buy_anchor > 0
+        and sell_ref < buy_anchor
+        and Decimal(quote.buy_price_max) < outlier_ratio * Decimal(buy_anchor)
+    ):
+        return True
     return False
 
 
@@ -141,13 +156,44 @@ def resolve_objective_buy_price(
             note="no_buy_quotes",
         )
 
-    ref_sell_min = min(
-        (q.sell_price_min for q in city_quotes if q.sell_price_min is not None and q.sell_price_min > 0),
-        default=None,
+    positive_sells = sorted(
+        q.sell_price_min for q in city_quotes if q.sell_price_min is not None and q.sell_price_min > 0
     )
-    max_buy = max(q.buy_price_max for q in positive if q.buy_price_max is not None)
+    if len(positive_sells) >= 3:
+        mid = len(positive_sells) // 2
+        ref_sell: int | None = (
+            positive_sells[mid]
+            if len(positive_sells) % 2 == 1
+            else (positive_sells[mid - 1] + positive_sells[mid]) // 2
+        )
+    elif positive_sells:
+        ref_sell = positive_sells[0]
+    else:
+        ref_sell = None
+    positive_buys = sorted(q.buy_price_max for q in positive if q.buy_price_max is not None)
+    max_buy = positive_buys[-1]
+    if len(positive_buys) >= 3:
+        bmid = len(positive_buys) // 2
+        ref_buy: int | None = (
+            positive_buys[bmid] if len(positive_buys) % 2 == 1 else (positive_buys[bmid - 1] + positive_buys[bmid]) // 2
+        )
+    else:
+        ref_buy = None
+    has_inverted_book = any(
+        q.sell_price_min is not None and q.buy_price_max is not None and 0 < q.sell_price_min < q.buy_price_max
+        for q in positive
+    )
     valid = [
-        q for q in positive if not _is_outlier_buy_quote(q, outlier_ratio, ref_sell_min=ref_sell_min, max_buy=max_buy)
+        q
+        for q in positive
+        if not _is_outlier_buy_quote(
+            q,
+            outlier_ratio,
+            ref_sell=ref_sell,
+            ref_buy=ref_buy,
+            max_buy=max_buy,
+            has_inverted_book=has_inverted_book,
+        )
     ]
     dropped = len(positive) - len(valid)
     if not valid:

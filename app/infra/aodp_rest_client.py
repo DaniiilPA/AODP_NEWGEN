@@ -197,7 +197,7 @@ class AodpRestClient:
             raise UpstreamServiceError("AODP REST API request failed.", status_code=502) from exc
 
         try:
-            return json.loads(bytes(buf))
+            return json.loads(buf)
         except ValueError as exc:
             logger.warning("AODP REST API returned invalid JSON.")
             raise UpstreamServiceError("AODP REST API returned invalid JSON.", status_code=502) from exc

@@ -275,7 +275,9 @@ async def delete_override(
 async def search_math_items(
     q: str = Query(..., min_length=1, max_length=128),
     limit: int = Query(default=15, ge=1, le=50),
+    base_only: bool = Query(default=False),
+    min_tier: int | None = Query(default=None, ge=1, le=8),
     service: MathService = Depends(get_math_service),
 ) -> list[MathItemSearchHit]:
     """Search catalog items by RU/EN name, ID, or tier.enchant."""
-    return await service.search_items(q, limit=limit)
+    return await service.search_items(q, limit=limit, base_only=base_only, min_tier=min_tier)

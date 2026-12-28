@@ -380,7 +380,7 @@ class MathService:
                             location_name=_city_name(loc_id),
                             buy_price_max=pg_row.buy_price_max,
                             sell_price_min=pg_row.sell_price_min,
-                            observed_at=pg_row.latest_updated_at,
+                            observed_at=pg_row.buy_updated_at or pg_row.latest_updated_at,
                             source="market_orders",
                         )
                     )
@@ -496,7 +496,7 @@ class MathService:
                             location_name=_city_name(loc_id),
                             buy_price_max=pg_row.buy_price_max,
                             sell_price_min=pg_row.sell_price_min,
-                            observed_at=pg_row.latest_updated_at,
+                            observed_at=pg_row.sell_updated_at or pg_row.latest_updated_at,
                             source="market_orders",
                         )
                     )
@@ -1529,9 +1529,16 @@ class MathService:
         if not deleted:
             raise NotFoundError(f"Price override for item='{item_id}' location='{loc}' not found.")
 
-    async def search_items(self, query: str, *, limit: int = 15) -> list[MathItemSearchHit]:
+    async def search_items(
+        self,
+        query: str,
+        *,
+        limit: int = 15,
+        base_only: bool = False,
+        min_tier: int | None = None,
+    ) -> list[MathItemSearchHit]:
         """Search items catalog by RU/EN/ID/tier.enchant and attach auto-detected enchant slot."""
-        rows = await self._catalog_repo.search_items(query, limit=limit)
+        rows = await self._catalog_repo.search_items(query, limit=limit, base_only=base_only, min_tier=min_tier)
         return [
             MathItemSearchHit(
                 unique_name=row.unique_name,

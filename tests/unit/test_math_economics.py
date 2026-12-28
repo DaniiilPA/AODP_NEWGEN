@@ -163,7 +163,7 @@ def test_resolve_objective_buy_price_filters_outliers_and_switches_average_vs_be
     assert resolved_boundary.unit_price == 1000
 
     # Single city's troll 10x overpriced sell listing must NOT disqualify its fair buy order
-    # when cross-city ref_sell_min is normal (min(local_sell, ref_sell_min) is used).
+    # when cross-city ref_sell is normal (min(local_sell, ref_sell) is used).
     troll_sell_quotes = [
         CityQuote("0007", "Thetford", 10_000, 100_000, now, "market_orders"),  # troll local sell
         CityQuote("1002", "Lymhurst", 11_000, 14_000, now, "market_orders"),
@@ -173,6 +173,51 @@ def test_resolve_objective_buy_price_filters_outliers_and_switches_average_vs_be
     assert resolved_troll_sell.valid_city_count == 2
     assert resolved_troll_sell.outlier_cities_dropped == 0
     assert resolved_troll_sell.unit_price == 10_500
+
+    # Stage 7.8: single sniped/ghost low sell (2_000) in 1 city must NOT disable outlier buy filtering
+    # for garbage 1_000 buy orders in other cities when median sell is 30_000.
+    sniped_sell_quotes = [
+        CityQuote("4002", "Fort Sterling", 24_000, 2_000, now, "market_orders"),  # sniped ghost sell
+        CityQuote("0007", "Thetford", 25_000, 30_000, now, "market_orders"),
+        CityQuote("1002", "Lymhurst", 26_000, 30_000, now, "market_orders"),
+        CityQuote("3008", "Martlock", 1_000, 30_000, now, "market_orders"),  # garbage buy
+    ]
+    resolved_sniped = resolve_objective_buy_price("T6_CAPEITEM_FW_THETFORD_BP", sniped_sell_quotes, tax)
+    assert resolved_sniped.is_missing is False
+    assert resolved_sniped.outlier_cities_dropped == 1
+    assert resolved_sniped.strategy == "average"
+    assert resolved_sniped.unit_price == 25_000
+
+    # Even with only 2 cities where sell_ref < max_buy, max_buy cross-check drops garbage buy orders.
+    inverted_two_city = [
+        CityQuote("4002", "Fort Sterling", 25_000, 2_000, now, "market_orders"),
+        CityQuote("3008", "Martlock", 1_000, 2_000, now, "market_orders"),
+    ]
+    resolved_inv = resolve_objective_buy_price("T6_RELIC", inverted_two_city, tax)
+    assert resolved_inv.outlier_cities_dropped == 1
+    assert resolved_inv.unit_price == 25_000
+
+    # Single inflated/typo buy spike (100k, sell=None) in 1 city must NOT drop legitimate cities (16k..17k).
+    spike_four_city = [
+        CityQuote("0007", "Thetford", 16_000, 20_000, now, "market_orders"),
+        CityQuote("1002", "Lymhurst", 16_500, 20_500, now, "market_orders"),
+        CityQuote("2004", "Bridgewatch", 17_000, 21_000, now, "market_orders"),
+        CityQuote("3008", "Martlock", 100_000, None, now, "market_orders"),
+    ]
+    resolved_spike4 = resolve_objective_buy_price("T6_CAPE", spike_four_city, tax)
+    assert resolved_spike4.outlier_cities_dropped == 0
+    assert resolved_spike4.strategy == "best"
+    assert resolved_spike4.unit_price == 16_000
+
+    # Same protection for a 2-city rare-item market with 1 normal city + 1 inflated spike (no inverted book).
+    spike_two_city = [
+        CityQuote("0007", "Thetford", 16_000, 20_000, now, "market_orders"),
+        CityQuote("3008", "Martlock", 100_000, None, now, "market_orders"),
+    ]
+    resolved_spike2 = resolve_objective_buy_price("T7_CAPE", spike_two_city, tax)
+    assert resolved_spike2.outlier_cities_dropped == 0
+    assert resolved_spike2.strategy == "best"
+    assert resolved_spike2.unit_price == 16_000
 
 
 def test_effective_recipe_cost_applies_rrr_only_to_returnable() -> None:

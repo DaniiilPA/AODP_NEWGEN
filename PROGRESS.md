@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`), и весь **Этап 7 (7.1–7.7)** (Alembic HEAD `4825075ed0be`, `219` тестов / `80%` cov: Math Engine + 1 GB VPS `896m` + Auth/token_version + Web UI UX + кросс-вкладочный refresh + Telegram `/food` & `/ench` + Day-0 `README.md`) завершены на ветке `dev`. Впереди — финальный мёрдж `dev → main` и живая проверка на 2 окнах браузера + `albiondata-client.exe` + Telegram.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`), и весь **Этап 7 (7.1–7.8)** (Alembic HEAD `4825075ed0be`, `221` тестов / `81%` cov: Math Engine + 1 GB VPS `896m` + Auth TOCTOU/`FOR SHARE`/`token_version` + Web UI UX + кросс-вкладочный refresh + Telegram `/food` & `/ench` + Day-0 `README.md`) завершены на ветке `dev`. Впереди — живая проверка на 2 окнах браузера + `albiondata-client.exe` + Telegram и финальный мёрдж `dev → main`.
 
 ---
 
@@ -429,4 +429,18 @@
   - Добавлен `GET /` → `303 /dashboard/capes` в `app/api/dashboard.py`.
   - Обновлён `README.md`: бюджет `896m`, `1–2 GB swap`, `JWT_SECRET_KEY`, `TRUSTED_PROXY_IPS`, `python -m scripts.sync_catalog`, `python -m scripts.manage_users create ... --password-stdin`, маршруты Web UI и `Caddyfile`, Telegram `/food` и `/ench`, TTL-чистка `aodp_price_snapshots` и `refresh_tokens`.
 - [x] **Тесты и приёмка 7.7:** добавлен `tests/integration/test_stage77_regressions.py` + расширены `tests/unit/{test_tg_formatting,test_catalog_parsing}.py`; `docker compose --profile prod config --quiet` PASS, `ruff check` (с `S`), `ruff format --check` (123 файла), `mypy app` (75 файлов, 0 ошибок), `pytest tests/unit -q` (`137 passed`), `pytest --cov=app` (**`219 passed`, 80% покрытие**), обновлённый adversarial read-only `Stage 7.7 Adversarial Code Reviewer` (**`VERDICT: APPROVE`** после фикса 1 `HIGH` в парсере `/ench` и 2 `NIT`).
-- [ ] **Финал после 7.7:** мёрдж `dev → main` и живая проверка на 2 окнах Chrome + `albiondata-client.exe` + Telegram.
+
+#### Этап 7.8 — Финальный Adversarial Polish (по итогам обновлённого ревью 7.5–7.7 и лайтового E2E-аудита) — Готово ✅
+- [x] **Auth TOCTOU, порядок блокировок, IPv4-mapped IPv6 и CLI (`app/repositories/auth_repo.py`, `app/services/auth_service.py`, `app/api/auth.py`, `scripts/manage_users.py`):**
+  - Добавлены `AuthRepository.get_user_by_id_fresh(..., for_share=False)` (`populate_existing=True` + опц. `FOR SHARE`) и `get_refresh_token_user_id_by_hash()`.
+  - `AuthService.login()` перечитывает свежую строку `User` (`FOR SHARE`) после `scrypt` и сверяет `is_active` и `password_hash`, исключая TOCTOU-гонку с `deactivate`/`set-password`/`logout-all`.
+  - `AuthService.refresh()` выравнивает порядок блокировок (`users FOR SHARE` → `refresh_tokens FOR UPDATE`) с `logout_all()` / `set-password` под `READ COMMITTED`.
+  - В `app/api/auth.py` добавлен `_parse_normalized_ip()` с разворотом IPv4-mapped IPv6 (`::ffff:x.x.x.x`); в `scripts/manage_users.py set-password` освобождается read-транзакция до `getpass`, пароль хешируется вне транзакции, `now` берётся перед записью.
+- [x] **Медианная защита от спайков `sell`/`buy`, zero-copy AODP и timestamp сторон (`app/core/math_engine/economics.py`, `app/infra/aodp_rest_client.py`, `app/services/math_service.py`):**
+  - В `economics.py`: `ref_sell` считается по медиане при `>= 3` городах (фоллбэк `min` для 1–2 городов); при `sell_ref < buy_anchor` (`ref_buy` медиана при `>= 3` городах или `max_buy` для `< 3` только при реальном инвертированном стакане `0 < sell < buy`) мусорные buy-ордера отсекаются, но одиночный завышенный buy-спайк не способен выкинуть нормальные города.
+  - В `aodp_rest_client.py`: `json.loads(buf)` напрямую по `bytearray` без лишней 4 MiB копии; в `math_service.py`: `buy_updated_at` / `sell_updated_at` в `resolve_component_prices()` и `_resolve_sell_quotes_batch()`.
+- [x] **Поиск `/dashboard/enchant` и UI polish (`app/repositories/catalog_repo.py`, `app/services/math_service.py`, `app/api/math.py`, `app/web/static/dashboard.js`):**
+  - Добавлены query-параметры `base_only: bool = False` (пропускается при сыром `@` в запросе) и `min_tier: int | None = None` в `GET /api/v1/math/items/search`; автопоиск `/dashboard/enchant` запрашивает `limit=50&base_only=true&min_tier=4`.
+  - В раскрытии блюда Cooking рядом с `Craft Sauce` выводится `· эфф. <effective_buy_price>`; кнопки **«Дотянуть из AODP»** дизейблятся на время HTTP-запроса на всех 3 вкладках (`capes`, `cooking`, `enchant`).
+- [x] **Тесты и приёмка 7.8:** добавлен `tests/integration/test_stage78_regressions.py` + расширены `tests/unit/{test_math_economics,test_security}.py`; `ruff check` (с `S`), `ruff format --check` (124 файла), `mypy app` (75 файлов, 0 ошибок), `pytest tests/unit -q` (`137 passed`), `pytest --cov=app` (**`221 passed`, 81% покрытие**), `Stage 7.8 Adversarial Code Reviewer` (**`VERDICT: APPROVE`** после фикса `HIGH` на одиночном buy-спайке, `MEDIUM` и 3 `NIT`).
+- [ ] **Финал после 7.8:** живая проверка на 2 окнах браузера + `albiondata-client.exe` + Telegram и мёрдж `dev → main`.

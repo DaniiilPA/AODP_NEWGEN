@@ -43,6 +43,13 @@ class AuthRepository:
         """Fetch a user by UUID primary key."""
         return await self._session.get(User, user_id)
 
+    async def get_user_by_id_fresh(self, user_id: uuid.UUID, *, for_share: bool = False) -> User | None:
+        """Fetch a user directly from PostgreSQL bypassing identity-map cache (optionally ``FOR SHARE``)."""
+        stmt = select(User).where(User.id == user_id).execution_options(populate_existing=True)
+        if for_share:
+            stmt = stmt.with_for_update(read=True)
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
     async def list_users(self) -> list[User]:
         """List all provisioned users ordered by creation date."""
         stmt = select(User).order_by(User.created_at.asc(), User.username.asc())
@@ -130,6 +137,11 @@ class AuthRepository:
         await self._session.flush()
         await self._session.refresh(row)
         return row
+
+    async def get_refresh_token_user_id_by_hash(self, token_hash: str) -> uuid.UUID | None:
+        """Unlocked lookup of ``user_id`` for a refresh token hash to establish ``users -> refresh_tokens`` lock order."""
+        stmt = select(RefreshToken.user_id).where(RefreshToken.token_hash == token_hash)
+        return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def get_refresh_token_by_hash_for_update(self, token_hash: str) -> RefreshToken | None:
         """Lock and fetch a refresh token row by its SHA-256 hex digest."""

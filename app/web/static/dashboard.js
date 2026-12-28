@@ -785,11 +785,13 @@ function initCapesPage() {
   document.getElementById("capes-copy-lang").addEventListener("change", () => {
     if (lastCapesData) renderCapes(lastCapesData);
   });
-  document.getElementById("capes-aodp-btn").addEventListener("click", async () => {
+  const capesAodpBtn = document.getElementById("capes-aodp-btn");
+  capesAodpBtn.addEventListener("click", async () => {
     if (lastMissingIds.length === 0) {
       showToast("Недостающих компонентов нет");
       return;
     }
+    capesAodpBtn.disabled = true;
     try {
       const res = await apiJson("/api/v1/math/refresh-aodp", {
         method: "POST",
@@ -799,6 +801,8 @@ function initCapesPage() {
       await loadCapes();
     } catch (err) {
       showToast(err.message);
+    } finally {
+      capesAodpBtn.disabled = false;
     }
   });
   document.getElementById("run-clear-btn").addEventListener("click", async () => {
@@ -875,11 +879,12 @@ function initCookingPage() {
         for (const ing of dish.ingredients || []) {
           const name = ing.display_name_ru || ing.display_name_en || ing.item_id;
           const rrrTag = ing.returnable ? "RRR" : "БЕЗ RRR";
+          const effPart = ing.effective_buy_price !== null && ing.effective_buy_price !== undefined ? " · эфф. " + fmtSilver(ing.effective_buy_price) : "";
           list.appendChild(
             el("div", { class: "checklist-row" }, [
               el("span", {}, [
                 el("span", { text: ing.count + "× " + name + " (" + rrrTag + ")" }),
-                el("span", { class: "muted", text: " [" + ing.source + (ing.location_name ? ", " + ing.location_name : "") + "]" }),
+                el("span", { class: "muted", text: effPart + " [" + ing.source + (ing.location_name ? ", " + ing.location_name : "") + "]" }),
               ]),
               buildInlineOverrideWidget(ing.item_id, ing.unit_price, loadCooking),
             ]),
@@ -1018,11 +1023,13 @@ function initCookingPage() {
     document.getElementById("fillet-manual").value = "";
     loadCooking();
   });
-  document.getElementById("cook-aodp-btn").addEventListener("click", async () => {
+  const cookAodpBtn = document.getElementById("cook-aodp-btn");
+  cookAodpBtn.addEventListener("click", async () => {
     if (lastAodpIds.length === 0) {
       showToast("Недостающих позиций нет");
       return;
     }
+    cookAodpBtn.disabled = true;
     try {
       const res = await apiJson("/api/v1/math/refresh-aodp", {
         method: "POST",
@@ -1032,6 +1039,8 @@ function initCookingPage() {
       await loadCooking();
     } catch (err) {
       showToast(err.message);
+    } finally {
+      cookAodpBtn.disabled = false;
     }
   });
 
@@ -1114,7 +1123,9 @@ function initEnchantPage() {
     }
     searchTimer = setTimeout(async () => {
       try {
-        const hits = await apiJson("/api/v1/math/items/search?q=" + encodeURIComponent(q) + "&limit=25");
+        const hits = await apiJson(
+          "/api/v1/math/items/search?q=" + encodeURIComponent(q) + "&limit=50&base_only=true&min_tier=4",
+        );
         clearNode(resultsBox);
         const seenBases = new Set();
         const filtered = (hits || []).filter((hit) => {
@@ -1183,13 +1194,15 @@ function initEnchantPage() {
     }
   });
   document.getElementById("ench-calc-btn").addEventListener("click", loadEnchant);
-  document.getElementById("ench-aodp-btn").addEventListener("click", async () => {
+  const enchAodpBtn = document.getElementById("ench-aodp-btn");
+  enchAodpBtn.addEventListener("click", async () => {
     const t = document.getElementById("ench-tier").value;
     const itemIds = ["T" + t + "_RUNE", "T" + t + "_SOUL", "T" + t + "_RELIC"];
     const selItem = document.getElementById("ench-item-id").value.trim();
     if (selItem) {
       itemIds.push(selItem, selItem + "@1", selItem + "@2", selItem + "@3");
     }
+    enchAodpBtn.disabled = true;
     try {
       const res = await apiJson("/api/v1/math/refresh-aodp", {
         method: "POST",
@@ -1199,6 +1212,8 @@ function initEnchantPage() {
       await loadEnchant();
     } catch (err) {
       showToast(err.message);
+    } finally {
+      enchAodpBtn.disabled = false;
     }
   });
   document.getElementById("ench-clear-item-btn").addEventListener("click", () => {

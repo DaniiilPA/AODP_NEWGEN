@@ -201,18 +201,25 @@ class AuthService:
             raise RateLimitError("Too many failed login attempts. Please try again later.")
 
         user = await self._repo.get_user_by_username(norm_user)
+        user_id = user.id if user is not None else None
         password_hash = user.password_hash if user is not None else None
         # Release the read-only DB transaction/connection before waiting on scrypt semaphore.
         await self._repo.release_read_transaction()
 
-        if user is None or password_hash is None:
+        if user_id is None or password_hash is None:
             async with _SCRYPT_SEMAPHORE:
                 await asyncio.to_thread(verify_dummy_password, password)
             raise UnauthorizedError("Invalid username or password.")
 
         async with _SCRYPT_SEMAPHORE:
             password_ok = await asyncio.to_thread(verify_password, password, password_hash)
-        if not password_ok or not user.is_active:
+        if not password_ok:
+            raise UnauthorizedError("Invalid username or password.")
+
+        # Re-read fresh user row (FOR SHARE) after scrypt to prevent TOCTOU races with
+        # concurrent set-password, deactivate, deletion, or logout-all.
+        fresh_user = await self._repo.get_user_by_id_fresh(user_id, for_share=True)
+        if fresh_user is None or not fresh_user.is_active or fresh_user.password_hash != password_hash:
             raise UnauthorizedError("Invalid username or password.")
 
         self._rate_limiter.clear(client_ip=client_ip, username=norm_user)
@@ -221,23 +228,23 @@ class AuthService:
         raw_refresh = generate_refresh_token()
         refresh_hash = hash_refresh_token(raw_refresh)
         await self._repo.create_refresh_token(
-            user_id=user.id,
+            user_id=fresh_user.id,
             family_id=family_id,
             token_hash=refresh_hash,
             expires_at=ts + timedelta(days=self._refresh_days()),
             user_agent=user_agent,
         )
         access = create_access_token(
-            user_id=user.id,
-            username=user.username,
-            role=user.role,
+            user_id=fresh_user.id,
+            username=fresh_user.username,
+            role=fresh_user.role,
             secret_key=self._secret(),
             expire_minutes=self._access_minutes(),
-            token_version=user.token_version,
+            token_version=fresh_user.token_version,
             now=ts,
         )
         return IssuedSession(
-            user=user,
+            user=fresh_user,
             access_token=access,
             refresh_token=raw_refresh,
             csrf_token=generate_csrf_token(),
@@ -256,6 +263,13 @@ class AuthService:
 
         ts = now or datetime.now(UTC)
         token_hash = hash_refresh_token(raw_refresh_token)
+        # Align lock ordering (users FOR SHARE -> refresh_tokens FOR UPDATE) with logout_all()/set-password
+        # so a concurrent READ COMMITTED revocation can never miss a freshly rotated refresh token.
+        token_user_id = await self._repo.get_refresh_token_user_id_by_hash(token_hash)
+        if token_user_id is None:
+            return RefreshOutcome(error_message="Invalid refresh token.")
+
+        user = await self._repo.get_user_by_id_fresh(token_user_id, for_share=True)
         row = await self._repo.get_refresh_token_by_hash_for_update(token_hash)
         if row is None:
             return RefreshOutcome(error_message="Invalid refresh token.")
@@ -277,7 +291,6 @@ class AuthService:
             await self._repo.revoke_token(row, revoked_at=ts)
             return RefreshOutcome(error_message="Refresh token expired.", requires_commit=True)
 
-        user = await self._repo.get_user_by_id(row.user_id)
         if user is None or not user.is_active:
             await self._repo.revoke_family(row.family_id, revoked_at=ts)
             return RefreshOutcome(error_message="Account is inactive.", requires_commit=True)

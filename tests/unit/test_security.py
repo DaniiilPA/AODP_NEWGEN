@@ -204,3 +204,7 @@ def test_settings_trusted_proxy_ips_and_client_ip_resolution(monkeypatch: pytest
     # Untrusted RFC1918 peer (10.0.0.5 not in TRUSTED_PROXY_IPS) ignores XFF completely
     req_untrusted = _make_req("10.0.0.5", ["198.51.100.42"])
     assert _client_ip(req_untrusted) == "10.0.0.5"
+
+    # Stage 7.8: IPv4-mapped IPv6 addresses unwrap cleanly for both trusted proxies and clients
+    req_mapped = _make_req("::ffff:127.0.0.1", ["::ffff:198.51.100.42, ::ffff:172.18.0.2"])
+    assert _client_ip(req_mapped) == "198.51.100.42"

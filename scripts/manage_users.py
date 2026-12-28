@@ -78,14 +78,22 @@ async def _run_command(args: argparse.Namespace, database_url: str) -> int:
                 if user_opt is None:
                     logger.error("User '%s' not found.", args.username)
                     return 1
+                target_id = user_opt.id
+                await repo.release_read_transaction()
                 password = _prompt_password(from_stdin=bool(args.password_stdin))
-                await repo.update_password_hash(user_opt, hash_password(password))
-                await repo.bump_token_version(user_opt.id)
-                revoked = await repo.revoke_all_for_user(user_opt.id, revoked_at=now)
+                pw_hash = hash_password(password)
+                now = datetime.now(UTC)
+                fresh_user = await repo.get_user_by_id_fresh(target_id)
+                if fresh_user is None:
+                    logger.error("User '%s' no longer exists.", args.username)
+                    return 1
+                await repo.update_password_hash(fresh_user, pw_hash)
+                await repo.bump_token_version(fresh_user.id)
+                revoked = await repo.revoke_all_for_user(fresh_user.id, revoked_at=now)
                 await session.commit()
                 logger.info(
                     "Updated password for '%s', bumped token_version, and revoked %d active sessions.",
-                    user_opt.username,
+                    fresh_user.username,
                     revoked,
                 )
                 return 0

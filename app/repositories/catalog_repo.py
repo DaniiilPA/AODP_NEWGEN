@@ -188,7 +188,14 @@ class CatalogRepository:
         rows = (await self._session.execute(select(Location).where(Location.location_id.in_(ids)))).scalars().all()
         return {row.location_id: row for row in rows}
 
-    async def search_items(self, query: str, *, limit: int = 10) -> list[Item]:
+    async def search_items(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        base_only: bool = False,
+        min_tier: int | None = None,
+    ) -> list[Item]:
         """Word-wise case-insensitive search supporting tier/enchant tokens like ``6.2`` or ``@3``."""
         parsed = parse_item_search_query(query)
         if not parsed.words and parsed.tier is None and parsed.enchant is None:
@@ -196,8 +203,12 @@ class CatalogRepository:
         filters = []
         if parsed.tier is not None:
             filters.append(Item.tier == parsed.tier)
+        if min_tier is not None:
+            filters.append(Item.tier >= min_tier)
         if parsed.enchant is not None:
             filters.append(Item.enchant == parsed.enchant)
+        elif base_only and not any("@" in word for word in parsed.words):
+            filters.append(Item.enchant == 0)
         for word in parsed.words:
             escaped = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             pattern = f"%{escaped}%"

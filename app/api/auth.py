@@ -31,17 +31,32 @@ def _is_secure_cookie(request: Request) -> bool:
     return bool(runtime_env == "prod")
 
 
+def _parse_normalized_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Parse an IP literal and unwrap IPv4-mapped IPv6 addresses (``::ffff:x.x.x.x``)."""
+    addr = ipaddress.ip_address(host)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
 def _is_trusted_proxy(host: str, trusted_networks: Sequence[IpNetwork]) -> bool:
     """Return ``True`` only when ``host`` matches an explicit IP/CIDR in ``TRUSTED_PROXY_IPS``."""
     try:
-        addr = ipaddress.ip_address(host)
+        addr = _parse_normalized_ip(host)
     except ValueError:
         return False
     return any(addr in net for net in trusted_networks)
 
 
 def _client_ip(request: Request) -> str:
-    peer = request.client.host if (request.client is not None and request.client.host) else ""
+    raw_peer = request.client.host if (request.client is not None and request.client.host) else ""
+    if raw_peer:
+        try:
+            peer = str(_parse_normalized_ip(raw_peer))
+        except ValueError:
+            peer = raw_peer
+    else:
+        peer = ""
     trusted_networks = settings.resolved_trusted_proxy_networks()
     if peer and _is_trusted_proxy(peer, trusted_networks):
         candidates: list[str] = []
@@ -53,7 +68,7 @@ def _client_ip(request: Request) -> str:
         # Walk right-to-left skipping explicitly trusted proxy hops and validate every hop as an IP.
         for candidate in reversed(candidates):
             try:
-                parsed = ipaddress.ip_address(candidate)
+                parsed = _parse_normalized_ip(candidate)
             except ValueError:
                 return peer
             if not any(parsed in net for net in trusted_networks):
