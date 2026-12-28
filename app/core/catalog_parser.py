@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from typing import Any
 
 _TIER_PREFIX_RE = re.compile(r"^T([1-8])_(.+)$")
-_QUERY_TIER_ENCHANT_RE = re.compile(r"^T?([1-8])(?:\.|@)([0-4])$", re.IGNORECASE)
-_QUERY_TIER_ONLY_RE = re.compile(r"^T([1-8])$", re.IGNORECASE)
+_QUERY_TIER_ENCHANT_RE = re.compile(r"^[TТ]?([1-8])(?:\.|@)([0-4])$", re.IGNORECASE)
+_QUERY_TIER_ONLY_RE = re.compile(r"^[TТ]([1-8])$", re.IGNORECASE)
+_QUERY_BARE_TIER_RE = re.compile(r"^([4-8])$")
 _QUERY_ENCHANT_ONLY_RE = re.compile(r"^@([0-4])$")
 _MAX_PG_SMALLINT = 32_767
 _MAX_PG_INTEGER = 2_147_483_647
@@ -28,14 +29,18 @@ class ParsedItemQuery:
 
 
 def parse_item_search_query(query: str) -> ParsedItemQuery:
-    """Extract optional tier/enchant tokens (``6.2``, ``T6.2``, ``@2``, ``T6``) from a search query.
+    """Extract optional tier/enchant tokens (``6.2``, ``T6.2``, ``@2``, ``T6``, or bare ``4..8``) from a query.
 
     Raw Albion IDs containing ``_`` (e.g., ``T6_ARMOR_PLATE_HELL@3``) are kept verbatim in ``words``.
+    Bare single-digit tiers ``4..8`` are recognized when paired with other search terms
+    (e.g., ``демоническая броня 6`` or ``омлет 7``), without hijacking ``1..3`` (e.g., ``соус 1``).
     """
+    raw_tokens = query.strip().split()
     words: list[str] = []
     tier: int | None = None
     enchant: int | None = None
-    for token in query.strip().split():
+    allow_bare_tier = len(raw_tokens) >= 2
+    for token in raw_tokens:
         if "_" in token:
             words.append(token)
             continue
@@ -48,6 +53,11 @@ def parse_item_search_query(query: str) -> ParsedItemQuery:
         if m_tier:
             tier = int(m_tier.group(1))
             continue
+        if allow_bare_tier and tier is None:
+            m_bare = _QUERY_BARE_TIER_RE.match(token)
+            if m_bare:
+                tier = int(m_bare.group(1))
+                continue
         m_ench = _QUERY_ENCHANT_ONLY_RE.match(token)
         if m_ench:
             enchant = int(m_ench.group(1))

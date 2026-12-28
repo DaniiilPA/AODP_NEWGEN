@@ -2,6 +2,14 @@
 {% block content %}
 <section class="card toolbar-card">
   <h2>Добавить / обновить ручную цену (Tier 0 — перебивает БД и AODP)</h2>
+  <p class="muted">Ручные цены применяются к ценам закупки компонентов (плащи, гербы, сердца, рыба, соусы, продукты, руны/души/релики) и не перезаписывают цены продажи готовых блюд или Black Market.</p>
+  <div class="toolbar-row">
+    <label class="field-inline grow">
+      <span>Поиск предмета по названию</span>
+      <input id="ov-item-search" type="text" placeholder="например: герб тетфорда 5, водоросли, руна 6..." class="input-lg">
+    </label>
+  </div>
+  <div id="ov-search-results" class="search-results hidden"></div>
   <form id="override-form" class="toolbar-row">
     <label class="field-inline">
       <span>Item ID</span>
@@ -37,8 +45,8 @@
   <table class="data-table">
     <thead>
       <tr>
-        <th>Item ID</th>
-        <th>Локация</th>
+        <th>Предмет</th>
+        <th>Город</th>
         <th>Цена</th>
         <th>Комментарий</th>
         <th>Автор</th>

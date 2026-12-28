@@ -14,6 +14,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.catalog_parser import parse_item_metadata, parse_item_search_query
 from app.core.math_engine.enchanting import ENCHANT_SLOT_COUNTS, detect_enchant_slot
 from app.core.math_engine.types import MarketTaxConfig
 from app.core.tg_formatting import (
@@ -29,6 +30,7 @@ from app.core.tg_formatting import (
     format_item_button_label,
     format_orderbook_card,
     format_status_card,
+    parse_silver_input,
     resolve_item_label,
 )
 from app.infra.nats_bus import EventBus
@@ -62,6 +64,56 @@ _RAW_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9_@]+$")
 
 def _oldest_order_ts(timestamps: Sequence[datetime]) -> datetime | None:
     return min(timestamps) if timestamps else None
+
+
+def _has_tier_hint(tokens: Sequence[str]) -> bool:
+    parsed = parse_item_search_query(" ".join(tokens))
+    if parsed.tier is not None:
+        return True
+    return any(parse_item_metadata(tok)[0] is not None for tok in tokens if "_" in tok)
+
+
+def _extract_ench_item_query_and_price(tokens: Sequence[str]) -> tuple[str, int | None]:
+    """Split ``/ench <item query> [base price]`` supporting space-grouped silver like ``135 000``."""
+    query_tokens = list(tokens)
+    if len(query_tokens) < 2:
+        return " ".join(query_tokens), None
+
+    # Check space-separated thousand groups at the tail (e.g. ['135', '000'] or ['1', '250', '000']).
+    idx = len(query_tokens) - 1
+    tail_groups: list[str] = []
+    while idx >= 1 and query_tokens[idx].isascii() and query_tokens[idx].isdigit() and len(query_tokens[idx]) == 3:
+        tail_groups.append(query_tokens[idx])
+        idx -= 1
+    if tail_groups:
+        lead_consumed = False
+        if (
+            idx >= 1
+            and query_tokens[idx].isascii()
+            and query_tokens[idx].isdigit()
+            and 1 <= len(query_tokens[idx]) <= 3
+        ):
+            is_bare_tier_token = (
+                query_tokens[idx] in ("4", "5", "6", "7", "8")
+                and not _has_tier_hint(query_tokens[:idx])
+                and not tail_groups[-1].startswith("0")
+            )
+            if not is_bare_tier_token:
+                tail_groups.append(query_tokens[idx])
+                idx -= 1
+                lead_consumed = True
+        if lead_consumed or len(tail_groups) >= 2:
+            price_str = " ".join(reversed(tail_groups))
+            parsed = parse_silver_input(price_str)
+            if parsed is not None and parsed > 8:
+                return " ".join(query_tokens[: idx + 1]), parsed
+
+    # Fallback: single trailing numeric token (> 8 so bare tier 4..8 stays in the item query).
+    single = parse_silver_input(query_tokens[-1])
+    if single is not None and single > 8:
+        return " ".join(query_tokens[:-1]), single
+
+    return " ".join(query_tokens), None
 
 
 def build_market_router(
@@ -350,6 +402,7 @@ def build_market_router(
                 profit_per_batch=d.profit_per_batch,
                 roi_pct=str(d.roi_pct) if d.roi_pct is not None else None,
                 silver_per_focus=str(d.silver_per_focus) if d.silver_per_focus is not None else None,
+                amount_crafted=d.amount_crafted,
             )
             for d in result.dishes
         ]
@@ -364,6 +417,7 @@ def build_market_router(
             chosen_fillet_price=chosen_fillet,
             sauces=sauces,
             dishes=dishes,
+            total_recipes=result.total_recipes,
         )
         await message.answer(text, parse_mode="HTML")
 
@@ -390,7 +444,7 @@ def build_market_router(
         if tokens[0].isascii() and tokens[0].isdigit() and int(tokens[0]) in ENCHANT_SLOT_COUNTS:
             slot = int(tokens[0])
             if len(tokens) >= 2:
-                raw_t = tokens[1].upper().lstrip("T")
+                raw_t = tokens[1].upper().lstrip("TТ")
                 if raw_t.isascii() and raw_t.isdigit():
                     parsed_t = int(raw_t)
                     if not (4 <= parsed_t <= 8):
@@ -405,31 +459,35 @@ def build_market_router(
                     )
                     return
             if len(tokens) >= 3:
-                cleaned_p = re.sub(r"[\s_,]+", "", tokens[2])
-                if cleaned_p.isascii() and cleaned_p.isdigit() and int(cleaned_p) > 0:
-                    base_price = int(cleaned_p)
+                base_price = parse_silver_input(" ".join(tokens[2:]))
+                if base_price is None:
+                    await message.answer(
+                        "Некорректная базовая цена. Пример: <code>/ench 192 6 135 000</code>",
+                        parse_mode="HTML",
+                    )
+                    return
             title = f"Слот {slot}"
         else:
-            # Optional trailing numeric base_price (> 8 so it's not confused with tier 4..8)
-            query_tokens = list(tokens)
-            if len(query_tokens) >= 2:
-                tail_clean = re.sub(r"[\s_,]+", "", query_tokens[-1])
-                if tail_clean.isascii() and tail_clean.isdigit() and int(tail_clean) > 8:
-                    base_price = int(tail_clean)
-                    query_tokens.pop()
-            search_query = " ".join(query_tokens)
+            search_query, base_price = _extract_ench_item_query_and_price(tokens)
             async with session_factory() as session:
-                hits = await CatalogRepository(session).search_items(search_query, limit=5)
-            if not hits:
-                await message.answer("Предмет не найден. Пример: <code>/ench 192 6 135000</code>", parse_mode="HTML")
+                hits = await CatalogRepository(session).search_items(search_query, limit=30)
+            enchantable_hits = [
+                h
+                for h in hits
+                if h.tier is not None
+                and 4 <= h.tier <= 8
+                and detect_enchant_slot(h.unique_name.split("@", 1)[0]) is not None
+            ]
+            if not enchantable_hits:
+                await message.answer(
+                    "Не нашёл зачаровываемый предмет <b>T4–T8</b> (артефакты, рецепты и инструменты не зачаровываются). "
+                    "Пример: <code>/ench 192 6 135 000</code>",
+                    parse_mode="HTML",
+                )
                 return
-            chosen = hits[0]
+            chosen = next((h for h in enchantable_hits if h.enchant == 0), enchantable_hits[0])
             item_id = chosen.unique_name.split("@", 1)[0]
-            if chosen.tier is not None:
-                if not (4 <= chosen.tier <= 8):
-                    await message.answer("Зачарование поддерживается только для тиров <b>T4–T8</b>.", parse_mode="HTML")
-                    return
-                tier = chosen.tier
+            tier = int(chosen.tier)  # type: ignore[arg-type]
             slot = detect_enchant_slot(item_id) or 96
             title = resolve_item_label(item_id, chosen.name_ru, chosen.name_en)
 

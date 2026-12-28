@@ -79,6 +79,12 @@ def _redirect_login(target_path: str) -> RedirectResponse:
     )
 
 
+@router.get("/")
+async def root_redirect() -> RedirectResponse:
+    """Redirect bare domain root ``/`` to Primary #1 Black Market Capes view."""
+    return RedirectResponse(url="/dashboard/capes", status_code=status.HTTP_303_SEE_OTHER)
+
+
 @router.get("/login", response_class=HTMLResponse)
 async def login_page(
     request: Request,

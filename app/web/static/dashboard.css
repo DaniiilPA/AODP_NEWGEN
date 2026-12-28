@@ -261,6 +261,7 @@ input[type="text"], input[type="password"], input[type="number"], select {
 
 /* Sauces & Checklist & Search */
 .fillet-controls { display: flex; align-items: center; gap: 6px; }
+.seaweed-bar { margin-bottom: 10px; }
 .sauces-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 @media (max-width: 720px) { .sauces-grid { grid-template-columns: 1fr; } }
 .sauce-card {

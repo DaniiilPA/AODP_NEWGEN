@@ -212,10 +212,13 @@ class CookingResponse(BaseModel):
 
     computed_at: datetime
     rrr_pct: Decimal
+    total_recipes: int = 0
+    seaweed_quote: ComponentQuoteDTO | None = None
     fillet_analysis: FilletAnalysisDTO
     sauces: list[SauceEvaluationDTO] = Field(default_factory=list)
     dishes: list[CookingDishRowDTO] = Field(default_factory=list)
     scan_checklist: list[ScanChecklistItemDTO] = Field(default_factory=list)
+    missing_aodp_item_ids: list[str] = Field(default_factory=list)
 
 
 class EnchantStepDTO(BaseModel):
@@ -371,7 +374,10 @@ class PriceOverrideResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     item_id: str
+    display_name_ru: str | None = None
+    display_name_en: str | None = None
     location_id: str
+    location_name: str | None = None
     unit_price: int
     note: str | None = None
     updated_by: str | None = None

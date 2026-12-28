@@ -24,6 +24,7 @@ from app.core.tg_formatting import (
     format_resolved_fallback,
     format_silver,
     format_status_card,
+    parse_silver_input,
     resolve_city_name,
     resolve_item_label,
 )
@@ -424,13 +425,27 @@ def test_format_food_and_enchant_cards_escape_html() -> None:
                 profit_per_batch=395_918,
                 roi_pct="51.23",
                 silver_per_focus="371.75",
-            )
+                amount_crafted=10,
+            ),
+            FormattedFoodRow(
+                label="Жареный судак (T5_MEAL_ROAST_FISH)",
+                item_id="T5_MEAL_ROAST_FISH",
+                unit_cost=12_000,
+                best_sell_price=15_000,
+                best_sell_city="Lymhurst",
+                profit_per_batch=2_025,
+                roi_pct="16.88",
+                silver_per_focus=None,
+                amount_crafted=1,
+            ),
         ],
     )
     assert "<script>" not in food
     assert "&lt;script&gt;омлет&lt;/script&gt;" in food
     assert "Соус .1" in food and "крафт" in food
     assert "371.75/фок" in food
+    assert "(×10)" in food and "(×1)" in food
+    assert "батч 10 шт." not in food
 
     ench = format_enchant_card(
         title="<b>Броня</b>",
@@ -453,4 +468,15 @@ def test_format_food_and_enchant_cards_escape_html() -> None:
     )
     assert "&lt;b&gt;Броня&lt;/b&gt;" in ench
     assert "Слот: <b>192</b> арт." in ench
-    assert ".0→.1" in ench and "+25 800" in ench
+    assert ".0→.1" in ench and "+25 800" in ench and "профит <b>+16 375</b>" in ench
+
+
+def test_parse_silver_input_variants() -> None:
+    assert parse_silver_input("135 000") == 135_000
+    assert parse_silver_input("1 250 000") == 1_250_000
+    assert parse_silver_input("135,000") == 135_000
+    assert parse_silver_input("135_000") == 135_000
+    assert parse_silver_input("0") is None
+    assert parse_silver_input("-50") is None
+    assert parse_silver_input("abc") is None
+    assert parse_silver_input("9999999999999999999999") is None

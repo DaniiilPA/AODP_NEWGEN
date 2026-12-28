@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+from app.core.catalog_parser import parse_item_search_query
 from app.core.config import settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.math_engine.capes import (
@@ -806,25 +807,33 @@ class MathService:
 
         ts = now or datetime.now(UTC)
         recipes = await self._math_repo.list_recipes(category="food", tiers=tiers)
+        total_recipes = len(recipes)
 
-        # Optional search filter over recipe item_id and catalog RU/EN names
+        # Smart search filter using parse_item_search_query (supports 'омлет 7.2', 'рагу 8.1', 'T7_MEAL_...', RU/EN)
         if query and query.strip():
+            parsed_q = parse_item_search_query(query)
             base_food_catalog = await self._catalog_repo.get_items_by_unique_names([r.item_id for r in recipes])
-            tokens = [tok.casefold() for tok in query.strip().split() if tok.strip()]
+            lower_words = [w.casefold() for w in parsed_q.words if w.strip()]
             filtered_recipes: list[CraftRecipeSpec] = []
             for rec in recipes:
-                cat = base_food_catalog.get(rec.item_id)
-                haystack = " ".join(
-                    part
-                    for part in (
-                        rec.item_id,
-                        cat.name_ru if cat and cat.name_ru else "",
-                        cat.name_en if cat and cat.name_en else "",
-                    )
-                    if part
-                ).casefold()
-                if all(tok in haystack for tok in tokens):
-                    filtered_recipes.append(rec)
+                if parsed_q.tier is not None and rec.tier != parsed_q.tier:
+                    continue
+                if parsed_q.enchant is not None and rec.enchant != parsed_q.enchant:
+                    continue
+                if lower_words:
+                    cat = base_food_catalog.get(rec.item_id)
+                    haystack = " ".join(
+                        part
+                        for part in (
+                            rec.item_id,
+                            cat.name_ru if cat and cat.name_ru else "",
+                            cat.name_en if cat and cat.name_en else "",
+                        )
+                        if part
+                    ).casefold()
+                    if not all(tok in haystack for tok in lower_words):
+                        continue
+                filtered_recipes.append(rec)
             recipes = filtered_recipes
         recipe_ids = [r.item_id for r in recipes]
 
@@ -1032,19 +1041,55 @@ class MathService:
             for s in sauce_evals
         ]
 
-        # Include only missing ingredients relevant to returned dishes + seaweed/chopped fish
-        relevant_missing_ids: set[str] = {CHOPPED_FISH_ITEM_ID, SEAWEED_ITEM_ID}
+        # Build actionable inline scan_checklist (ingredients + sauces + chopped fish + seaweed)
+        # AND full missing_aodp_item_ids (also includes 16 T1-T8 fish + dishes missing sell quotes).
+        relevant_missing_ids: set[str] = {
+            CHOPPED_FISH_ITEM_ID,
+            SEAWEED_ITEM_ID,
+            *(s.item_id for s in SAUCE_SPECS),
+        }
         for dish in dish_rows:
             relevant_missing_ids.update(dish.missing_items)
         checklist = _build_scan_checklist(quotes, all_catalog, only_items=sorted(relevant_missing_ids))
 
+        aodp_missing: list[str] = []
+        aodp_seen: set[str] = set()
+
+        def _add_aodp(item_id: str) -> None:
+            if item_id and item_id not in aodp_seen:
+                aodp_seen.add(item_id)
+                aodp_missing.append(item_id)
+
+        # Priority 1: Chopped Fish, Seaweed, Fish Sauces, and 16 T1-T8 Fish
+        for core_id in (
+            CHOPPED_FISH_ITEM_ID,
+            SEAWEED_ITEM_ID,
+            *(s.item_id for s in SAUCE_SPECS),
+            *(f.item_id for f in FISH_FILLET_TABLE),
+        ):
+            q = quotes.get(core_id)
+            if q is None or q.is_missing:
+                _add_aodp(core_id)
+        # Priority 2: Missing dish ingredients
+        for item in checklist:
+            _add_aodp(item.item_id)
+        # Priority 3: Dishes missing sell quotes (pinned dishes are already sorted first)
+        for dish in dish_rows:
+            if dish.best_sell_price is None:
+                _add_aodp(dish.item_id)
+
+        seaweed_dto = _to_quote_dto(seaweed_q, all_catalog) if seaweed_q is not None else None
+
         return CookingResponse(
             computed_at=ts,
             rrr_pct=rrr_pct,
+            total_recipes=total_recipes,
+            seaweed_quote=seaweed_dto,
             fillet_analysis=fillet_dto,
             sauces=sauce_dtos,
             dishes=dish_rows,
             scan_checklist=checklist,
+            missing_aodp_item_ids=aodp_missing,
         )
 
     # --- Secondary: Enchanting Calculator ---
@@ -1409,9 +1454,39 @@ class MathService:
     # --- Manual Price Overrides & Catalog Search ---
 
     async def list_overrides(self) -> list[PriceOverrideResponse]:
-        """List all manual team price overrides."""
+        """List all manual team price overrides enriched with localized item and city names."""
         rows = await self._math_repo.list_overrides()
-        return [PriceOverrideResponse.model_validate(row) for row in rows]
+        if not rows:
+            return []
+        catalog = await self._catalog_repo.get_items_by_unique_names([r.item_id for r in rows])
+        unknown_loc_ids = [
+            r.location_id for r in rows if r.location_id and r.location_id not in AODP_LOCATION_ID_TO_NAME
+        ]
+        extra_locs = await self._catalog_repo.get_locations_by_ids(unknown_loc_ids) if unknown_loc_ids else {}
+        responses: list[PriceOverrideResponse] = []
+        for row in rows:
+            item = catalog.get(row.item_id)
+            loc_name: str | None = None
+            if row.location_id:
+                loc_name = AODP_LOCATION_ID_TO_NAME.get(row.location_id)
+                if loc_name is None and row.location_id in extra_locs:
+                    loc_name = extra_locs[row.location_id].name
+                if loc_name is None:
+                    loc_name = row.location_id
+            responses.append(
+                PriceOverrideResponse(
+                    item_id=row.item_id,
+                    display_name_ru=item.name_ru if item is not None else None,
+                    display_name_en=item.name_en if item is not None else None,
+                    location_id=row.location_id,
+                    location_name=loc_name,
+                    unit_price=int(row.unit_price),
+                    note=row.note,
+                    updated_by=row.updated_by,
+                    updated_at=row.updated_at,
+                )
+            )
+        return responses
 
     async def upsert_override(
         self,
@@ -1428,7 +1503,24 @@ class MathService:
             note=payload.note,
             updated_by=updated_by,
         )
-        return PriceOverrideResponse.model_validate(row)
+        item = await self._catalog_repo.get_item_by_unique_name(row.item_id)
+        loc_name: str | None = None
+        if row.location_id:
+            loc_name = AODP_LOCATION_ID_TO_NAME.get(row.location_id)
+            if loc_name is None:
+                loc_row = await self._catalog_repo.get_location_by_id(row.location_id)
+                loc_name = loc_row.name if loc_row is not None else row.location_id
+        return PriceOverrideResponse(
+            item_id=row.item_id,
+            display_name_ru=item.name_ru if item is not None else None,
+            display_name_en=item.name_en if item is not None else None,
+            location_id=row.location_id,
+            location_name=loc_name,
+            unit_price=int(row.unit_price),
+            note=row.note,
+            updated_by=row.updated_by,
+            updated_at=row.updated_at,
+        )
 
     async def delete_override(self, *, item_id: str, location_id: str = "") -> None:
         """Delete a manual team price override."""

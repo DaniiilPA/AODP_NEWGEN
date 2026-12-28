@@ -8,6 +8,7 @@ Telegram's 4096-character limit.
 from __future__ import annotations
 
 import html
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,6 +17,8 @@ from html.parser import HTMLParser
 from app.core.catalog_parser import parse_item_metadata
 
 MAX_TG_MESSAGE_LEN = 4000
+_MAX_PG_INT64 = 9_223_372_036_854_775_807
+_SILVER_STRIP_RE = re.compile(r"[\s_,]+")
 
 ROYAL_CITIES: tuple[tuple[str, str], ...] = (
     ("3008", "Martlock"),
@@ -95,6 +98,17 @@ class FormattedBookRow:
 def format_silver(amount: int) -> str:
     """Format an integer silver amount with space thousands separators."""
     return f"{amount:,}".replace(",", " ")
+
+
+def parse_silver_input(raw: str) -> int | None:
+    """Parse user-entered positive integer silver supporting spaces/underscores/commas (e.g. ``135 000``)."""
+    cleaned = _SILVER_STRIP_RE.sub("", raw.strip())
+    if not cleaned or not cleaned.isascii() or not cleaned.isdigit():
+        return None
+    val = int(cleaned)
+    if val <= 0 or val > _MAX_PG_INT64:
+        return None
+    return val
 
 
 def resolve_city_name(location_id: str, catalog_name: str | None = None) -> str:
@@ -561,6 +575,7 @@ class FormattedFoodRow:
     profit_per_batch: int | None
     roi_pct: str | None
     silver_per_focus: str | None
+    amount_crafted: int = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,6 +598,7 @@ def format_food_card(
     chosen_fillet_price: str | None,
     sauces: Sequence[FormattedSauceRow],
     dishes: Sequence[FormattedFoodRow],
+    total_recipes: int | None = None,
 ) -> str:
     """Render compact Fish Sauces + Cooking profitability card for Telegram ``/food``."""
     header = f"🍲 <b>Еда и Соусы: {html.escape(query)}</b>" if query else "🍲 <b>Еда и Рыбные соусы</b>"
@@ -595,12 +611,16 @@ def format_food_card(
         lines.append(f"• Соус .{s.level}: крафт {craft_s} / buy {buy_s} → <b>{tag}</b>")
 
     lines.append("")
-    lines.append("<b>Блюда (батч 10 шт.):</b>")
+    lines.append("<b>Блюда:</b>")
     if not dishes:
-        lines.append("• Рецепты не найдены (запусти <code>sync_catalog --recipes-only</code>).")
+        if total_recipes is not None and total_recipes > 0:
+            lines.append("• По запросу ничего не найдено.")
+        else:
+            lines.append("• Рецепты не найдены (запусти <code>sync_catalog --recipes-only</code>).")
     else:
         for d in dishes:
             name = html.escape(_compact_item_name(d.label, d.item_id))
+            batch_s = f" (×{d.amount_crafted})"
             cost_s = format_silver(d.unit_cost) if d.unit_cost is not None else "—"
             sell_s = format_silver(d.best_sell_price) if d.best_sell_price is not None else "—"
             city_s = f" ({html.escape(d.best_sell_city)})" if d.best_sell_city else ""
@@ -612,7 +632,7 @@ def format_food_card(
             else:
                 prof_s = "нет цен"
             lines.append(
-                f"• <b>{name}</b>: себест. <code>{cost_s}</code> · sell <code>{sell_s}</code>{city_s} → {prof_s}"
+                f"• <b>{name}</b>{batch_s}: себест. <code>{cost_s}</code> · sell <code>{sell_s}</code>{city_s} → {prof_s}"
             )
     return clamp_message("\n".join(lines))
 
@@ -647,5 +667,8 @@ def format_enchant_card(
         if st.savings_vs_buying_target is not None:
             sign = "+" if st.savings_vs_buying_target > 0 else ""
             parts.append(f"выгода <b>{sign}{format_silver(st.savings_vs_buying_target)}</b>")
+        if st.profit_vs_market is not None:
+            p_sign = "+" if st.profit_vs_market > 0 else ""
+            parts.append(f"профит <b>{p_sign}{format_silver(st.profit_vs_market)}</b>")
         lines.append(" · ".join(parts))
     return clamp_message("\n".join(lines))

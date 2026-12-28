@@ -124,3 +124,13 @@ def test_parse_item_search_query() -> None:
 
     p5 = parse_item_search_query("t4@1 сумка")
     assert p5.words == ("сумка",) and p5.tier == 4 and p5.enchant == 1
+
+    # Stage 7.7: bare tier 4..8 paired with words + Cyrillic Т/т; 1..3 not hijacked
+    p6 = parse_item_search_query("демоническая броня 6")
+    assert p6.words == ("демоническая", "броня") and p6.tier == 6 and p6.enchant is None
+
+    p7 = parse_item_search_query("омлет т7.2")
+    assert p7.words == ("омлет",) and p7.tier == 7 and p7.enchant == 2
+
+    p8 = parse_item_search_query("соус 1")
+    assert p8.words == ("соус", "1") and p8.tier is None and p8.enchant is None

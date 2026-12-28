@@ -4,11 +4,16 @@
   <div class="toolbar-row">
     <label class="field-inline">
       <span>Поиск блюда</span>
-      <input id="cook-query" type="text" placeholder="омлет, рагу..." class="input-md">
+      <input id="cook-query" type="text" placeholder="омлет 7.2, рагу 8.1..." class="input-md">
     </label>
+    <label class="chip-check"><input id="cook-use-focus" type="checkbox" checked> Фокус</label>
     <label class="field-inline">
       <span>RRR %</span>
       <input id="cook-rrr" type="number" step="0.1" min="0" max="99" value="47.9" class="input-xs">
+    </label>
+    <label class="field-inline">
+      <span>Спека (FCE)</span>
+      <input id="cook-fce" type="number" step="100" min="0" max="50000" value="0" class="input-xs" title="Focus Cost Efficiency (0..50000)">
     </label>
     <label class="field-inline">
       <span>Станок / 100 ед.</span>
@@ -29,6 +34,7 @@
         <button id="fillet-minus-btn" type="button" class="btn btn-secondary btn-sm">-20</button>
         <input id="fillet-manual" type="number" min="1" placeholder="авто" class="input-xs" title="Ручная цена 1 филе">
         <button id="fillet-plus-btn" type="button" class="btn btn-secondary btn-sm">+20</button>
+        <button id="fillet-reset-btn" type="button" class="btn btn-ghost btn-sm" title="Сбросить сдвиг и ручную цену">0</button>
         <span id="fillet-delta-badge" class="badge badge-muted">Δ 0</span>
       </div>
     </div>
@@ -37,6 +43,7 @@
       <thead>
         <tr>
           <th>Источник</th>
+          <th>Город</th>
           <th>Филе/шт</th>
           <th>Цена</th>
           <th>За 1 филе</th>
@@ -51,6 +58,7 @@
       <h2>Рыбные соусы (RRR 0% vs Покупка)</h2>
       <button id="cook-aodp-btn" type="button" class="btn btn-secondary btn-sm">Дотянуть из AODP</button>
     </div>
+    <div id="cook-seaweed-bar" class="checklist-row seaweed-bar"></div>
     <div id="sauces-cards" class="sauces-grid"></div>
     <details id="cook-checklist-box" class="checklist-inline hidden">
       <summary id="cook-checklist-summary">Не хватает цен</summary>
@@ -65,7 +73,7 @@
     <thead>
       <tr>
         <th>Блюдо</th>
-        <th>Себест. (10 шт / 1 шт)</th>
+        <th>Себест. (батч / 1 шт)</th>
         <th>Станок</th>
         <th>Лучший город продажи</th>
         <th>Профит батча / ROI</th>
