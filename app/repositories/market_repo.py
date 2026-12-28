@@ -672,12 +672,14 @@ class MarketRepository:
         item_ids: Sequence[str],
         now: datetime,
         bm_location_id: str = "3003",
+        max_age_hours: int = 24,
     ) -> dict[str, list[BmOrderbookRow]]:
         """Fetch live Black Market buy-order ladders (Q1-Q4) for many items in batched SQL."""
         unique_items = sorted({item.strip() for item in item_ids if item.strip()})
         if not unique_items:
             return {}
 
+        cutoff = now - timedelta(hours=max_age_hours)
         grouped: dict[str, list[BmOrderbookRow]] = {}
         for start in range(0, len(unique_items), DEFAULT_UPSERT_CHUNK_SIZE):
             chunk = unique_items[start : start + DEFAULT_UPSERT_CHUNK_SIZE]
@@ -696,6 +698,7 @@ class MarketRepository:
                     MarketOrder.auction_type == "request",
                     MarketOrder.quality.in_((1, 2, 3, 4)),
                     MarketOrder.expires_at > now,
+                    MarketOrder.updated_at >= cutoff,
                 )
                 .order_by(
                     MarketOrder.item_id.asc(),

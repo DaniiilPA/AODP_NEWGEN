@@ -14,7 +14,6 @@ from app.core.math_engine.capes import (
     CAPE_FACTIONS_BY_KEY,
     CapeFactionSpec,
     aggregate_craft_run_shopping,
-    evaluate_base_cape_chain,
     evaluate_faction_cape_chain,
     evaluate_run_item_drift,
     faction_cape_item_id,
@@ -58,7 +57,7 @@ from app.db.models.catalog import Item
 from app.db.models.math import CraftRunItem, PriceOverride
 from app.infra.aodp_rest_client import AODP_LOCATION_ID_TO_NAME, AodpPriceFetcherProtocol
 from app.repositories.catalog_repo import CatalogRepository
-from app.repositories.market_repo import MarketRepository
+from app.repositories.market_repo import BmOrderbookRow, MarketRepository
 from app.repositories.math_repo import AodpSnapshotWrite, MathRepository
 from app.repositories.tracking_repo import TrackingRepository
 from app.schemas.math import (
@@ -95,6 +94,26 @@ _PINNED_COOKING_BASES: tuple[str, ...] = (
     "T8_MEAL_STEW",
 )
 _COOLDOWN_MAX_ENTRIES = 2000
+_BM_SCAN_COHERENCE_WINDOW = timedelta(minutes=5)
+
+
+def _filter_bm_orders_for_scan(
+    bm_orders: Sequence[BmOrderbookRow],
+) -> tuple[list[BmOrderbookRow], datetime | None, datetime | None]:
+    """Exclude stale ghost orders outside the latest ``my_client`` BM scan window.
+
+    Prevents an unpruned multi-hour ``aodp_nats`` Q2/Q4 order from inflating profit under a
+    ``fresh`` badge when the player just scanned the cape on the Black Market.
+    """
+    if not bm_orders:
+        return [], None, None
+    latest_my = max((o.updated_at for o in bm_orders if o.source == "my_client"), default=None)
+    latest_any = max((o.updated_at for o in bm_orders), default=None)
+    if latest_my is None:
+        return list(bm_orders), None, latest_any
+    scan_floor = latest_my - _BM_SCAN_COHERENCE_WINDOW
+    coherent = [o for o in bm_orders if o.updated_at >= scan_floor]
+    return coherent, latest_my, latest_any
 
 
 class AodpCooldownTracker:
@@ -127,6 +146,8 @@ def _to_bucket_dto(ev: BmBucketEvaluation) -> BmBucketDTO:
         bucket=ev.bucket,
         best_buy_price=ev.best_buy_price,
         profitable_qty=ev.profitable_qty,
+        q_low_profitable_qty=ev.q_low_profitable_qty,
+        q_high_profitable_qty=ev.q_high_profitable_qty,
         total_buy_qty=ev.total_buy_qty,
         total_net_revenue=ev.total_net_revenue,
         total_cost=ev.total_cost,
@@ -325,7 +346,10 @@ class MathService:
                     pg_fallback_notes[item_id] = quote
 
         # Tier 2: Isolated aodp_price_snapshots across 5 royal cities (never mixed into market_orders)
+        # Validate actual AODP quote observation timestamps (buy_price_max_at / sell_price_min_at),
+        # NOT fetched_at (which is only for cooldown tracking).
         if pg_quotes_missing:
+            quote_cutoff = ts - timedelta(hours=max_age)
             snapshots = await self._math_repo.get_aodp_snapshots(
                 item_ids=pg_quotes_missing,
                 location_ids=ROYAL_CITY_IDS,
@@ -339,13 +363,35 @@ class MathService:
                     snap = snapshots.get((item_id, loc_id))
                     if snap is None:
                         continue
+                    fresh_buy = (
+                        snap.buy_price_max
+                        if (
+                            snap.buy_price_max is not None
+                            and snap.buy_price_max > 0
+                            and snap.buy_price_max_at is not None
+                            and snap.buy_price_max_at >= quote_cutoff
+                        )
+                        else None
+                    )
+                    fresh_sell = (
+                        snap.sell_price_min
+                        if (
+                            snap.sell_price_min is not None
+                            and snap.sell_price_min > 0
+                            and snap.sell_price_min_at is not None
+                            and snap.sell_price_min_at >= quote_cutoff
+                        )
+                        else None
+                    )
+                    if fresh_buy is None and fresh_sell is None:
+                        continue
                     snap_quotes.append(
                         CityQuote(
                             location_id=loc_id,
                             location_name=_city_name(loc_id),
-                            buy_price_max=snap.buy_price_max,
-                            sell_price_min=snap.sell_price_min,
-                            observed_at=snap.buy_price_max_at or snap.fetched_at,
+                            buy_price_max=fresh_buy,
+                            sell_price_min=fresh_sell,
+                            observed_at=snap.buy_price_max_at if fresh_buy is not None else snap.sell_price_min_at,
                             source="aodp_snapshot",
                         )
                     )
@@ -369,24 +415,27 @@ class MathService:
         location_ids: Sequence[str],
         now: datetime,
         max_age_hours: int,
+        quality: int | None = None,
     ) -> dict[str, list[CityQuote]]:
         """Resolve sell quotes per item across ``location_ids`` from Postgres with AODP snapshot fallback."""
         unique_items = sorted({i.strip() for i in item_ids if i.strip()})
         if not unique_items:
             return {}
 
+        quote_cutoff = now - timedelta(hours=max_age_hours)
         pg_book = await self._market_repo.get_top_of_book_batch(
             item_ids=unique_items,
             location_ids=location_ids,
             now=now,
             max_age_hours=max_age_hours,
+            quality=quality,
         )
         snapshots = await self._math_repo.get_aodp_snapshots(
             item_ids=unique_items,
             location_ids=location_ids,
             now=now,
             max_age_hours=max_age_hours,
-            quality=1,
+            quality=quality if quality is not None else 1,
         )
 
         by_item: dict[str, list[CityQuote]] = {}
@@ -407,14 +456,20 @@ class MathService:
                     )
                     continue
                 snap = snapshots.get((item_id, loc_id))
-                if snap is not None and snap.sell_price_min is not None and snap.sell_price_min > 0:
+                if (
+                    snap is not None
+                    and snap.sell_price_min is not None
+                    and snap.sell_price_min > 0
+                    and snap.sell_price_min_at is not None
+                    and snap.sell_price_min_at >= quote_cutoff
+                ):
                     quotes.append(
                         CityQuote(
                             location_id=loc_id,
                             location_name=_city_name(loc_id),
                             buy_price_max=snap.buy_price_max,
                             sell_price_min=snap.sell_price_min,
-                            observed_at=snap.sell_price_min_at or snap.fetched_at,
+                            observed_at=snap.sell_price_min_at,
                             source="aodp_snapshot",
                         )
                     )
@@ -500,6 +555,7 @@ class MathService:
         use_my_buy_orders: bool = False,
         only_profitable: bool = False,
         min_profit: int = 0,
+        cape_station_fee_per_100: int = 0,
         now: datetime | None = None,
     ) -> CapesBmResponse:
         """Calculate Black Market fast-sell profitability for all requested faction capes."""
@@ -507,6 +563,8 @@ class MathService:
         clean_tiers = sorted({t for t in tiers if 4 <= t <= 8})
         if not clean_tiers:
             raise ValidationError("At least one valid cape tier in 4..8 is required.")
+        if cape_station_fee_per_100 < 0:
+            raise ValidationError("cape_station_fee_per_100 must be >= 0.")
 
         selected_factions: list[CapeFactionSpec]
         if factions:
@@ -538,6 +596,7 @@ class MathService:
             item_ids=cape_item_ids,
             now=ts,
             bm_location_id=BLACK_MARKET_ID,
+            max_age_hours=settings.MATH_COMPONENT_STALE_HOURS,
         )
         bm_volumes = await self._market_repo.get_daily_volumes_batch(
             item_ids=cape_item_ids,
@@ -547,7 +606,10 @@ class MathService:
         )
         catalog = await self._catalog_repo.get_items_by_unique_names(sorted(component_ids | set(cape_item_ids)))
 
-        base_chains = {tier: evaluate_base_cape_chain(tier, quotes) for tier in clean_tiers}
+        cape_item_values: dict[str, int] | None = None
+        if cape_station_fee_per_100 > 0:
+            cape_recipes = await self._math_repo.list_recipes(category="cape", tiers=clean_tiers)
+            cape_item_values = {r.item_id: r.item_value for r in cape_recipes if r.item_value > 0}
 
         all_rows: list[CapeBmRowDTO] = []
         scanned_fresh = 0
@@ -557,17 +619,21 @@ class MathService:
 
         for tier in clean_tiers:
             for fac in selected_factions:
-                chain = evaluate_faction_cape_chain(fac, tier, quotes, base_chain=base_chains[tier])
+                chain = evaluate_faction_cape_chain(
+                    fac,
+                    tier,
+                    quotes,
+                    station_fee_per_100=cape_station_fee_per_100,
+                    item_values_by_id=cape_item_values,
+                )
                 for ench in range(4):
                     ev = chain[ench]
-                    bm_orders = bm_books.get(ev.item_id, [])
+                    bm_orders, latest_my, latest_any = _filter_bm_orders_for_scan(bm_books.get(ev.item_id, []))
                     tuples = [(o.unit_price, o.amount, o.quality) for o in bm_orders]
 
                     q12_eval = evaluate_bm_fast_sell_bucket("q1_q2", tuples, ev.unit_cost, tax)
                     q34_eval = evaluate_bm_fast_sell_bucket("q3_q4", tuples, ev.unit_cost, tax)
 
-                    latest_my = max((o.updated_at for o in bm_orders if o.source == "my_client"), default=None)
-                    latest_any = max((o.updated_at for o in bm_orders), default=None)
                     freshness, age_min = classify_bm_freshness(
                         latest_my,
                         latest_any,
@@ -621,6 +687,7 @@ class MathService:
                             tier=tier,
                             enchant=ench,
                             unit_cost=ev.unit_cost,
+                            station_fee=ev.station_fee,
                             craft_method=ev.method,
                             path_a_cost=ev.path_a_cost,
                             path_b_cost=ev.path_b_cost,
@@ -669,12 +736,16 @@ class MathService:
         manual_fillet_price: int | None = None,
         fillet_delta: int = 0,
         use_my_buy_orders: bool = False,
+        focus_cost_efficiency: int = 0,
+        use_focus: bool = True,
         limit: int = 100,
         now: datetime | None = None,
     ) -> CookingResponse:
         """Evaluate fish fillet sources, fish sauces (0% RRR), and cooking recipes (RRR on food+sauces)."""
         if rrr_pct < Decimal("0") or rrr_pct >= Decimal("100"):
             raise ValidationError("rrr_pct must be in [0, 100).")
+        if focus_cost_efficiency < 0 or focus_cost_efficiency > 50_000:
+            raise ValidationError("focus_cost_efficiency must be in [0, 50000].")
 
         ts = now or datetime.now(UTC)
         recipes = await self._math_repo.list_recipes(category="food", tiers=tiers)
@@ -775,6 +846,7 @@ class MathService:
                 sell_quotes_by_item.get(rec.item_id, []),
                 rrr_pct=rrr_pct,
                 tax=tax,
+                focus_cost_efficiency=focus_cost_efficiency,
                 sauce_cost_overrides=sauce_cost_overrides,
             )
             cat = all_catalog.get(rec.item_id)
@@ -787,7 +859,10 @@ class MathService:
                 icat = all_catalog.get(ing.item_id)
                 sauce_ev = sauce_eval_by_id.get(ing.item_id)
                 if sauce_ev is not None and sauce_ev.recommended_method == "craft" and sauce_ev.effective_cost:
-                    ing_unit_price: int | None = sauce_ev.effective_cost
+                    # Prefer raw market unit_price if present to avoid feeding post-fee craft cost into overrides.
+                    ing_unit_price: int | None = (
+                        iq.unit_price if (iq is not None and iq.unit_price is not None) else sauce_ev.effective_cost
+                    )
                     ing_eff_price: int | None = sauce_ev.effective_cost
                     ing_source: PriceSourceKind = crafted_sauce_source
                     ing_loc_name: str | None = "Craft Sauce"
@@ -822,6 +897,8 @@ class MathService:
                     enchant=ev.enchant,
                     amount_crafted=ev.amount_crafted,
                     crafting_focus=ev.crafting_focus,
+                    base_crafting_focus=ev.base_crafting_focus,
+                    effective_focus_cost=ev.crafting_focus,
                     rrr_pct=ev.rrr_pct,
                     ingredients_cost=ev.ingredients_cost,
                     station_fee=ev.station_fee,
@@ -834,7 +911,7 @@ class MathService:
                     profit_per_unit=ev.profit_per_unit,
                     profit_per_batch=ev.profit_per_batch,
                     roi_pct=ev.roi_pct,
-                    silver_per_focus=ev.silver_per_focus,
+                    silver_per_focus=ev.silver_per_focus if use_focus else None,
                     daily_volume=vol,
                     is_pinned=is_pinned,
                     ingredients=ing_dtos,
@@ -954,16 +1031,19 @@ class MathService:
         )
 
         item_prices_by_enchant: dict[int, int | None] = {0: base_price, 1: None, 2: None, 3: None}
+        target_prices_by_enchant: dict[int, int | None] | None = None
         catalog_ids = list(mat_ids)
 
         if clean_item_base is not None:
             variant_ids = [clean_item_base, f"{clean_item_base}@1", f"{clean_item_base}@2", f"{clean_item_base}@3"]
             catalog_ids.extend(variant_ids)
+            # Enforce quality=1 so Q1 start items are never compared against Q4/Q5 listings.
             sell_quotes = await self._resolve_sell_quotes_batch(
                 variant_ids,
                 location_ids=ROYAL_CITY_IDS,
                 now=ts,
                 max_age_hours=settings.MATH_COMPONENT_STALE_HOURS,
+                quality=1,
             )
             for idx, vid in enumerate(variant_ids):
                 if idx == 0 and base_price is not None and base_price > 0:
@@ -974,6 +1054,21 @@ class MathService:
                 if prices:
                     item_prices_by_enchant[idx] = min(prices)
 
+            # In bm_fast_sell mode, evaluate target sell revenue against live BM (3003) Q1 buy orders.
+            if sell_tax_mode == "bm_fast_sell":
+                bm_books = await self._market_repo.get_bm_buy_orderbooks_batch(
+                    item_ids=variant_ids[1:],
+                    now=ts,
+                    bm_location_id=BLACK_MARKET_ID,
+                    max_age_hours=settings.MATH_COMPONENT_STALE_HOURS,
+                )
+                target_prices_by_enchant = {0: item_prices_by_enchant[0], 1: None, 2: None, 3: None}
+                for idx in (1, 2, 3):
+                    coherent_bm, _, _ = _filter_bm_orders_for_scan(bm_books.get(variant_ids[idx], []))
+                    q1_buys = [o.unit_price for o in coherent_bm if o.quality == 1 and o.unit_price > 0]
+                    if q1_buys:
+                        target_prices_by_enchant[idx] = max(q1_buys)
+
         catalog = await self._catalog_repo.get_items_by_unique_names(catalog_ids)
         ev = evaluate_enchanting(
             tier=tier,
@@ -982,6 +1077,7 @@ class MathService:
             material_prices=mat_quotes,
             tax=tax,
             sell_tax_mode=sell_tax_mode,
+            target_prices_by_enchant=target_prices_by_enchant,
         )
 
         base_cat = catalog.get(clean_item_base) if clean_item_base is not None else None
@@ -1045,6 +1141,7 @@ class MathService:
             item_ids=run_item_ids,
             now=ts,
             bm_location_id=BLACK_MARKET_ID,
+            max_age_hours=settings.MATH_COMPONENT_STALE_HOURS,
         )
         comp_quotes = await self.resolve_component_prices(
             component_ids,
@@ -1053,6 +1150,15 @@ class MathService:
             use_my_buy_orders=use_my_buy_orders,
         )
         catalog = await self._catalog_repo.get_items_by_unique_names(component_ids)
+
+        # Sum total uncrafted planned quantity per (item_id, quality_bucket) across teammates' rows
+        # so duplicate entries compete for the same live BM profitable depth.
+        uncrafted_qty_by_key: dict[tuple[str, BmQualityBucket], int] = {}
+        for row in rows:
+            if not row.is_crafted:
+                row_bucket: BmQualityBucket = "q3_q4" if row.quality_bucket == "q3_q4" else "q1_q2"
+                key = (row.item_id, row_bucket)
+                uncrafted_qty_by_key[key] = uncrafted_qty_by_key.get(key, 0) + int(row.quantity)
 
         item_responses: list[CraftRunItemResponse] = []
         uncrafted_inputs: list[tuple[int, Mapping[str, int]]] = []
@@ -1073,11 +1179,20 @@ class MathService:
                 uncrafted_qty += row.quantity
                 uncrafted_inputs.append((row.quantity, row.components_json))
 
-            bm_orders = bm_books.get(row.item_id, [])
+            bm_orders, _, _ = _filter_bm_orders_for_scan(bm_books.get(row.item_id, []))
             tuples = [(o.unit_price, o.amount, o.quality) for o in bm_orders]
             bucket: BmQualityBucket = "q3_q4" if row.quality_bucket == "q3_q4" else "q1_q2"
-            bucket_eval = evaluate_bm_fast_sell_bucket(bucket, tuples, row.expected_unit_cost, tax)
-            drift_eval = evaluate_run_item_drift(row.quantity, bucket_eval)
+
+            # Prefer live component cost when all components have fresh quotes; otherwise fallback to saved cost.
+            live_unit_cost = self._compute_live_run_unit_cost(row.components_json, comp_quotes)
+            effective_unit_cost = live_unit_cost if live_unit_cost is not None else int(row.expected_unit_cost)
+            bucket_eval = evaluate_bm_fast_sell_bucket(bucket, tuples, effective_unit_cost, tax)
+            planned_for_drift = (
+                uncrafted_qty_by_key.get((row.item_id, bucket), int(row.quantity))
+                if not row.is_crafted
+                else int(row.quantity)
+            )
+            drift_eval = evaluate_run_item_drift(planned_for_drift, bucket_eval)
             if not row.is_crafted and drift_eval.is_drifted:
                 drifted_count += 1
 
@@ -1189,6 +1304,26 @@ class MathService:
     async def clear_craft_run(self) -> int:
         """Clear all items from the current team craft run."""
         return await self._math_repo.clear_run_items()
+
+    @staticmethod
+    def _compute_live_run_unit_cost(
+        components_json: Mapping[str, int],
+        comp_quotes: Mapping[str, ComponentPriceQuote],
+    ) -> int | None:
+        """Compute live unit cost from current component quotes; returns ``None`` if incomplete."""
+        if not components_json:
+            return None
+        total = 0
+        has_any = False
+        for comp_id, qty in components_json.items():
+            if qty <= 0:
+                continue
+            has_any = True
+            quote = comp_quotes.get(comp_id)
+            if quote is None or quote.is_missing or quote.effective_buy_price is None or quote.effective_buy_price <= 0:
+                return None
+            total += quote.effective_buy_price * int(qty)
+        return total if has_any else None
 
     @staticmethod
     def _serialize_run_row(row: CraftRunItem) -> CraftRunItemResponse:

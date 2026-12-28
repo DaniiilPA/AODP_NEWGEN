@@ -126,3 +126,62 @@ def test_parse_items_xml_recipes_extracts_food_sauce_capes_and_returnable_flags(
     split_recipes = parse_items_xml_recipes(io.BytesIO(split_xml))
     assert len(split_recipes) == 1
     assert split_recipes[0].item_value == 100  # (10*40 + 10*60) // 10 = 100, not truncated 40
+
+
+def test_parse_items_xml_recursively_derives_sauce_and_enchanted_meal_item_value() -> None:
+    xml_data = b"""<?xml version="1.0" encoding="utf-8"?>
+    <items>
+      <simpleitem uniquename="T8_MILK" itemvalue="40" tier="8" />
+      <simpleitem uniquename="T7_MEAT" itemvalue="40" tier="7" />
+      <simpleitem uniquename="T5_EGG" itemvalue="40" tier="5" />
+      <simpleitem uniquename="QUESTITEM_TOKEN_AVALON" itemvalue="64" tier="6" />
+      <simpleitem uniquename="T1_FISHSAUCE_LEVEL1" itemvalue="0" tier="1">
+        <craftingrequirements time="0.02">
+          <craftresource uniquename="T1_FISHCHOPS" count="15" />
+          <craftresource uniquename="T1_SEAWEED" count="1" />
+        </craftingrequirements>
+      </simpleitem>
+      <simpleitem uniquename="T3_FLOUR" itemvalue="0" tier="3">
+        <craftingrequirements amountcrafted="1">
+          <craftresource uniquename="T3_WHEAT" count="1" />
+        </craftingrequirements>
+      </simpleitem>
+      <consumableitem uniquename="T7_MEAL_OMELETTE_AVALON" itemvalue="1080" tier="7">
+        <craftingrequirements amountcrafted="10" craftingfocus="464">
+          <craftresource uniquename="T8_MILK" count="36" />
+          <craftresource uniquename="T7_MEAT" count="72" />
+          <craftresource uniquename="T5_EGG" count="18" />
+          <craftresource uniquename="QUESTITEM_TOKEN_AVALON" maxreturnamount="0" count="90" />
+        </craftingrequirements>
+        <enchantments>
+          <enchantment enchantmentlevel="1">
+            <craftingrequirements amountcrafted="10" craftingfocus="665">
+              <craftresource uniquename="T8_MILK" count="36" />
+              <craftresource uniquename="T7_MEAT" count="72" />
+              <craftresource uniquename="T5_EGG" count="18" />
+              <craftresource uniquename="QUESTITEM_TOKEN_AVALON" maxreturnamount="0" count="90" />
+              <craftresource uniquename="T1_FISHSAUCE_LEVEL1" count="90" />
+            </craftingrequirements>
+          </enchantment>
+        </enchantments>
+      </consumableitem>
+      <consumableitem uniquename="T4_MEAL_PIE" tier="4">
+        <craftingrequirements amountcrafted="10" craftingfocus="100">
+          <craftresource uniquename="T3_FLOUR" count="10" />
+        </craftingrequirements>
+      </consumableitem>
+      <simpleitem uniquename="T1_FISHCHOPS" itemvalue="16" tier="1" />
+      <simpleitem uniquename="T1_SEAWEED" itemvalue="16" tier="1" />
+      <simpleitem uniquename="T3_WHEAT" itemvalue="40" tier="3" />
+    </items>
+    """
+    recipes = {r.item_id: r for r in parse_items_xml_recipes(io.BytesIO(xml_data))}
+
+    # Sauce derives 15*16 + 1*16 = 256 even though XML had itemvalue="0" and raw mats appeared after
+    assert recipes["T1_FISHSAUCE_LEVEL1"].item_value == 256
+    # .0 keeps explicit itemvalue=1080
+    assert recipes["T7_MEAL_OMELETTE_AVALON"].item_value == 1080
+    # .1 MUST NOT blindly inherit .0's 1080; it derives (10800 + 90*256) // 10 = 3384
+    assert recipes["T7_MEAL_OMELETTE_AVALON@1"].item_value == 3384
+    # Intermediate non-recipe craft (T3_FLOUR from T3_WHEAT=40) propagates to T4_MEAL_PIE
+    assert recipes["T4_MEAL_PIE"].item_value == 40

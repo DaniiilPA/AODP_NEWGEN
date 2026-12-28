@@ -98,13 +98,55 @@ def test_faction_cape_chain_path_a_vs_path_b_and_missing_fallback() -> None:
     assert chain[1].path_a_cost == 175_000
     assert chain[1].path_b_cost == 189_200
 
-    # .2: base[2] enchants base[1] (25_000 + 28_800 = 53_800), Path A = 203_800, Path B = 175_000 + 28_800 = 203_800
+    # .2: T6_CAPE@2 is missing -> Path A is None, Path B enchants .1 + 96*SOUL = 175_000 + 28_800 = 203_800
+    assert chain[2].method == "enchant_faction"
+    assert chain[2].path_a_cost is None
+    assert chain[2].path_b_cost == 203_800
     assert chain[2].unit_cost == 203_800
+    assert {c.item_id: c.count for c in chain[2].components} == {
+        "T6_CAPE@1": 1,
+        "T6_CAPEITEM_FW_THETFORD_BP": 1,
+        "T1_FACTION_SWAMP_TOKEN_1": 3,
+        "T6_SOUL": 96,
+    }
 
     # .3: T6_CAPE@3 and T6_RELIC both missing -> missing cleanly
     assert chain[3].method == "missing"
     assert chain[3].unit_cost is None
     assert "T6_RELIC" in chain[3].missing_items
+
+
+def test_faction_cape_path_b_wins_when_direct_base_expensive_and_supports_station_fee() -> None:
+    thetford = CAPE_FACTIONS_BY_KEY["thetford"]
+    prices = {
+        "T6_CAPE": _q("T6_CAPE", 20_000),
+        "T6_CAPE@1": _q("T6_CAPE@1", 80_000),  # expensive direct .1 base -> Path B must win!
+        "T6_RUNE": _q("T6_RUNE", 100),  # 96*100 = 9_600
+        "T6_CAPEITEM_FW_THETFORD_BP": _q("T6_CAPEITEM_FW_THETFORD_BP", 30_000),
+        "T1_FACTION_SWAMP_TOKEN_1": _q("T1_FACTION_SWAMP_TOKEN_1", 40_000),
+    }
+    item_values = {
+        "T6_CAPEITEM_FW_THETFORD": 1000,  # fee @ 400/100 = 1000 * 0.1125 * 4 = 450
+        "T6_CAPEITEM_FW_THETFORD@1": 2000,  # fee @ 400/100 = 2000 * 0.1125 * 4 = 900
+    }
+    chain = evaluate_faction_cape_chain(
+        thetford,
+        6,
+        prices,
+        station_fee_per_100=400,
+        item_values_by_id=item_values,
+    )
+
+    assert chain[0].station_fee == 450
+    assert chain[0].unit_cost == 170_450
+
+    # Path A = 80_000 + 30_000 + 120_000 + 900 = 230_900
+    # Path B = 170_450 + 9_600 = 180_050 (keeps .0 station fee 450, no second Toolmaker fee)
+    assert chain[1].method == "enchant_faction"
+    assert chain[1].path_a_cost == 230_900
+    assert chain[1].path_b_cost == 180_050
+    assert chain[1].unit_cost == 180_050
+    assert chain[1].station_fee == 450
 
 
 def test_aggregate_craft_run_shopping_and_drift_detection() -> None:

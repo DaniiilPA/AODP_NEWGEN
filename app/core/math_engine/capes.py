@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from app.core.math_engine.economics import station_usage_fee
 from app.core.math_engine.types import (
     BmBucketEvaluation,
     ComponentPriceQuote,
@@ -229,6 +230,7 @@ class FactionCapeEval:
     path_b_cost: int | None
     components: tuple[IngredientNeed, ...]
     missing_items: tuple[str, ...]
+    station_fee: int = 0
 
 
 def _effective_price(prices: Mapping[str, ComponentPriceQuote], item_id: str) -> int | None:
@@ -356,17 +358,25 @@ def evaluate_faction_cape_chain(
     prices: Mapping[str, ComponentPriceQuote],
     *,
     base_chain: Mapping[int, BaseCapeEval] | None = None,
+    station_fee_per_100: int = 0,
+    item_values_by_id: Mapping[str, int] | None = None,
 ) -> dict[int, FactionCapeEval]:
     """Compute optimal crafting paths for ``faction`` and ``tier`` across enchant levels ``0..3``.
 
-    - ``.0``: Path A = optimal ``base[0]`` + ``1 * crest`` + ``N * token`` (0% RRR).
-    - ``.1..3``: ``min(Path A: base[e] + crest + N * token, Path B: faction[e-1] + 96 * artifact)``
-      with automatic fallback if one path lacks prices.
+    - ``.0``: Path A = direct ``T{t}_CAPE`` + ``1 * crest`` + ``N * token`` (+ optional Toolmaker fee).
+    - ``.1..3``:
+      - **Path A (``craft_from_base``):** direct buy of ``T{t}_CAPE@{e}`` + ``1 * crest`` + ``N * token``
+        (+ optional Toolmaker fee).
+      - **Path B (``enchant_faction``):** optimal ``faction[e-1]`` + ``96 * rune/soul/relic`` (no second
+        Toolmaker fee when enchanting at Artifact Foundry).
+      Automatically falls back when one path lacks market prices.
     """
     if tier not in HEART_COUNTS_BY_TIER:
         raise ValueError(f"Unsupported cape tier: {tier}")
+    if station_fee_per_100 < 0:
+        raise ValueError("station_fee_per_100 must be >= 0.")
 
-    resolved_base = base_chain if base_chain is not None else evaluate_base_cape_chain(tier, prices)
+    del base_chain  # Path A strictly uses direct T{t}_CAPE@{e}; Path B handles enchanting via DP.
     crest_id = crest_item_id(faction, tier)
     crest_price = _effective_price(prices, crest_id)
     token_id = faction.heart_item_id
@@ -387,14 +397,18 @@ def evaluate_faction_cape_chain(
     result: dict[int, FactionCapeEval] = {}
     for enchant in range(4):
         item_id = faction_cape_item_id(faction, tier, enchant)
-        base_eval = resolved_base[enchant]
+        direct_base_id = base_cape_item_id(tier, enchant)
+        direct_base_price = _effective_price(prices, direct_base_id)
+
+        item_val = item_values_by_id.get(item_id, 0) if item_values_by_id is not None else 0
+        path_a_station_fee = station_usage_fee(item_val, 1, station_fee_per_100) if station_fee_per_100 > 0 else 0
 
         path_a_cost: int | None = None
         path_a_missing = list(shared_missing)
-        if base_eval.unit_cost is None:
-            path_a_missing.extend(base_eval.missing_items)
+        if direct_base_price is None:
+            path_a_missing.append(direct_base_id)
         elif crest_price is not None and token_price is not None:
-            path_a_cost = base_eval.unit_cost + crest_price + token_qty * token_price
+            path_a_cost = direct_base_price + crest_price + token_qty * token_price + path_a_station_fee
 
         path_b_cost: int | None = None
         path_b_missing: list[str] = []
@@ -420,8 +434,12 @@ def evaluate_faction_cape_chain(
                 method="craft_from_base",
                 path_a_cost=path_a_cost,
                 path_b_cost=path_b_cost,
-                components=_merge_components(base_eval.components, shared_components),
+                components=_merge_components(
+                    (IngredientNeed(item_id=direct_base_id, count=1, returnable=False),),
+                    shared_components,
+                ),
                 missing_items=(),
+                station_fee=path_a_station_fee,
             )
         elif path_b_cost is not None and enchant > 0 and mat_id is not None:
             prev_faction = result[enchant - 1]
@@ -439,6 +457,7 @@ def evaluate_faction_cape_chain(
                     (IngredientNeed(item_id=mat_id, count=CAPE_ENCHANT_ARTIFACTS, returnable=False),),
                 ),
                 missing_items=(),
+                station_fee=prev_faction.station_fee,
             )
         else:
             result[enchant] = FactionCapeEval(
@@ -452,6 +471,7 @@ def evaluate_faction_cape_chain(
                 path_b_cost=path_b_cost,
                 components=(),
                 missing_items=_dedup_missing(path_a_missing, path_b_missing),
+                station_fee=0,
             )
 
     return result

@@ -90,7 +90,13 @@ def _is_outlier_buy_quote(
 ) -> bool:
     if quote.buy_price_max is None or quote.buy_price_max <= 0:
         return True
-    sell_ref = quote.sell_price_min if (quote.sell_price_min is not None and quote.sell_price_min > 0) else ref_sell_min
+    local_sell = quote.sell_price_min if (quote.sell_price_min is not None and quote.sell_price_min > 0) else None
+    if local_sell is not None and ref_sell_min is not None and ref_sell_min > 0:
+        sell_ref: int | None = min(local_sell, ref_sell_min)
+    elif local_sell is not None:
+        sell_ref = local_sell
+    else:
+        sell_ref = ref_sell_min
     if sell_ref is not None and sell_ref > 0:
         return Decimal(quote.buy_price_max) < outlier_ratio * Decimal(sell_ref)
     if max_buy is not None and max_buy > 0:
@@ -334,8 +340,12 @@ def evaluate_bm_fast_sell_bucket(
             levels=preview_levels,
         )
 
+    q_low = 1 if bucket == "q1_q2" else 3
+    q_high = 2 if bucket == "q1_q2" else 4
     profitable_levels: list[BmOrderLevel] = []
     profitable_qty = 0
+    q_low_profitable_qty = 0
+    q_high_profitable_qty = 0
     total_net_revenue = 0
     total_cost = 0
     total_profit = 0
@@ -357,6 +367,10 @@ def evaluate_bm_fast_sell_bucket(
             )
         )
         profitable_qty += amount
+        if quality == q_low:
+            q_low_profitable_qty += amount
+        elif quality == q_high:
+            q_high_profitable_qty += amount
         total_net_revenue += net_rev * amount
         total_cost += unit_cost * amount
         total_profit += lvl_profit
@@ -375,6 +389,8 @@ def evaluate_bm_fast_sell_bucket(
         avg_unit_profit=avg_profit,
         roi_pct=roi,
         levels=tuple(profitable_levels),
+        q_low_profitable_qty=q_low_profitable_qty,
+        q_high_profitable_qty=q_high_profitable_qty,
     )
 
 

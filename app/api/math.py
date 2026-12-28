@@ -80,6 +80,7 @@ async def get_capes_bm(
     use_my_buy_orders: bool = Query(default=False),
     only_profitable: bool = Query(default=False),
     min_profit: int = Query(default=0, ge=0),
+    cape_station_fee_per_100: int = Query(default=0, ge=0, le=100_000),
     tax: MarketTaxConfig = Depends(_build_tax_config),
     service: MathService = Depends(get_math_service),
 ) -> CapesBmResponse:
@@ -91,6 +92,7 @@ async def get_capes_bm(
         use_my_buy_orders=use_my_buy_orders,
         only_profitable=only_profitable,
         min_profit=min_profit,
+        cape_station_fee_per_100=cape_station_fee_per_100,
     )
 
 
@@ -102,6 +104,8 @@ async def get_cooking(
     manual_fillet_price: int | None = Query(default=None, gt=0, le=100_000_000),
     fillet_delta: int = Query(default=0, ge=-100_000, le=100_000),
     use_my_buy_orders: bool = Query(default=False),
+    focus_cost_efficiency: int = Query(default=0, ge=0, le=50_000),
+    use_focus: bool = Query(default=True),
     limit: int = Query(default=100, ge=1, le=250),
     tax: MarketTaxConfig = Depends(_build_tax_config),
     service: MathService = Depends(get_math_service),
@@ -116,6 +120,8 @@ async def get_cooking(
         manual_fillet_price=manual_fillet_price,
         fillet_delta=fillet_delta,
         use_my_buy_orders=use_my_buy_orders,
+        focus_cost_efficiency=focus_cost_efficiency,
+        use_focus=use_focus,
         limit=limit,
     )
 

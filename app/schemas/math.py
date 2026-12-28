@@ -85,6 +85,8 @@ class BmBucketDTO(BaseModel):
     bucket: BmQualityBucket
     best_buy_price: int | None = None
     profitable_qty: int = 0
+    q_low_profitable_qty: int = 0
+    q_high_profitable_qty: int = 0
     total_buy_qty: int = 0
     total_net_revenue: int = 0
     total_cost: int = 0
@@ -106,6 +108,7 @@ class CapeBmRowDTO(BaseModel):
     tier: int
     enchant: int
     unit_cost: int | None = None
+    station_fee: int = 0
     craft_method: CapeCraftMethod
     path_a_cost: int | None = None
     path_b_cost: int | None = None
@@ -183,6 +186,8 @@ class CookingDishRowDTO(BaseModel):
     enchant: int
     amount_crafted: int
     crafting_focus: int
+    base_crafting_focus: int = 0
+    effective_focus_cost: int = 0
     rrr_pct: Decimal
     ingredients_cost: int | None = None
     station_fee: int = 0

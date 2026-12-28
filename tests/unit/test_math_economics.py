@@ -162,6 +162,18 @@ def test_resolve_objective_buy_price_filters_outliers_and_switches_average_vs_be
     assert resolved_boundary.strategy == "best"
     assert resolved_boundary.unit_price == 1000
 
+    # Single city's troll 10x overpriced sell listing must NOT disqualify its fair buy order
+    # when cross-city ref_sell_min is normal (min(local_sell, ref_sell_min) is used).
+    troll_sell_quotes = [
+        CityQuote("0007", "Thetford", 10_000, 100_000, now, "market_orders"),  # troll local sell
+        CityQuote("1002", "Lymhurst", 11_000, 14_000, now, "market_orders"),
+    ]
+    resolved_troll_sell = resolve_objective_buy_price("T6_CAPE", troll_sell_quotes, tax)
+    assert resolved_troll_sell.is_missing is False
+    assert resolved_troll_sell.valid_city_count == 2
+    assert resolved_troll_sell.outlier_cities_dropped == 0
+    assert resolved_troll_sell.unit_price == 10_500
+
 
 def test_effective_recipe_cost_applies_rrr_only_to_returnable() -> None:
     ingredients = (
@@ -204,6 +216,8 @@ def test_evaluate_bm_fast_sell_bucket_separates_q1_q2_and_q3_q4() -> None:
     assert q12.best_buy_price == 150_000
     assert q12.total_buy_qty == 10
     assert q12.profitable_qty == 5
+    assert q12.q_low_profitable_qty == 2
+    assert q12.q_high_profitable_qty == 3
     assert q12.total_profit == 2 * 44_000 + 3 * 15_200
     assert len(q12.levels) == 2
     assert q12.roi_pct == Decimal("26.72")
@@ -211,10 +225,20 @@ def test_evaluate_bm_fast_sell_bucket_separates_q1_q2_and_q3_q4() -> None:
     q34 = evaluate_bm_fast_sell_bucket("q3_q4", orders, 100_000, tax)
     assert q34.best_buy_price == 180_000
     assert q34.profitable_qty == 5
+    assert q34.q_low_profitable_qty == 4
+    assert q34.q_high_profitable_qty == 1
     assert q34.total_profit == 4 * 72_800 + 1 * 53_600
+
+    # Q2-only profit exposes q_low=0, q_high=3 so trader sees reroll risk
+    q2_only = evaluate_bm_fast_sell_bucket("q1_q2", [(130_000, 3, 2)], 100_000, tax)
+    assert q2_only.profitable_qty == 3
+    assert q2_only.q_low_profitable_qty == 0
+    assert q2_only.q_high_profitable_qty == 3
 
     empty = evaluate_bm_fast_sell_bucket("q1_q2", [], 100_000, tax)
     assert empty.profitable_qty == 0
+    assert empty.q_low_profitable_qty == 0
+    assert empty.q_high_profitable_qty == 0
     assert empty.best_buy_price is None
 
 

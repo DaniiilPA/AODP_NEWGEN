@@ -32,6 +32,9 @@ def test_detect_enchant_slot_for_all_four_groups() -> None:
     assert detect_enchant_slot("T6_2H_BOW@2") == 384
     assert detect_enchant_slot("T6_CAPEITEM_FW_THETFORD_BP") is None
     assert detect_enchant_slot("T6_ARTEFACT_2H_BOW") is None
+    assert detect_enchant_slot("T6_2H_TOOL_PICK") is None
+    assert detect_enchant_slot("T6_ARMOR_GATHERER_FIBER") is None
+    assert detect_enchant_slot("T6_HEAD_GATHERER_ORE") is None
     assert detect_enchant_slot("T6_MEAL_OMELETTE") is None
 
 
@@ -49,8 +52,8 @@ def test_evaluate_enchanting_192_armor_and_validation() -> None:
         material_prices=materials,
         tax=tax,
     )
-    assert len(ev.steps) == 4
-    s01, s12, s23, s03 = ev.steps
+    assert len(ev.steps) == 5
+    s01, s12, s23, s02, s03 = ev.steps
 
     assert s01.materials_cost == 19_200
     assert s01.total_cost == 119_200
@@ -60,10 +63,33 @@ def test_evaluate_enchanting_192_armor_and_validation() -> None:
 
     assert s12.materials_cost == 48_000
     assert s23.materials_cost == 192_000
+    assert (s02.from_enchant, s02.to_enchant) == (0, 2)
+    assert s02.materials_cost == 19_200 + 48_000
+    assert s02.total_cost == 167_200
+    assert s02.savings_vs_buying_target == 32_800
+    # net_sell = 200_000 * 0.935 = 187_000 -> profit = 19_800
+    assert s02.profit_vs_market == 19_800
+
     assert s03.materials_cost == 19_200 + 48_000 + 192_000
     assert s03.total_cost == 359_200
     assert s03.savings_vs_buying_target == 90_800
     assert s03.roi_pct == Decimal("17.14")
+
+    # Separate target_prices_by_enchant (BM Fast-Sell mode with 4% tax)
+    ev_bm = evaluate_enchanting(
+        tier=6,
+        artifact_count=192,
+        item_prices_by_enchant={0: 100_000, 1: 140_000, 2: 200_000, 3: 450_000},
+        target_prices_by_enchant={0: 100_000, 1: 160_000, 2: 230_000, 3: 500_000},
+        material_prices=materials,
+        tax=tax,
+        sell_tax_mode="bm_fast_sell",
+    )
+    bm_01 = ev_bm.steps[0]
+    assert bm_01.start_item_price == 100_000
+    assert bm_01.target_market_price == 160_000
+    assert bm_01.net_sell_revenue == 153_600  # 160_000 * 0.96
+    assert bm_01.profit_vs_market == 153_600 - 119_200
 
     with pytest.raises(ValueError):
         enchant_material_item_id(3, 1)

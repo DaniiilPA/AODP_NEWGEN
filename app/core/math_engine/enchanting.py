@@ -26,7 +26,7 @@ def enchant_material_item_id(tier: int, target_enchant: int) -> str:
 def detect_enchant_slot(unique_name: str) -> int | None:
     """Infer artifact count (``96``, ``192``, ``288``, ``384``) from an Albion ``unique_name``."""
     base = unique_name.split("@", 1)[0].upper()
-    if base.endswith("_BP") or "_ARTEFACT_" in base:
+    if base.endswith("_BP") or "_ARTEFACT_" in base or "_TOOL_" in base or "_GATHERER_" in base:
         return None
     if "_2H_" in base:
         return 384
@@ -41,7 +41,7 @@ def detect_enchant_slot(unique_name: str) -> int | None:
 
 @dataclass(frozen=True, slots=True)
 class EnchantStepEvaluation:
-    """Cost and market comparison for one enchant transition (``0->1``, ``1->2``, ``2->3``, ``0->3``)."""
+    """Cost and market comparison for one enchant transition (``0->1``, ``1->2``, ``2->3``, ``0->2``, ``0->3``)."""
 
     from_enchant: int
     to_enchant: int
@@ -83,10 +83,13 @@ def evaluate_enchanting(
     material_prices: Mapping[str, ComponentPriceQuote],
     tax: MarketTaxConfig,
     sell_tax_mode: str = "sell_order",
+    target_prices_by_enchant: Mapping[int, int | None] | None = None,
 ) -> EnchantingEvaluation:
-    """Compute enchanting costs for ``0->1``, ``1->2``, ``2->3``, and ``0->3``.
+    """Compute enchanting costs for ``0->1``, ``1->2``, ``2->3``, ``0->2``, and ``0->3``.
 
-    ``item_prices_by_enchant`` maps enchant level ``0..3`` to known market/input prices.
+    ``item_prices_by_enchant`` maps enchant level ``0..3`` to known start/buy prices.
+    ``target_prices_by_enchant`` optionally provides distinct sell prices (e.g., Black Market
+    buy orders when ``sell_tax_mode == "bm_fast_sell"``); defaults to ``item_prices_by_enchant``.
     """
     if tier < 4 or tier > 8:
         raise ValueError(f"Enchanting supports tiers 4..8, got {tier}")
@@ -104,11 +107,13 @@ def evaluate_enchanting(
     sell_tax_pct = (
         tax.effective_bm_fast_sell_tax_pct if sell_tax_mode == "bm_fast_sell" else tax.effective_sell_order_total_pct
     )
+    resolved_targets = target_prices_by_enchant if target_prices_by_enchant is not None else item_prices_by_enchant
 
     transitions: tuple[tuple[int, int, tuple[tuple[str, int | None], ...]], ...] = (
         (0, 1, ((rune_id, rune_price),)),
         (1, 2, ((soul_id, soul_price),)),
         (2, 3, ((relic_id, relic_price),)),
+        (0, 2, ((rune_id, rune_price), (soul_id, soul_price))),
         (0, 3, ((rune_id, rune_price), (soul_id, soul_price), (relic_id, relic_price))),
     )
 
@@ -121,7 +126,7 @@ def evaluate_enchanting(
         if start_price is not None and start_price <= 0:
             start_price = None
 
-        target_price = item_prices_by_enchant.get(dst_e)
+        target_price = resolved_targets.get(dst_e)
         if target_price is not None and target_price <= 0:
             target_price = None
 

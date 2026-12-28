@@ -4,6 +4,7 @@ from decimal import Decimal
 from app.core.math_engine.cooking import (
     CHOPPED_FISH_ITEM_ID,
     SEAWEED_ITEM_ID,
+    effective_focus_cost,
     evaluate_cooking_recipe,
     evaluate_fillet_sources,
     evaluate_sauces,
@@ -130,4 +131,67 @@ def test_cooking_recipe_rrr_applies_to_sauce_and_food_but_not_avalon_energy() ->
     assert ev.net_unit_revenue == 116_875
     assert ev.profit_per_batch == 1_168_750 - 772_832
     assert ev.silver_per_focus == Decimal("371.75")
+    assert ev.base_crafting_focus == 1065
     assert ev.missing_items == ()
+
+
+def test_sauce_manual_override_beats_cheaper_craft_cost() -> None:
+    override_sauce = ComponentPriceQuote(
+        item_id="T1_FISHSAUCE_LEVEL2",
+        unit_price=15_000,
+        effective_buy_price=15_375,
+        source="override",
+        strategy="override",
+        location_name="Manual Override",
+        is_missing=False,
+    )
+    prices = {
+        SEAWEED_ITEM_ID: _q(SEAWEED_ITEM_ID, 400),
+        "T1_FISHSAUCE_LEVEL2": override_sauce,  # craft = 45*200 + 1200 = 10200, but manual override MUST win
+    }
+    sauces = {s.item_id: s for s in evaluate_sauces(Decimal("200.00"), prices)}
+    s2 = sauces["T1_FISHSAUCE_LEVEL2"]
+    assert s2.craft_cost == 10_200
+    assert s2.recommended_method == "buy"
+    assert s2.effective_cost == 15_375
+
+
+def test_cooking_filters_high_sell_outliers_and_applies_focus_cost_efficiency() -> None:
+    assert effective_focus_cost(1000, 0) == 1000
+    assert effective_focus_cost(1000, 10_000) == 500
+    assert effective_focus_cost(1000, 30_000) == 125
+
+    recipe = CraftRecipeSpec(
+        item_id="T1_MEAL_GRILLEDFISH",
+        category="food",
+        tier=1,
+        enchant=0,
+        amount_crafted=1,
+        crafting_focus=1000,
+        item_value=40,
+        ingredients=(IngredientNeed("T1_FISHCHOPS", 1, returnable=True),),
+    )
+    prices = {"T1_FISHCHOPS": _q("T1_FISHCHOPS", 200)}
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    sells = [
+        CityQuote("0007", "Thetford", None, 1000, now),
+        CityQuote("1002", "Lymhurst", None, 1100, now),
+        CityQuote("2004", "Bridgewatch", None, 1200, now),
+        CityQuote("5003", "Brecilien", None, 50_000, now),  # 45x median -> troll outlier dropped!
+    ]
+    tax = MarketTaxConfig(is_premium=True, station_fee_per_100_nutrition=0)
+
+    ev = evaluate_cooking_recipe(
+        recipe,
+        prices,
+        sells,
+        rrr_pct=Decimal("47.9"),
+        tax=tax,
+        focus_cost_efficiency=10_000,
+    )
+    assert ev.best_sell_location_id == "2004"
+    assert ev.best_sell_price == 1200
+    assert ev.amount_crafted == 1
+    assert ev.base_crafting_focus == 1000
+    assert ev.crafting_focus == 500
+    assert ev.silver_per_focus == Decimal("2.04")  # (1122 - 104) / 500 = 1018 / 500 = 2.036 -> 2.04

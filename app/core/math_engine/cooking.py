@@ -23,8 +23,22 @@ from app.core.math_engine.types import (
 
 CHOPPED_FISH_ITEM_ID: str = "T1_FISHCHOPS"
 SEAWEED_ITEM_ID: str = "T1_SEAWEED"
+SELL_OUTLIER_MEDIAN_MULTIPLIER: Decimal = Decimal("2.5")
 
 _TWO_DECIMALS = Decimal("0.01")
+_FCE_DIVISOR = Decimal("10000")
+_HALF = Decimal("0.5")
+
+
+def effective_focus_cost(base_focus: int, focus_cost_efficiency: int = 0) -> int:
+    """Compute effective Albion focus cost using ``base_focus * 0.5 ** (fce / 10000)``."""
+    if base_focus <= 0:
+        return 0
+    if focus_cost_efficiency <= 0:
+        return base_focus
+    exponent = Decimal(focus_cost_efficiency) / _FCE_DIVISOR
+    factor = _HALF**exponent
+    return max(1, round_silver(Decimal(base_focus) * factor))
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +150,7 @@ class CookingEvaluation:
     roi_pct: Decimal | None
     silver_per_focus: Decimal | None
     missing_items: tuple[str, ...]
+    base_crafting_focus: int = 0
 
 
 def evaluate_fillet_sources(
@@ -280,9 +295,18 @@ def evaluate_sauces(
             if buy_quote is not None and not buy_quote.is_missing and buy_quote.effective_buy_price
             else None
         )
+        is_manual_override = (
+            buy_quote is not None
+            and not buy_quote.is_missing
+            and buy_quote.source == "override"
+            and buy_cost is not None
+        )
 
-        if craft_cost is not None and (buy_cost is None or craft_cost <= buy_cost):
-            recommended: Literal["craft", "buy", "missing"] = "craft"
+        if is_manual_override:
+            recommended: Literal["craft", "buy", "missing"] = "buy"
+            effective: int | None = buy_cost
+        elif craft_cost is not None and (buy_cost is None or craft_cost <= buy_cost):
+            recommended = "craft"
             effective = craft_cost
         elif buy_cost is not None:
             recommended = "buy"
@@ -308,6 +332,26 @@ def evaluate_sauces(
     return tuple(results)
 
 
+def _filter_high_sell_outliers(
+    valid_sells: Sequence[CityQuote],
+    *,
+    multiplier: Decimal = SELL_OUTLIER_MEDIAN_MULTIPLIER,
+) -> list[CityQuote]:
+    """Drop extreme high troll sell listings (> 2.5x median) when >= 3 cities have quotes."""
+    if len(valid_sells) < 3:
+        return list(valid_sells)
+    sorted_prices = sorted(q.sell_price_min for q in valid_sells if q.sell_price_min is not None)
+    n = len(sorted_prices)
+    mid = n // 2
+    if n % 2 == 1:
+        median = Decimal(sorted_prices[mid])
+    else:
+        median = (Decimal(sorted_prices[mid - 1]) + Decimal(sorted_prices[mid])) / Decimal("2")
+    cap = median * multiplier
+    filtered = [q for q in valid_sells if q.sell_price_min is not None and Decimal(q.sell_price_min) <= cap]
+    return filtered or list(valid_sells)
+
+
 def evaluate_cooking_recipe(
     recipe: CraftRecipeSpec,
     prices: Mapping[str, ComponentPriceQuote],
@@ -316,6 +360,7 @@ def evaluate_cooking_recipe(
     rrr_pct: Decimal,
     tax: MarketTaxConfig,
     focus_cost_override: int | None = None,
+    focus_cost_efficiency: int = 0,
     sauce_cost_overrides: Mapping[str, int] | None = None,
 ) -> CookingEvaluation:
     """Evaluate profitability, ROI, and silver/focus for any cooking recipe.
@@ -331,7 +376,11 @@ def evaluate_cooking_recipe(
         unit_cost_overrides=sauce_cost_overrides,
     )
     st_fee = station_usage_fee(recipe.item_value, recipe.amount_crafted, tax.station_fee_per_100_nutrition)
-    focus = focus_cost_override if focus_cost_override is not None else recipe.crafting_focus
+    focus = (
+        focus_cost_override
+        if focus_cost_override is not None
+        else effective_focus_cost(recipe.crafting_focus, focus_cost_efficiency)
+    )
 
     total_batch_cost = (ing_cost + st_fee) if ing_cost is not None else None
     unit_cost = (
@@ -341,16 +390,17 @@ def evaluate_cooking_recipe(
     )
 
     valid_sells = [q for q in sell_quotes if q.sell_price_min is not None and q.sell_price_min > 0]
+    filtered_sells = _filter_high_sell_outliers(valid_sells)
     best_sell = (
         max(
-            valid_sells,
+            filtered_sells,
             key=lambda q: (
                 q.sell_price_min or 0,
                 q.observed_at.timestamp() if q.observed_at is not None else 0.0,
                 q.location_id,
             ),
         )
-        if valid_sells
+        if filtered_sells
         else None
     )
 
@@ -394,4 +444,5 @@ def evaluate_cooking_recipe(
         roi_pct=roi_pct,
         silver_per_focus=silver_per_focus,
         missing_items=missing,
+        base_crafting_focus=recipe.crafting_focus,
     )

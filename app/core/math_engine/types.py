@@ -127,6 +127,8 @@ class BmBucketEvaluation:
     avg_unit_profit: int | None
     roi_pct: Decimal | None
     levels: tuple[BmOrderLevel, ...]
+    q_low_profitable_qty: int = 0
+    q_high_profitable_qty: int = 0
 
 
 @dataclass(frozen=True, slots=True)
