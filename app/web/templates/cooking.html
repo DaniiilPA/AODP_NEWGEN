@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card toolbar-card">
+  <div class="toolbar-row">
+    <label class="field-inline">
+      <span>Поиск блюда</span>
+      <input id="cook-query" type="text" placeholder="омлет, рагу..." class="input-md">
+    </label>
+    <label class="field-inline">
+      <span>RRR %</span>
+      <input id="cook-rrr" type="number" step="0.1" min="0" max="99" value="47.9" class="input-xs">
+    </label>
+    <label class="field-inline">
+      <span>Станок / 100 ед.</span>
+      <input id="cook-station" type="number" step="10" min="0" max="100000" value="400" class="input-xs">
+    </label>
+    <label class="chip-check"><input id="cook-premium" type="checkbox" checked> Премиум</label>
+    <label class="chip-check"><input id="cook-buy-fee" type="checkbox" checked> +2.5% buy</label>
+    <label class="chip-check"><input id="cook-my-buys" type="checkbox"> Мои buy-ордера</label>
+    <button id="cook-refresh-btn" type="button" class="btn btn-primary btn-sm">Пересчитать</button>
+  </div>
+</div>
+
+<div class="grid-2">
+  <section class="card">
+    <div class="panel-header">
+      <h2>Филе (Chopped Fish vs Рыбы T1–T8)</h2>
+      <div class="fillet-controls">
+        <button id="fillet-minus-btn" type="button" class="btn btn-secondary btn-sm">-20</button>
+        <input id="fillet-manual" type="number" min="1" placeholder="авто" class="input-xs" title="Ручная цена 1 филе">
+        <button id="fillet-plus-btn" type="button" class="btn btn-secondary btn-sm">+20</button>
+        <span id="fillet-delta-badge" class="badge badge-muted">Δ 0</span>
+      </div>
+    </div>
+    <p id="fillet-summary" class="muted">Загрузка...</p>
+    <table class="data-table compact">
+      <thead>
+        <tr>
+          <th>Источник</th>
+          <th>Филе/шт</th>
+          <th>Цена</th>
+          <th>За 1 филе</th>
+        </tr>
+      </thead>
+      <tbody id="fillet-tbody"></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <div class="panel-header">
+      <h2>Рыбные соусы (RRR 0% vs Покупка)</h2>
+      <button id="cook-aodp-btn" type="button" class="btn btn-secondary btn-sm">Дотянуть из AODP</button>
+    </div>
+    <div id="sauces-cards" class="sauces-grid"></div>
+    <details id="cook-checklist-box" class="checklist-inline hidden">
+      <summary id="cook-checklist-summary">Не хватает цен</summary>
+      <div id="cook-checklist-list" class="checklist-grid"></div>
+    </details>
+  </section>
+</div>
+
+<section class="card table-card">
+  <h2>Блюда (RRR действует на продукты и соусы, НЕ действует на Авал. энергию)</h2>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Блюдо</th>
+        <th>Себест. (10 шт / 1 шт)</th>
+        <th>Станок</th>
+        <th>Лучший город продажи</th>
+        <th>Профит батча / ROI</th>
+        <th>Серебро / Фокус</th>
+      </tr>
+    </thead>
+    <tbody id="cook-tbody">
+      <tr><td colspan="6" class="muted center">Загрузка рецептов...</td></tr>
+    </tbody>
+  </table>
+</section>
+{% endblock %}

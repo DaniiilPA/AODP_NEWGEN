@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card toolbar-card">
+  <div class="toolbar-row">
+    <label class="field-inline">
+      <span>Тир</span>
+      <select id="ench-tier">
+        <option value="4">T4</option>
+        <option value="5">T5</option>
+        <option value="6" selected>T6</option>
+        <option value="7">T7</option>
+        <option value="8">T8</option>
+      </select>
+    </label>
+    <label class="field-inline">
+      <span>Слот (артефактов)</span>
+      <select id="ench-slot">
+        <option value="96">96 — Плащ / Голова / Ботинки / Оффхенд</option>
+        <option value="192" selected>192 — Броня / Сумка</option>
+        <option value="288">288 — 1H оружие</option>
+        <option value="384">384 — 2H оружие</option>
+      </select>
+    </label>
+    <label class="field-inline">
+      <span>Базовая цена (.0)</span>
+      <input id="ench-base-price" type="number" min="1" placeholder="авто / своя" class="input-sm">
+    </label>
+    <label class="field-inline">
+      <span>Налог продажи</span>
+      <select id="ench-tax-mode">
+        <option value="sell_order">Sell-ордер (6.5% / 10.5%)</option>
+        <option value="bm_fast_sell">BM Fast-Sell (4% / 8%)</option>
+      </select>
+    </label>
+    <label class="chip-check"><input id="ench-premium" type="checkbox" checked> Премиум</label>
+    <label class="chip-check"><input id="ench-buy-fee" type="checkbox" checked> +2.5% buy</label>
+    <button id="ench-calc-btn" type="button" class="btn btn-primary btn-sm">Посчитать</button>
+  </div>
+
+  <div class="toolbar-row">
+    <label class="field-inline grow">
+      <span>Поиск предмета (авто-определит слот и рыночные цены .0–.3)</span>
+      <input id="ench-item-search" type="text" placeholder="например: демоническая броня 6" class="input-lg">
+    </label>
+    <input id="ench-item-id" type="hidden">
+    <button id="ench-clear-item-btn" type="button" class="btn btn-ghost btn-sm">Сбросить предмет</button>
+  </div>
+  <div id="ench-search-results" class="search-results hidden"></div>
+</div>
+
+<div id="ench-materials" class="grid-3"></div>
+
+<section class="card table-card">
+  <h2 id="ench-title">Таблица зачарования</h2>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Переход</th>
+        <th>Материалы</th>
+        <th>Старт. цена</th>
+        <th>Итого себест.</th>
+        <th>Рынок цели</th>
+        <th>Экономия vs покупки</th>
+        <th>Профит после налога / ROI</th>
+      </tr>
+    </thead>
+    <tbody id="ench-tbody"></tbody>
+  </table>
+</section>
+{% endblock %}

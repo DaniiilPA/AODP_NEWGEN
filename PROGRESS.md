@@ -4,7 +4,7 @@
 
 Скопируй и отправь в новом чате разработки:
 
-> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`), **Этап 7.1** (`06ae5b2`), **Этап 7.2** (`d1b8a8c`, + фикс NATS timeout `309d9d5`) и **Этап 7.3** (Alembic HEAD `c0a578656072`, `195` тестов / `80%` cov, Auth: `users` + `scrypt`, Access+Refresh JWT в `HttpOnly` cookies, CSRF, rate-limit, CLI `manage_users.py`, закрытие `/api/v1/math/*`) завершены. Впереди — **Этап 7.4** (Web UI + `Caddyfile` + Telegram `/food` и `/ench`) + финальный аудит 4 субагентами.
+> Прочитай `GEMINI.md`, `ARCHITECTURE.md` и `PROGRESS.md`. Строго соблюдай правила из `GEMINI.md` и скилл `.agents/skills/dev-step-gate/SKILL.md`. **Этапы 0–5.8**, **Этап 6** (`DaniiilPA/albiondata-client`, `master`, `333fd2c`) и **весь Этап 7** (**7.1** `06ae5b2`, **7.2** `d1b8a8c` + фикс NATS timeout `309d9d5`, **7.3** `d1f2c83`, **7.4** — Alembic HEAD `c0a578656072`, `199` тестов / `80%` cov: Math Engine, `PriceResolver`, `AodpRestClient`, Auth в `HttpOnly` cookies + CSRF + rate-limit, Web UI `/login` + `/dashboard/*`, `Caddyfile`, Telegram `/food` и `/ench`) завершены на ветке `dev`. Впереди — **финальный аудит 4 параллельными read-only субагентами** (Domain & Math, Security & Auth, DB/Perf/1GB VPS, Real Player UX & E2E) перед мёрджем `dev → main` и живой проверкой.
 
 ---
 
@@ -355,18 +355,18 @@
   - `scripts/manage_users.py`: CLI `create` / `set-password` / `deactivate` / `activate` / `list`.
 - [x] **Тесты и приёмка 7.3:** `tests/unit/test_security.py`, `tests/integration/test_stage73_auth_regressions.py` (login, cookie-флаги `dev`/`prod`, 401 очистка, refresh rotation, reuse family revocation, CSRF 403, rate-limit 429, защита `X-Forwarded-For`, `logout-all`, TTL retention, fail-closed prod JWT secret, 401 на `/api/v1/math/*`); `ruff check` (с `S`), `ruff format --check` (118 файлов), `mypy app` (74 файла, 0 ошибок), `pytest --cov=app` (**`195 passed`, 80% покрытие**), `Stage 7.3 Security Code Reviewer` (**`VERDICT: APPROVE`**).
 
-#### Этап 7.4 — Лёгкий Web UI (`/dashboard` + `/login`), `Caddyfile` и Telegram `/food` + `/ench`
-- [ ] **Web UI (`requirements.txt`, `app/api/dashboard.py`, `app/web/templates/`, `app/web/static/`):**
-  - Добавить `jinja2` в `requirements.txt` (строго `autoescape=True`).
-  - Страницы `/login` и `/dashboard/{capes,cooking,enchant,overrides}` (редирект на `/login` без сессии; 0 сырого `innerHTML` с данными из БД/AODP; тихий авто-рефреш `access_token` на `401`; передача `X-CSRF-Token` на мутации):
-    - `capes.html`: Primary #1 — фильтры + комиссии, копирование имени (`RU`/`EN`), прогресс сканов BM, 2 колонки BM (`Q1+Q2` и `Q3+Q4`), светофор `15м/45м`, раскрытие компонентов с инлайн-вводом цены и лесенкой BM, закреплённая панель «Текущая ходка» (автообновление 3с, автор `daniil`/`friend`, предупреждения дрейфа BM, суммированный список закупки), Scan Checklist + кнопка AODP API.
+#### Этап 7.4 — Лёгкий Web UI (`/dashboard` + `/login`), `Caddyfile` и Telegram `/food` + `/ench` — Готово ✅
+- [x] **Web UI (`requirements.txt`, `app/api/dashboard.py`, `app/main.py`, `app/web/templates/`, `app/web/static/`):**
+  - Добавлен `Jinja2==3.1.6` в `requirements.txt`; в `app/api/dashboard.py` — `jinja2.Environment(..., autoescape=True)`, строгий CSP (`script-src 'self'`, без `'unsafe-inline'`), `X-Frame-Options: DENY`, `Cache-Control: no-store`, строгий allowlist `_ALLOWED_NEXT_PATHS` против open-redirect.
+  - Страницы `/login` и `/dashboard/{capes,cooking,enchant,overrides}` (`app/web/templates/{login,base,capes,cooking,enchant,overrides}.html`, `app/web/static/{dashboard.css,dashboard.js}`): 0 сырого `.innerHTML` (сборка DOM через `el()` + `textContent`), дедуплицированный тихий авто-рефреш `access_token` (`activeRefreshPromise`) на `401`, передача `X-CSRF-Token` на все мутации:
+    - `capes.html`: Primary #1 — фильтры + комиссии, копирование имени (`RU`/`EN`), прогресс сканов BM, 2 колонки BM (`Q1+Q2` и `Q3+Q4`), светофор `15м/45м`, раскрытие компонентов с инлайн-вводом цены и лесенкой BM (локальный кэш `lastCapesData`), закреплённая панель «Текущая ходка» (автообновление 3с с защитой `runLoading`/`runRequestSeq` и защитой активного `<input>`, автор `daniil`/`friend`, предупреждения дрейфа BM, суммированный список закупки), Scan Checklist + кнопка AODP API.
     - `cooking.html`: Primary #2 — блок «Филе и Соусы» (`Chopped Fish` vs рыбы `T1–T8` + кнопки `-20 / +20`) + таблица блюд (Авалонский омлет 7.0–7.3 в топе + поиск всех блюд, RRR, налог станка, лучший город продажи, серебро/фокус, инлайн-ввод цен).
     - `enchant.html`: Secondary — слоты `96 / 192 / 288 / 384`, поиск предмета или своя цена, таблица `.0→.3`.
     - `overrides.html`: управление командными оверрайдами цен.
-- [ ] **Prod-роутинг и Telegram (`Caddyfile`, `tg_formatting.py`, `app/workers/tg/handlers/market.py`):**
-  - `Caddyfile`: открыть `/login`, `/dashboard`, `/dashboard/*`, `/static/*`, `/api/v1/auth/*`, `/api/v1/math/*` (помимо `/health` и `/*/*.ingest`); `/docs`, `/openapi.json` и внутренние `/api/v1/*` по-прежнему `404`.
-  - Telegram: **ТОЛЬКО** `/food [запрос]` (соусы + Авалонский омлет 7.0–7.3 / выбранное блюдо) и `/ench <слот или предмет> [тир] [цена]` (`96/192/288/384`), без `/run` и без лишних алертов.
-- [ ] **Тесты и приёмка 7.4:** `tests/unit/test_tg_formatting.py`, `tests/integration/test_stage74_regressions.py`, `docker compose --profile prod config --quiet`, полный Quality Gate, read-only `Stage 7.4 Code Reviewer` (`VERDICT: APPROVE`), обновление `PROGRESS.md`, коммит и пуш в `origin/dev`.
+- [x] **Prod-роутинг и Telegram (`Caddyfile`, `app/core/tg_formatting.py`, `app/workers/tg/handlers/market.py`, `app/workers/tg_notifier.py`):**
+  - `Caddyfile`: открыты `/login`, `/dashboard`, `/dashboard/*`, `/static/*`, `/api/v1/auth/*`, `/api/v1/math/*` (помимо `/health` и `/*/*.ingest`); `/docs`, `/openapi.json` и внутренние `/api/v1/{market,tracked-orders}/*` по-прежнему `404`; редакция секретного URI в логах сохранена.
+  - Telegram: добавлены **ТОЛЬКО** `/food [запрос]` (соусы + Авалонский омлет 7.0–7.3 / выбранное блюдо) и `/ench <слот или предмет> [тир] [цена]` (`96/192/288/384`, явная валидация `T4–T8`), зарегистрированы в `bot.set_my_commands`, без `/run` и лишних алертов.
+- [x] **Тесты и приёмка 7.4:** `tests/unit/test_tg_formatting.py`, `tests/integration/test_stage74_regressions.py` (редиректы `/login`/`/dashboard`, защита от open-redirect, XSS-экранирование, CSP/no-store заголовки, проверка 0 `.innerHTML`, `Caddyfile`, Telegram `/food` и `/ench`); `docker compose --profile prod config --quiet` PASS, `ruff check` (с `S`), `ruff format --check` (120 файлов), `mypy app` (75 файлов, 0 ошибок), `pytest tests/unit -q` (`130 passed`), `pytest --cov=app` (**`199 passed`, 80% покрытие**), `Stage 7.4 Code Reviewer` (**`VERDICT: APPROVE`**).
 
 #### Финальный мульти-субагентный аудит (после Этапа 7.4, перед мёрджем в `main`)
 - [ ] Запустить 4 независимых read-only субагента параллельно:

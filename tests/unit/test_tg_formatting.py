@@ -5,9 +5,14 @@ from app.core.tg_formatting import (
     MAX_TG_MESSAGE_LEN,
     FormattedBookRow,
     FormattedCompetitor,
+    FormattedEnchantStep,
+    FormattedFoodRow,
     FormattedHeartbeat,
+    FormattedSauceRow,
     FormattedTrackedOrder,
     clamp_message,
+    format_enchant_card,
+    format_food_card,
     format_item_button_label,
     format_item_tag,
     format_order_button_label,
@@ -401,3 +406,51 @@ def test_dismissed_outbid_renders_orange_icon_and_note() -> None:
         alert_dismissed=True,
     )
     assert btn.startswith("🟠 SELL ")
+
+
+def test_format_food_and_enchant_cards_escape_html() -> None:
+    food = format_food_card(
+        query="<script>омлет</script>",
+        rrr_pct="47.9",
+        chosen_fillet_price="210.00",
+        sauces=[FormattedSauceRow(level=1, craft_cost=3500, buy_cost=4100, recommended_method="craft")],
+        dishes=[
+            FormattedFoodRow(
+                label="Авалонский омлет (T7_MEAL_OMELETTE_AVALON@2)",
+                item_id="T7_MEAL_OMELETTE_AVALON@2",
+                unit_cost=77_283,
+                best_sell_price=125_000,
+                best_sell_city="Caerleon",
+                profit_per_batch=395_918,
+                roi_pct="51.23",
+                silver_per_focus="371.75",
+            )
+        ],
+    )
+    assert "<script>" not in food
+    assert "&lt;script&gt;омлет&lt;/script&gt;" in food
+    assert "Соус .1" in food and "крафт" in food
+    assert "371.75/фок" in food
+
+    ench = format_enchant_card(
+        title="<b>Броня</b>",
+        tier=6,
+        artifact_count=192,
+        rune_price=100,
+        soul_price=250,
+        relic_price=1000,
+        steps=[
+            FormattedEnchantStep(
+                from_enchant=0,
+                to_enchant=1,
+                materials_cost=19_200,
+                total_cost=119_200,
+                target_market_price=145_000,
+                savings_vs_buying_target=25_800,
+                profit_vs_market=16_375,
+            )
+        ],
+    )
+    assert "&lt;b&gt;Броня&lt;/b&gt;" in ench
+    assert "Слот: <b>192</b> арт." in ench
+    assert ".0→.1" in ench and "+25 800" in ench

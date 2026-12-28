@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="split-layout">
+  <section class="main-col">
+    <div class="card toolbar-card">
+      <div class="toolbar-row">
+        <div class="tier-group" role="group" aria-label="Тиры">
+          <span class="label-inline">Тиры:</span>
+          <label class="chip-check"><input type="checkbox" class="tier-cb" value="4"> T4</label>
+          <label class="chip-check"><input type="checkbox" class="tier-cb" value="5" checked> T5</label>
+          <label class="chip-check"><input type="checkbox" class="tier-cb" value="6" checked> T6</label>
+          <label class="chip-check"><input type="checkbox" class="tier-cb" value="7"> T7</label>
+          <label class="chip-check"><input type="checkbox" class="tier-cb" value="8"> T8</label>
+        </div>
+
+        <label class="field-inline">
+          <span>Фракция</span>
+          <select id="capes-faction">
+            <option value="">Все 14</option>
+            <option value="thetford">Thetford</option>
+            <option value="lymhurst">Lymhurst</option>
+            <option value="bridgewatch">Bridgewatch</option>
+            <option value="martlock">Martlock</option>
+            <option value="fortsterling">Fort Sterling</option>
+            <option value="caerleon">Caerleon</option>
+            <option value="brecilien">Brecilien</option>
+            <option value="avalon">Avalonian</option>
+            <option value="smuggler">Smuggler</option>
+            <option value="heretic">Heretic</option>
+            <option value="undead">Undead</option>
+            <option value="keeper">Keeper</option>
+            <option value="morgana">Morgana</option>
+            <option value="demon">Demon</option>
+          </select>
+        </label>
+
+        <label class="chip-check"><input id="capes-only-prof" type="checkbox"> Только профитные</label>
+        <label class="chip-check"><input id="capes-my-buys" type="checkbox"> Мои buy-ордера</label>
+        <label class="chip-check"><input id="capes-premium" type="checkbox" checked> Премиум</label>
+        <label class="chip-check"><input id="capes-buy-fee" type="checkbox" checked> +2.5% buy</label>
+
+        <label class="field-inline">
+          <span>BM налог %</span>
+          <input id="capes-bm-tax" type="number" step="0.5" min="0" max="99" placeholder="4 / 8" class="input-xs">
+        </label>
+
+        <button id="capes-refresh-btn" type="button" class="btn btn-primary btn-sm">Обновить</button>
+      </div>
+
+      <div class="stats-bar">
+        <span id="capes-progress" class="muted">Загрузка...</span>
+        <div class="stats-actions">
+          <label class="field-inline">
+            <span>Копировать имя:</span>
+            <select id="capes-copy-lang">
+              <option value="ru">RU</option>
+              <option value="en">EN</option>
+            </select>
+          </label>
+          <button id="capes-aodp-btn" type="button" class="btn btn-secondary btn-sm">Дотянуть недостающие из AODP</button>
+        </div>
+      </div>
+    </div>
+
+    <details id="capes-checklist-box" class="card checklist-card hidden">
+      <summary id="capes-checklist-summary">Scan Checklist (не хватает цен)</summary>
+      <div id="capes-checklist-list" class="checklist-grid"></div>
+    </details>
+
+    <div class="card table-card">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Плащ (клик = копировать)</th>
+            <th>Себестоимость</th>
+            <th>BM Q1+Q2 (осн.)</th>
+            <th>BM Q3+Q4</th>
+            <th>Свежесть / Объём</th>
+          </tr>
+        </thead>
+        <tbody id="capes-tbody">
+          <tr><td colspan="5" class="muted center">Загрузка данных...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <aside class="side-col">
+    <div class="card sticky-panel">
+      <div class="panel-header">
+        <h2>Текущая ходка</h2>
+        <span id="run-poll-indicator" class="badge badge-muted">3s live</span>
+      </div>
+      <div id="run-totals" class="run-totals"></div>
+      <div id="run-items-list" class="run-items-list">
+        <p class="muted">Корзина ходки пуста.</p>
+      </div>
+      <hr class="divider">
+      <h3>Суммарный список закупки</h3>
+      <div id="run-shopping-list" class="shopping-list">
+        <p class="muted">Добавь плащи в ходку слева.</p>
+      </div>
+      <div class="panel-footer">
+        <button id="run-clear-btn" type="button" class="btn btn-danger btn-sm">Очистить ходку</button>
+      </div>
+    </div>
+  </aside>
+</div>
+{% endblock %}

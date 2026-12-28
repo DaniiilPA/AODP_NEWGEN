@@ -790,6 +790,8 @@ async def _run_main() -> None:
                     BotCommand(command="ignored", description="Чёрный список предметов"),
                     BotCommand(command="book", description="Быстрый стакан по городам"),
                     BotCommand(command="watch", description="Вручную добавить ордер"),
+                    BotCommand(command="food", description="Рыбные соусы и профит еды"),
+                    BotCommand(command="ench", description="Калькулятор зачарования (96/192/288/384)"),
                     BotCommand(command="status", description="Статус NATS, БД и клиентов"),
                     BotCommand(command="pause", description="Тихий режим (только твой чат)"),
                     BotCommand(command="resume", description="Включить уведомления обратно"),

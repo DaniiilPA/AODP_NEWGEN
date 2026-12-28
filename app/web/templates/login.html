@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Вход — Albion Market Platform</title>
+  <link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body class="login-body" data-page="login" data-next="{{ next_path }}">
+  <main class="login-card">
+    <div class="brand-badge">ALBION MARKET</div>
+    <h1>Вход в панель</h1>
+    <p class="muted">Командный доступ к калькулятору BM, еде и живой ходке.</p>
+    <form id="login-form" class="stack-form" autocomplete="on">
+      <label class="field">
+        <span>Логин</span>
+        <input id="login-username" name="username" type="text" required minlength="2" maxlength="64" autocomplete="username" autofocus>
+      </label>
+      <label class="field">
+        <span>Пароль</span>
+        <input id="login-password" name="password" type="password" required minlength="1" maxlength="128" autocomplete="current-password">
+      </label>
+      <div id="login-error" class="alert-error hidden" role="alert"></div>
+      <button id="login-submit" type="submit" class="btn btn-primary btn-full">Войти</button>
+    </form>
+  </main>
+  <script src="/static/dashboard.js" defer></script>
+</body>
+</html>

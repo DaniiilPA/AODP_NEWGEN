@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from aiogram import Router
 from aiogram.exceptions import TelegramBadRequest
@@ -13,11 +14,18 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.math_engine.enchanting import ENCHANT_SLOT_COUNTS, detect_enchant_slot
+from app.core.math_engine.types import MarketTaxConfig
 from app.core.tg_formatting import (
     EXTRA_CITIES,
     ROYAL_CITIES,
     FormattedBookRow,
+    FormattedEnchantStep,
+    FormattedFoodRow,
     FormattedHeartbeat,
+    FormattedSauceRow,
+    format_enchant_card,
+    format_food_card,
     format_item_button_label,
     format_orderbook_card,
     format_status_card,
@@ -26,8 +34,10 @@ from app.core.tg_formatting import (
 from app.infra.nats_bus import EventBus
 from app.repositories.catalog_repo import CatalogRepository
 from app.repositories.market_repo import MarketRepository
+from app.repositories.math_repo import MathRepository
 from app.repositories.tracking_repo import TrackingRepository
 from app.services.market_service import MarketService
+from app.services.math_service import MathService
 from app.workers.tg.callbacks import BookCB
 from app.workers.tg.fsm import clear_input_state
 from app.workers.tg.keyboards import build_book_items_keyboard
@@ -40,6 +50,8 @@ HELP_TEXT = (
     "• /status — состояние NATS, БД и клиентов <code>-i</code>\n"
     "• /book &lt;предмет&gt; — быстрый стакан по городам\n"
     "• /watch &lt;предмет&gt; — вручную добавить ордер\n"
+    "• /food [блюдо] — рыбные соусы + профит еды (Авал. омлет и др.)\n"
+    "• /ench &lt;слот|предмет&gt; [тир] [цена] — расчёт зачарования (96/192/288/384)\n"
     "• /pause — тихий режим (только для твоего чата)\n"
     "• /resume — включить уведомления обратно"
 )
@@ -280,5 +292,164 @@ def build_market_router(
         elif callback.message is not None and callback.bot is not None:
             await callback.bot.send_message(callback.message.chat.id, text, parse_mode="HTML")
         await callback.answer()
+
+    @router.message(Command("food"))
+    async def cmd_food(message: Message, state: FSMContext) -> None:
+        await clear_input_state(state)
+        parts = (message.text or "").split(maxsplit=1)
+        query = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+        async with session_factory() as session:
+            math_service = MathService(
+                market_repo=MarketRepository(session),
+                math_repo=MathRepository(session),
+                catalog_repo=CatalogRepository(session),
+                tracking_repo=TrackingRepository(session),
+            )
+            result = await math_service.calculate_cooking(
+                rrr_pct=Decimal("47.9"),
+                tax=MarketTaxConfig(is_premium=True),
+                query=query,
+                limit=8,
+            )
+
+        sauces = [
+            FormattedSauceRow(
+                level=s.level,
+                craft_cost=s.craft_cost,
+                buy_cost=s.buy_cost,
+                recommended_method=s.recommended_method,
+            )
+            for s in result.sauces
+        ]
+        dishes = [
+            FormattedFoodRow(
+                label=resolve_item_label(d.item_id, d.display_name_ru, d.display_name_en),
+                item_id=d.item_id,
+                unit_cost=d.unit_cost,
+                best_sell_price=d.best_sell_price,
+                best_sell_city=d.best_sell_location_name,
+                profit_per_batch=d.profit_per_batch,
+                roi_pct=str(d.roi_pct) if d.roi_pct is not None else None,
+                silver_per_focus=str(d.silver_per_focus) if d.silver_per_focus is not None else None,
+            )
+            for d in result.dishes
+        ]
+        chosen_fillet = (
+            str(result.fillet_analysis.chosen_fillet_price)
+            if result.fillet_analysis.chosen_fillet_price is not None
+            else None
+        )
+        text = format_food_card(
+            query=query,
+            rrr_pct=str(result.rrr_pct),
+            chosen_fillet_price=chosen_fillet,
+            sauces=sauces,
+            dishes=dishes,
+        )
+        await message.answer(text, parse_mode="HTML")
+
+    @router.message(Command("ench"))
+    async def cmd_ench(message: Message, state: FSMContext) -> None:
+        await clear_input_state(state)
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            await message.answer(
+                "Использование:\n"
+                "• <code>/ench 192 6 135000</code> (слот 96/192/288/384, тир, базовая цена)\n"
+                "• <code>/ench демоническая броня 6</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        tokens = parts[1].strip().split()
+        slot: int | None = None
+        tier: int = 6
+        base_price: int | None = None
+        item_id: str | None = None
+        title = ""
+
+        if tokens[0].isascii() and tokens[0].isdigit() and int(tokens[0]) in ENCHANT_SLOT_COUNTS:
+            slot = int(tokens[0])
+            if len(tokens) >= 2:
+                raw_t = tokens[1].upper().lstrip("T")
+                if raw_t.isascii() and raw_t.isdigit():
+                    parsed_t = int(raw_t)
+                    if not (4 <= parsed_t <= 8):
+                        await message.answer(
+                            "Зачарование поддерживается только для тиров <b>T4–T8</b>.", parse_mode="HTML"
+                        )
+                        return
+                    tier = parsed_t
+                else:
+                    await message.answer(
+                        "Некорректный тир. Укажи число от 4 до 8 (напр. <code>/ench 192 6</code>).", parse_mode="HTML"
+                    )
+                    return
+            if len(tokens) >= 3:
+                cleaned_p = re.sub(r"[\s_,]+", "", tokens[2])
+                if cleaned_p.isascii() and cleaned_p.isdigit() and int(cleaned_p) > 0:
+                    base_price = int(cleaned_p)
+            title = f"Слот {slot}"
+        else:
+            # Optional trailing numeric base_price (> 8 so it's not confused with tier 4..8)
+            query_tokens = list(tokens)
+            if len(query_tokens) >= 2:
+                tail_clean = re.sub(r"[\s_,]+", "", query_tokens[-1])
+                if tail_clean.isascii() and tail_clean.isdigit() and int(tail_clean) > 8:
+                    base_price = int(tail_clean)
+                    query_tokens.pop()
+            search_query = " ".join(query_tokens)
+            async with session_factory() as session:
+                hits = await CatalogRepository(session).search_items(search_query, limit=5)
+            if not hits:
+                await message.answer("Предмет не найден. Пример: <code>/ench 192 6 135000</code>", parse_mode="HTML")
+                return
+            chosen = hits[0]
+            item_id = chosen.unique_name.split("@", 1)[0]
+            if chosen.tier is not None:
+                if not (4 <= chosen.tier <= 8):
+                    await message.answer("Зачарование поддерживается только для тиров <b>T4–T8</b>.", parse_mode="HTML")
+                    return
+                tier = chosen.tier
+            slot = detect_enchant_slot(item_id) or 96
+            title = resolve_item_label(item_id, chosen.name_ru, chosen.name_en)
+
+        async with session_factory() as session:
+            math_service = MathService(
+                market_repo=MarketRepository(session),
+                math_repo=MathRepository(session),
+                catalog_repo=CatalogRepository(session),
+                tracking_repo=TrackingRepository(session),
+            )
+            result = await math_service.calculate_enchant(
+                tier=tier,
+                artifact_count=slot,
+                item_id=item_id,
+                base_price=base_price,
+                tax=MarketTaxConfig(is_premium=True),
+            )
+
+        steps = [
+            FormattedEnchantStep(
+                from_enchant=s.from_enchant,
+                to_enchant=s.to_enchant,
+                materials_cost=s.materials_cost,
+                total_cost=s.total_cost,
+                target_market_price=s.target_market_price,
+                savings_vs_buying_target=s.savings_vs_buying_target,
+                profit_vs_market=s.profit_vs_market,
+            )
+            for s in result.steps
+        ]
+        text = format_enchant_card(
+            title=title,
+            tier=result.tier,
+            artifact_count=result.artifact_count,
+            rune_price=result.rune_quote.effective_buy_price,
+            soul_price=result.soul_quote.effective_buy_price,
+            relic_price=result.relic_quote.effective_buy_price,
+            steps=steps,
+        )
+        await message.answer(text, parse_mode="HTML")
 
     return router

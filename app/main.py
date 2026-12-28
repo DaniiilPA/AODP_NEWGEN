@@ -6,8 +6,11 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.auth import router as auth_router
+from app.api.dashboard import STATIC_DIR
+from app.api.dashboard import router as dashboard_router
 from app.api.health import router as health_router
 from app.api.ingest import router as ingest_router
 from app.api.market import router as market_router
@@ -83,10 +86,13 @@ def create_app(
 
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(dashboard_router)
     app.include_router(ingest_router)
     app.include_router(market_router)
     app.include_router(math_router)
     app.include_router(tracked_orders_router)
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     return app
 
 

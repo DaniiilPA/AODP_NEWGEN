@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card toolbar-card">
+  <h2>Добавить / обновить ручную цену (Tier 0 — перебивает БД и AODP)</h2>
+  <form id="override-form" class="toolbar-row">
+    <label class="field-inline">
+      <span>Item ID</span>
+      <input id="ov-item-id" type="text" required placeholder="T5_CAPEITEM_FW_THETFORD_BP" class="input-md">
+    </label>
+    <label class="field-inline">
+      <span>Город (пусто = везде)</span>
+      <select id="ov-location-id">
+        <option value="">Везде (глобально)</option>
+        <option value="0007">Thetford (0007)</option>
+        <option value="1002">Lymhurst (1002)</option>
+        <option value="2004">Bridgewatch (2004)</option>
+        <option value="3008">Martlock (3008)</option>
+        <option value="4002">Fort Sterling (4002)</option>
+        <option value="3005">Caerleon (3005)</option>
+        <option value="5003">Brecilien (5003)</option>
+      </select>
+    </label>
+    <label class="field-inline">
+      <span>Цена (серебро)</span>
+      <input id="ov-price" type="number" required min="1" placeholder="25000" class="input-sm">
+    </label>
+    <label class="field-inline grow">
+      <span>Комментарий</span>
+      <input id="ov-note" type="text" maxlength="500" placeholder="опционально" class="input-md">
+    </label>
+    <button type="submit" class="btn btn-primary btn-sm">Сохранить</button>
+  </form>
+</section>
+
+<section class="card table-card">
+  <h2>Активные командные оверрайды цен</h2>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Item ID</th>
+        <th>Локация</th>
+        <th>Цена</th>
+        <th>Комментарий</th>
+        <th>Автор</th>
+        <th>Обновлено</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody id="overrides-tbody">
+      <tr><td colspan="7" class="muted center">Загрузка...</td></tr>
+    </tbody>
+  </table>
+</section>
+{% endblock %}

@@ -537,3 +537,115 @@ def format_status_card(
                 f"(<code>{html.escape(hb.last_endpoint)}</code>, {format_silver(hb.total_requests)} запр.)"
             )
     return clamp_message("\n".join(lines))
+
+
+@dataclass(frozen=True, slots=True)
+class FormattedSauceRow:
+    """Compact sauce comparison row for Telegram ``/food``."""
+
+    level: int
+    craft_cost: int | None
+    buy_cost: int | None
+    recommended_method: str
+
+
+@dataclass(frozen=True, slots=True)
+class FormattedFoodRow:
+    """Compact dish profitability row for Telegram ``/food``."""
+
+    label: str
+    item_id: str
+    unit_cost: int | None
+    best_sell_price: int | None
+    best_sell_city: str | None
+    profit_per_batch: int | None
+    roi_pct: str | None
+    silver_per_focus: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class FormattedEnchantStep:
+    """Compact enchant transition row for Telegram ``/ench``."""
+
+    from_enchant: int
+    to_enchant: int
+    materials_cost: int | None
+    total_cost: int | None
+    target_market_price: int | None
+    savings_vs_buying_target: int | None
+    profit_vs_market: int | None
+
+
+def format_food_card(
+    *,
+    query: str | None,
+    rrr_pct: str,
+    chosen_fillet_price: str | None,
+    sauces: Sequence[FormattedSauceRow],
+    dishes: Sequence[FormattedFoodRow],
+) -> str:
+    """Render compact Fish Sauces + Cooking profitability card for Telegram ``/food``."""
+    header = f"🍲 <b>Еда и Соусы: {html.escape(query)}</b>" if query else "🍲 <b>Еда и Рыбные соусы</b>"
+    fillet_str = f"<code>{html.escape(chosen_fillet_price)}</code>" if chosen_fillet_price else "—"
+    lines = [header, f"RRR: <b>{html.escape(rrr_pct)}%</b> · 1 филе: {fillet_str}", "", "<b>Соусы (RRR 0%):</b>"]
+    for s in sauces:
+        craft_s = f"<code>{format_silver(s.craft_cost)}</code>" if s.craft_cost is not None else "—"
+        buy_s = f"<code>{format_silver(s.buy_cost)}</code>" if s.buy_cost is not None else "—"
+        tag = "крафт" if s.recommended_method == "craft" else ("купить" if s.recommended_method == "buy" else "нет цен")
+        lines.append(f"• Соус .{s.level}: крафт {craft_s} / buy {buy_s} → <b>{tag}</b>")
+
+    lines.append("")
+    lines.append("<b>Блюда (батч 10 шт.):</b>")
+    if not dishes:
+        lines.append("• Рецепты не найдены (запусти <code>sync_catalog --recipes-only</code>).")
+    else:
+        for d in dishes:
+            name = html.escape(_compact_item_name(d.label, d.item_id))
+            cost_s = format_silver(d.unit_cost) if d.unit_cost is not None else "—"
+            sell_s = format_silver(d.best_sell_price) if d.best_sell_price is not None else "—"
+            city_s = f" ({html.escape(d.best_sell_city)})" if d.best_sell_city else ""
+            if d.profit_per_batch is not None:
+                sign = "+" if d.profit_per_batch > 0 else ""
+                roi_s = f" {d.roi_pct}%" if d.roi_pct else ""
+                foc_s = f" · {d.silver_per_focus}/фок" if d.silver_per_focus else ""
+                prof_s = f"<b>{sign}{format_silver(d.profit_per_batch)}</b>{roi_s}{foc_s}"
+            else:
+                prof_s = "нет цен"
+            lines.append(
+                f"• <b>{name}</b>: себест. <code>{cost_s}</code> · sell <code>{sell_s}</code>{city_s} → {prof_s}"
+            )
+    return clamp_message("\n".join(lines))
+
+
+def format_enchant_card(
+    *,
+    title: str,
+    tier: int,
+    artifact_count: int,
+    rune_price: int | None,
+    soul_price: int | None,
+    relic_price: int | None,
+    steps: Sequence[FormattedEnchantStep],
+) -> str:
+    """Render compact enchanting calculator card for Telegram ``/ench``."""
+    r_s = f"<code>{format_silver(rune_price)}</code>" if rune_price is not None else "—"
+    s_s = f"<code>{format_silver(soul_price)}</code>" if soul_price is not None else "—"
+    re_s = f"<code>{format_silver(relic_price)}</code>" if relic_price is not None else "—"
+    lines = [
+        f"✨ <b>Зачарование: {html.escape(title)}</b>",
+        f"Тир <b>T{tier}</b> · Слот: <b>{artifact_count}</b> арт.",
+        f"Руны: {r_s} · Души: {s_s} · Реликты: {re_s}",
+        "",
+    ]
+    for st in steps:
+        mat_s = f"<code>{format_silver(st.materials_cost)}</code>" if st.materials_cost is not None else "—"
+        parts = [f"• <b>.{st.from_enchant}→.{st.to_enchant}</b>: мат. {mat_s}"]
+        if st.total_cost is not None:
+            parts.append(f"итого <code>{format_silver(st.total_cost)}</code>")
+        if st.target_market_price is not None:
+            parts.append(f"рынок <code>{format_silver(st.target_market_price)}</code>")
+        if st.savings_vs_buying_target is not None:
+            sign = "+" if st.savings_vs_buying_target > 0 else ""
+            parts.append(f"выгода <b>{sign}{format_silver(st.savings_vs_buying_target)}</b>")
+        lines.append(" · ".join(parts))
+    return clamp_message("\n".join(lines))
