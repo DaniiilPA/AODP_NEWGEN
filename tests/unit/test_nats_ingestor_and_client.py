@@ -26,7 +26,7 @@ from tests.conftest import FakeEventBus
 async def test_aodp_nats_client_isolates_malformed_and_callback_errors(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    import nats
+    import nats.aio.client as nats_client_mod
 
     handlers: dict[str, Callable[[Any], Awaitable[None]]] = {}
 
@@ -34,6 +34,9 @@ async def test_aodp_nats_client_isolates_malformed_and_callback_errors(
         def __init__(self) -> None:
             self.is_connected = True
             self.drained = False
+
+        async def connect(self, **_kwargs: Any) -> None:
+            self.is_connected = True
 
         async def subscribe(self, subject: str, cb: Callable[[Any], Awaitable[None]], **kwargs: Any) -> None:
             assert kwargs.get("pending_msgs_limit") == 4096
@@ -47,11 +50,7 @@ async def test_aodp_nats_client_isolates_malformed_and_callback_errors(
             self.is_connected = False
 
     fake_nc = FakeNats()
-
-    async def fake_connect(**_kwargs: Any) -> FakeNats:
-        return fake_nc
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client_mod, "Client", lambda: fake_nc)
 
     received_orders: list[RawMarketOrderPayload] = []
     received_histories: list[RawMarketHistoryPayload] = []
@@ -125,7 +124,7 @@ async def test_aodp_nats_client_isolates_malformed_and_callback_errors(
 async def test_nats_event_bus_handles_publish_failure_and_null_bus(monkeypatch: pytest.MonkeyPatch) -> None:
     from datetime import UTC, datetime
 
-    import nats
+    import nats.aio.client as nats_client_mod
 
     null_bus = NullEventBus()
     await null_bus.connect()
@@ -146,6 +145,9 @@ async def test_nats_event_bus_handles_publish_failure_and_null_bus(monkeypatch: 
         def __init__(self) -> None:
             self.cb: Callable[[Any], Awaitable[None]] | None = None
 
+        async def connect(self, **_kwargs: Any) -> None:
+            self.is_connected = True
+
         async def publish(self, subject: str, payload: bytes) -> None:
             raise ConnectionError("transient disconnect")
 
@@ -157,12 +159,11 @@ async def test_nats_event_bus_handles_publish_failure_and_null_bus(monkeypatch: 
         async def drain(self) -> None:
             return None
 
+        async def close(self) -> None:
+            self.is_connected = False
+
     flaky = FlakyNats()
-
-    async def fake_connect(**_kwargs: Any) -> FlakyNats:
-        return flaky
-
-    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(nats_client_mod, "Client", lambda: flaky)
     await bus.connect()
     # Must NOT raise even though client.publish raises ConnectionError.
     await bus.publish("albion.order.upserted", TrackedChangedEvent(changed_at=datetime(2026, 12, 21, tzinfo=UTC)))
@@ -266,3 +267,63 @@ async def test_nats_ingestor_worker_batch_flush_and_shutdown_order(monkeypatch: 
     await worker.run(stop_event)
 
     assert events.index("aodp_close") < events.index("final_flush") < events.index("bus_close")
+
+
+@pytest.mark.asyncio
+async def test_nats_clients_timeout_after_connect_retries_and_close_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import nats.aio.client as nats_client_mod
+
+    created_clients: list[Any] = []
+
+    class HangingNatsClient:
+        def __init__(self) -> None:
+            self.is_connected = False
+            self.closed = False
+            self.connect_kwargs: dict[str, Any] = {}
+            created_clients.append(self)
+
+        async def connect(self, **kwargs: Any) -> None:
+            self.connect_kwargs = kwargs
+            # Simulate nats-py infinite initial reconnect loop when max_reconnect_attempts=-1
+            await asyncio.Future()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(nats_client_mod, "Client", HangingNatsClient)
+
+    # 1. NatsEventBus.connect() times out after connect_retries + 1 attempts and closes every client.
+    bus = NatsEventBus("nats://127.0.0.1:4222", connect_timeout=0.05, connect_retries=2, retry_base_delay=0.01)
+    with pytest.raises(TimeoutError):
+        await bus.connect()
+    assert len(created_clients) == 3
+    assert all(c.closed for c in created_clients)
+    assert all(
+        c.connect_kwargs.get("allow_reconnect") is True and c.connect_kwargs.get("max_reconnect_attempts") == -1
+        for c in created_clients
+    )
+    assert bus.is_connected is False
+
+    # 2. AodpNatsClient.connect_and_subscribe() also times out cleanly and closes every client.
+    created_clients.clear()
+    aodp = AodpNatsClient(
+        "nats://public:secret@127.0.0.1:34222",
+        connect_timeout=0.05,
+        connect_retries=1,
+        retry_base_delay=0.01,
+    )
+    with pytest.raises(TimeoutError):
+        await aodp.connect_and_subscribe(
+            on_order=AsyncMock(),
+            on_history=AsyncMock(),
+            on_gold=AsyncMock(),
+        )
+    assert len(created_clients) == 2
+    assert all(c.closed for c in created_clients)
+    assert all(
+        c.connect_kwargs.get("allow_reconnect") is True and c.connect_kwargs.get("max_reconnect_attempts") == -1
+        for c in created_clients
+    )
+    assert aodp.is_connected is False

@@ -31,6 +31,10 @@ Use Windows PowerShell 5.1 syntax (`;` instead of `&&`, check `$LASTEXITCODE`). 
 - At the end of each stage, add `tests/integration/test_stageN_regressions.py` covering the stage's end-to-end flow.
 
 ### 3. Verification Gate (After Editing)
+Ensure local `postgres` and `nats` containers are running before running the full `pytest` suite:
+```powershell
+docker compose up -d postgres nats
+```
 Run all applicable checks and confirm exit code `0`:
 ```powershell
 ruff check app tests; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

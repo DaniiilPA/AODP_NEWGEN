@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import Any, Protocol
 
 from pydantic import BaseModel
@@ -78,7 +79,7 @@ class NatsEventBus:
 
     async def connect(self) -> None:
         """Open connection to the local NATS server with bounded retry and auto-reconnect."""
-        import nats
+        from nats.aio.client import Client as NatsClient
 
         if self._client is not None and self._client.is_connected:
             return
@@ -102,21 +103,30 @@ class NatsEventBus:
 
         last_exc: Exception | None = None
         for attempt in range(self._connect_retries + 1):
+            nc = NatsClient()
             try:
-                self._client = await nats.connect(
-                    servers=[self._url],
-                    connect_timeout=self._connect_timeout,
-                    allow_reconnect=True,
-                    max_reconnect_attempts=-1,
-                    reconnect_time_wait=2,
-                    error_cb=_on_error,
-                    disconnected_cb=_on_disconnect,
-                    reconnected_cb=_on_reconnect,
-                    closed_cb=_on_closed,
+                await asyncio.wait_for(
+                    nc.connect(
+                        servers=[self._url],
+                        connect_timeout=max(1, int(self._connect_timeout)),
+                        allow_reconnect=True,
+                        max_reconnect_attempts=-1,
+                        reconnect_time_wait=2,
+                        error_cb=_on_error,
+                        disconnected_cb=_on_disconnect,
+                        reconnected_cb=_on_reconnect,
+                        closed_cb=_on_closed,
+                    ),
+                    timeout=self._connect_timeout,
                 )
+                self._client = nc
                 logger.info("Connected to internal NATS event bus.")
                 return
-            except Exception as exc:
+            except BaseException as exc:
+                with suppress(Exception):
+                    await nc.close()
+                if not isinstance(exc, Exception):
+                    raise
                 last_exc = exc
                 if attempt >= self._connect_retries:
                     break
